@@ -1,0 +1,157 @@
+"""Synthetic firmware scheduling races on real PTY/codec; not hardware qualification."""
+import time
+
+import pytest
+
+from openace.drivers.ace2 import ASSIST_BUFFER, Ace2Config
+from openace.interfaces.types import EventKind
+from openace.protocol.v2 import Cmd, FEED_MODE_ROLLBACK_ASSIST
+from tests.drivers.test_ace2_driver import rig  # noqa: F401
+
+
+@pytest.mark.parametrize('race', ['dequeue_delay_s', 'setup_delay_s'])
+def test_early_stop_is_immediate_but_waits_for_guarded_followup(rig, race):
+    r = rig(config=Ace2Config(assist_mode=ASSIST_BUFFER))
+    r.device.insert(0)
+    setattr(r.device, race, .20)
+    assert r.open().ok
+    assert r.driver.assist(0, True, 'trial:start', direction='rollback').ok
+    assert r.run(lambda: r.kinds(EventKind.ASSIST_READY), poll_every=.01)
+    started = r.session.delivery_time(r.driver._last_start[0])
+    assert started is not None
+    assert r.driver.stop(0, 'trial:stop').ok
+    assert r.run(lambda: bool(r.device.stop_times), poll_every=.01)
+    # The safety action was not held until the guard expired.
+    assert r.device.stop_times[0] - started < .25
+    assert not r.kinds(EventKind.MOTION_STOPPED)
+    assert r.run(lambda: bool(r.kinds(EventKind.MOTION_STOPPED)), poll_every=.025)
+    assert len(r.device.stop_times) == 2
+    assert r.device.stop_times[1] - started >= .30
+    assert r.driver.motion_diagnostics()['0']['stop']['idle_samples'] >= 2
+    assert not r.device.slots[0].assist
+
+
+def test_missing_write_time_cannot_confirm_even_idle_and_acknowledged(rig):
+    # Missing write evidence, not PTY startup scheduling, is what this test exercises. Normal
+    # request deadlines let discovery/ACKs complete before we expire the driver's own stop bound.
+    r = rig(config=Ace2Config(assist_mode=ASSIST_BUFFER))
+    r.device.insert(0)
+    assert r.open().ok
+    assert r.driver.assist(0, True, 'trial:start').ok
+    assert r.run(lambda: r.kinds(EventKind.ASSIST_READY))
+    r.session.delivery_time = lambda h: None
+    assert r.driver.stop(0, 'trial:stop').ok
+    assert r.run(lambda: 'unavailable' in r.driver.motion_diagnostics()['0']['stop']['state'])
+    stop = r.driver._stops[0]
+    assert stop.stop_barrier >= 0  # ACK is present; only the start's write boundary is unavailable.
+    assert not r.kinds(EventKind.MOTION_STOPPED)
+    stop.deadline = r.driver._now()
+    r.driver.poll()
+    faults = [event for event in r.kinds(EventKind.MOTION_FAULT) if event.op_id == 'trial:stop']
+    assert faults and faults[-1].data['stop_confirmed'] is False
+    assert 'never confirmed within its bound' in faults[-1].data['reason']
+    assert not r.kinds(EventKind.MOTION_STOPPED)
+    assert 'unavailable' in r.driver.motion_diagnostics()['0']['stop']['state']
+
+
+def test_a_single_or_replayed_idle_sample_cannot_confirm(rig):
+    r = rig()
+    assert r.open().ok
+    assert r.driver.stop(0, 's').ok
+    assert r.run(lambda: r.driver._guards[0].followup and r.driver._stops[0].stop_barrier >= 0)
+    stop = r.driver._stops[0]
+    poll = stop.stop_barrier + 1
+    r.driver._settle_move(0, poll)
+    time.sleep(.21)
+    r.driver._settle_move(0, poll)  # same observation, not a second sample
+    assert not r.kinds(EventKind.MOTION_STOPPED)
+    r.driver._settle_move(0, poll + 1)
+    assert r.kinds(EventKind.MOTION_STOPPED)
+
+
+@pytest.mark.parametrize('word', ['feed_error', 'upgrading', None])
+def test_non_idle_breaks_quiet_interval(rig, word):
+    r = rig()
+    assert r.open().ok
+    assert r.driver.stop(0, 's').ok
+    assert r.run(lambda: r.driver._guards[0].followup and r.driver._stops[0].stop_barrier >= 0)
+    p = r.driver._stops[0].stop_barrier + 1
+    r.driver._settle_move(0, p)
+    r.driver._apply_status({'slots': [{'index': 0, 'slot_status': word}]}, p + 1)
+    assert r.driver._guards[0].samples == 0
+    assert not r.kinds(EventKind.MOTION_STOPPED)
+
+
+def test_motion_later_than_guard_is_fault_not_silently_unowned(rig):
+    r = rig(config=Ace2Config(assist_mode=ASSIST_BUFFER))
+    r.device.insert(0)
+    r.device.dequeue_delay_s = .9  # deliberately beyond unproven qualification starting value
+    assert r.open().ok
+    assert r.driver.assist(0, True, 'trial:start').ok
+    assert r.run(lambda: r.kinds(EventKind.ASSIST_READY), poll_every=.01)
+    assert r.driver.stop(0, 'trial:stop').ok
+    assert r.run(lambda: r.kinds(EventKind.MOTION_STOPPED), poll_every=.02)
+    assert r.run(lambda: any(e.data.get('unexpected_motion') for e in r.kinds(EventKind.MOTION_FAULT)))
+    assert not r.driver.feed(0, 5, 2, 'new').ok
+    assert r.run(lambda: len(r.device.stop_times) >= 3)
+
+
+def test_mode3_wire_armed_idle_and_no_direction_change_without_off(rig):
+    r = rig(config=Ace2Config(assist_mode=ASSIST_BUFFER))
+    r.device.insert(0)
+    assert r.open().ok
+    assert r.driver.capabilities().rollback_assist
+    assert r.driver.assist(0, True, 'reverse', direction='rollback').ok
+    assert r.run(lambda: r.kinds(EventKind.ASSIST_READY))
+    assert r.device.moves[-1][2] == FEED_MODE_ROLLBACK_ASSIST
+    assert r.device.moves[-1][1] == 0  # no claimed length bound
+    r.device.slots[0].state = 'ready'
+    assert r.run(lambda: r.driver.snapshot().slots[0].motion == 'idle')
+    diag = r.driver.motion_diagnostics()['0']
+    assert diag['armed'] and diag['direction'] == 'rollback'
+    assert not r.driver.assist(0, True, 'forward').ok
+    assert not r.driver.feed(0, 5, 2, 'feed').ok
+    assert not r.driver.retract(0, 5, 2, 'retract').ok
+    assert r.driver.assist(0, False, 'off').ok
+    assert r.run(lambda: r.kinds(EventKind.MOTION_STOPPED))
+    assert r.driver.assist(0, True, 'forward').ok
+
+
+def test_v1_rejects_reverse_assist_before_wire():
+    from openace.drivers.ace1 import Ace1Driver
+    class Session:
+        session = 1
+        connected = True
+    driver = Ace1Driver('ace', Session())
+    assert not driver.capabilities().rollback_assist
+    out = driver.assist(0, True, 'r', direction='rollback')
+    assert not out.ok and 'unsupported on ACE V1' in out.reason
+
+
+def test_reply_from_replaced_stop_with_same_op_cannot_ack_its_successor(rig):
+    r = rig()
+    assert r.open().ok
+    assert r.driver.stop(0, 'recover:stop').ok
+    old = r.driver._stops[0]
+    assert r.driver.stop(0, 'recover:stop').ok
+    new = r.driver._stops[0]
+    from openace.transport.session import Result
+    from openace.protocol.common import Response
+    ack = Result('ace0', r.session.session, 77, 'stop_feed_filament', 'recover:stop',
+                 Response(77, 0, 'success', {}))
+    r.driver._stop_ack_for(0, old, ack)
+    assert new.stop_barrier == -1
+
+
+def test_failed_status_interrupts_the_idle_observation_interval(rig):
+    r = rig()
+    assert r.open().ok
+    assert r.driver.stop(0, 's').ok
+    assert r.run(lambda: r.driver._guards[0].followup and r.driver._stops[0].stop_barrier >= 0)
+    p = r.driver._stops[0].stop_barrier + 1
+    r.driver._settle_move(0, p)
+    from openace.transport.session import Result
+    r.driver._on_status(p + 1, Result('ace0', r.session.session, 77, 'get_status', None, error='timeout'))
+    assert r.driver._guards[0].samples == 0
+    r.driver._settle_move(0, p + 2)
+    assert not r.kinds(EventKind.MOTION_STOPPED)

@@ -1,0 +1,361 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "openACE — deployed architecture · b35d623",
+    "output": "openace-asbuilt.html",
+    "quality_profile": "showcase",
+    "views": [
+      {
+        "id": "command",
+        "label": "Tool and qualification commands",
+        "focus": [
+          "moonraker",
+          "extra",
+          "runtime",
+          "coordinator",
+          "printer",
+          "drivers",
+          "transport",
+          "ace_units"
+        ],
+        "note": "Runtime resolves once; coordinator selects, qualifies, recovers and manages buffer assist behind motion and source tokens."
+      },
+      {
+        "id": "config",
+        "label": "Configuration and inventory",
+        "focus": [
+          "orca",
+          "moonraker",
+          "lane_data",
+          "extra",
+          "model",
+          "savevars"
+        ],
+        "note": "Edits persist before live swap. lane_data serves Orca; unit declarations still require config files. Discovery UI is later."
+      },
+      {
+        "id": "safety",
+        "label": "Abort, stop and evidence",
+        "focus": [
+          "moonraker",
+          "extra",
+          "runtime",
+          "coordinator",
+          "printer",
+          "drivers",
+          "transport"
+        ],
+        "note": "Webhooks abort bypasses the G-code mutex; confirmed stops/barriers govern release. RECOVER can reopen; FORGET marks UNKNOWN."
+      },
+      {
+        "id": "pending",
+        "label": "Verified vs pending",
+        "focus": [
+          "printer",
+          "drivers",
+          "transport",
+          "ace_units"
+        ],
+        "note": "ACE2 h0 capture and assisted 100 mm nozzle flow passed. Normal SELECT rerun, unload/swap, printing, U1 and V1 hardware pending."
+      },
+      {
+        "id": "review",
+        "label": "Unload update under review",
+        "focus": [
+          "coordinator",
+          "printer"
+        ],
+        "note": "unload-tip worktree: full vendor MATERIAL/temperature path, fresh class and nip clearing. Not yet merged or deployed."
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "orca",
+      "type": "external",
+      "label": "OrcaSlicer",
+      "sublabel": "sync · start",
+      "pos": [
+        40,
+        300
+      ],
+      "size": [
+        130,
+        60
+      ]
+    },
+    {
+      "id": "moonraker",
+      "type": "backend",
+      "label": "Moonraker",
+      "sublabel": "HTTP · webhooks",
+      "pos": [
+        230,
+        300
+      ],
+      "size": [
+        130,
+        60
+      ]
+    },
+    {
+      "id": "lane_data",
+      "type": "database",
+      "label": "lane_data",
+      "sublabel": "Moonraker DB",
+      "pos": [
+        230,
+        500
+      ],
+      "size": [
+        130,
+        60
+      ]
+    },
+    {
+      "id": "extra",
+      "type": "backend",
+      "label": "openace.py",
+      "sublabel": "lifecycle · heater",
+      "pos": [
+        420,
+        300
+      ],
+      "size": [
+        130,
+        60
+      ]
+    },
+    {
+      "id": "savevars",
+      "type": "database",
+      "label": "save_variables",
+      "sublabel": "openace_state",
+      "pos": [
+        420,
+        500
+      ],
+      "size": [
+        130,
+        60
+      ]
+    },
+    {
+      "id": "model",
+      "type": "backend",
+      "label": "binding + model",
+      "sublabel": "config · editor",
+      "pos": [
+        420,
+        100
+      ],
+      "size": [
+        130,
+        60
+      ]
+    },
+    {
+      "id": "runtime",
+      "type": "backend",
+      "label": "openace_runtime",
+      "sublabel": "routing · reopen",
+      "pos": [
+        610,
+        300
+      ],
+      "size": [
+        130,
+        60
+      ]
+    },
+    {
+      "id": "coordinator",
+      "type": "backend",
+      "label": "coordinator",
+      "sublabel": "qualify · assist",
+      "pos": [
+        800,
+        300
+      ],
+      "size": [
+        130,
+        60
+      ]
+    },
+    {
+      "id": "printer",
+      "type": "backend",
+      "label": "ZR-Ultra actions",
+      "sublabel": "_CHANGE_TOOL · sensors",
+      "pos": [
+        800,
+        100
+      ],
+      "size": [
+        130,
+        60
+      ]
+    },
+    {
+      "id": "drivers",
+      "type": "backend",
+      "label": "drivers",
+      "sublabel": "ACE 2 · ACE V1",
+      "pos": [
+        990,
+        300
+      ],
+      "size": [
+        130,
+        60
+      ]
+    },
+    {
+      "id": "transport",
+      "type": "backend",
+      "label": "transport",
+      "sublabel": "sessions · deadlines",
+      "pos": [
+        990,
+        500
+      ],
+      "size": [
+        130,
+        60
+      ]
+    },
+    {
+      "id": "ace_units",
+      "type": "external",
+      "label": "ACE units",
+      "sublabel": "ACE2 live · V1 untested",
+      "pos": [
+        1180,
+        500
+      ],
+      "size": [
+        130,
+        60
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Printer host",
+      "wraps": [
+        "moonraker",
+        "lane_data",
+        "extra",
+        "savevars",
+        "model",
+        "runtime",
+        "coordinator",
+        "printer",
+        "drivers",
+        "transport"
+      ]
+    },
+    {
+      "kind": "security-group",
+      "label": "Klipper process (klippy)",
+      "wraps": [
+        "extra",
+        "savevars",
+        "model",
+        "runtime",
+        "coordinator",
+        "printer",
+        "drivers",
+        "transport"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "c1",
+      "from": "orca",
+      "to": "moonraker",
+      "label": "sync",
+      "variant": "emphasis"
+    },
+    {
+      "id": "c2",
+      "from": "moonraker",
+      "to": "extra",
+      "label": "gcode",
+      "variant": "emphasis"
+    },
+    {
+      "id": "c4",
+      "from": "extra",
+      "to": "model",
+      "label": "edit",
+      "fromSide": "top",
+      "toSide": "bottom"
+    },
+    {
+      "id": "c5",
+      "from": "extra",
+      "to": "savevars",
+      "label": "persist",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelDy": 40
+    },
+    {
+      "id": "c6",
+      "from": "moonraker",
+      "to": "lane_data",
+      "label": "rows",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelDy": 40
+    },
+    {
+      "id": "c7",
+      "from": "extra",
+      "to": "runtime",
+      "label": "select",
+      "variant": "emphasis"
+    },
+    {
+      "id": "c8",
+      "from": "runtime",
+      "to": "coordinator",
+      "label": "Selection",
+      "variant": "emphasis"
+    },
+    {
+      "id": "c9",
+      "from": "coordinator",
+      "to": "printer",
+      "label": "actions",
+      "fromSide": "top",
+      "toSide": "bottom"
+    },
+    {
+      "id": "c10",
+      "from": "coordinator",
+      "to": "drivers",
+      "label": "motion / assist",
+      "labelDy": -24
+    },
+    {
+      "id": "c11",
+      "from": "drivers",
+      "to": "transport",
+      "label": "requests",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelDy": 40
+    },
+    {
+      "id": "c12",
+      "from": "transport",
+      "to": "ace_units",
+      "label": "serial"
+    }
+  ]
+}

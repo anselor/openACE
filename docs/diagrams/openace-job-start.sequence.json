@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "openACE — approved mapped-start contract",
+    "output": "openace-job-start.html",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1080,
+      640
+    ],
+    "column_fit": "spread",
+    "views": [
+      {
+        "id": "implemented",
+        "label": "Printer side implemented",
+        "focus": [
+          "moonraker",
+          "runtime",
+          "file"
+        ],
+        "note": "Start wrappers freeze the map. Enhanced Orca end-to-end acceptance is pending; an ordinary start freezes the default map."
+      },
+      {
+        "id": "optional",
+        "label": "Optional / owned commands",
+        "focus": [
+          "slicer",
+          "runtime",
+          "file"
+        ],
+        "note": "PREHEAT is optional. T<n> routes only with ownership; otherwise use OPENACE_SELECT. Terminal cleanup uses hooks plus polling."
+      }
+    ]
+  },
+  "participants": [
+    {
+      "id": "slicer",
+      "type": "external",
+      "label": "OrcaSlicer"
+    },
+    {
+      "id": "moonraker",
+      "type": "backend",
+      "label": "Moonraker"
+    },
+    {
+      "id": "runtime",
+      "type": "backend",
+      "label": "openACE",
+      "sublabel": "Klipper authority"
+    },
+    {
+      "id": "file",
+      "type": "backend",
+      "label": "Print file",
+      "sublabel": "virtual SD execution"
+    }
+  ],
+  "messages": [
+    {
+      "id": "step-1",
+      "from": "slicer",
+      "to": "moonraker",
+      "y": 160,
+      "label": "Query openace status",
+      "variant": "default"
+    },
+    {
+      "id": "step-2",
+      "from": "moonraker",
+      "to": "runtime",
+      "y": 191,
+      "label": "Read native contract",
+      "variant": "default"
+    },
+    {
+      "id": "step-3",
+      "from": "moonraker",
+      "to": "slicer",
+      "y": 222,
+      "label": "Capabilities, topology, inventory",
+      "variant": "return"
+    },
+    {
+      "id": "step-4",
+      "from": "slicer",
+      "to": "moonraker",
+      "y": 253,
+      "label": "Upload G-code",
+      "variant": "emphasis"
+    },
+    {
+      "id": "step-5",
+      "from": "moonraker",
+      "to": "slicer",
+      "y": 284,
+      "label": "Confirmed file path",
+      "variant": "return"
+    },
+    {
+      "id": "step-6",
+      "from": "slicer",
+      "to": "moonraker",
+      "y": 315,
+      "label": "POST gcode/script",
+      "variant": "emphasis"
+    },
+    {
+      "id": "step-7",
+      "from": "moonraker",
+      "to": "runtime",
+      "y": 346,
+      "label": "SDCARD_PRINT_FILE + OPENACE_MAP",
+      "variant": "emphasis",
+      "note": "Validate and freeze map"
+    },
+    {
+      "id": "step-8",
+      "from": "runtime",
+      "to": "file",
+      "y": 377,
+      "label": "Delegate to original start",
+      "variant": "emphasis"
+    },
+    {
+      "id": "step-9",
+      "from": "file",
+      "to": "runtime",
+      "y": 408,
+      "label": "MMU_SLICER_TOOL_MAP lines",
+      "variant": "default",
+      "note": "Per-tool expectations"
+    },
+    {
+      "id": "step-10",
+      "from": "file",
+      "to": "runtime",
+      "y": 439,
+      "label": "OPENACE_PREHEAT (optional)",
+      "variant": "default",
+      "note": "Heat only another head"
+    },
+    {
+      "id": "step-11",
+      "from": "file",
+      "to": "runtime",
+      "y": 470,
+      "label": "T<n> (owned) / OPENACE_SELECT",
+      "variant": "emphasis"
+    },
+    {
+      "id": "step-12",
+      "from": "runtime",
+      "to": "file",
+      "y": 501,
+      "label": "Continue after readiness",
+      "variant": "return"
+    },
+    {
+      "id": "step-13",
+      "from": "file",
+      "to": "runtime",
+      "y": 532,
+      "label": "End / cancel / failure",
+      "variant": "dashed",
+      "note": "Hooks + status reconciliation"
+    }
+  ]
+}

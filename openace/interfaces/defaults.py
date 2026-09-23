@@ -1,0 +1,44 @@
+"""Installation-geometry defaults, defined ONCE.
+
+Phase 2 (2026-09-23). These numbers previously appeared three times each: as a `CoordinatorConfig`
+field default, as an `OpenACEConfig` field default, and again as the fallback in `parse_config`. In
+production the coordinator's copy is always overwritten field-by-field from the parsed config, so the
+duplication caused no live bug -- but three literals that must agree, kept in step by hand, is exactly
+the kind of thing that silently drifts and then only shows up on hardware.
+
+This module is in `interfaces` because both the coordinator and the binding may import it without
+either depending on the other.
+
+Every value here was originally a literal in the coordinator, and none of them enters the learned-
+clearance fingerprint: changing one does not invalidate a measured route.
+"""
+
+#: The hub merger's spring travel that a retreating filament must clear.
+HUB_SPRING_MM = 30
+
+#: Unknown-position recovery: each source's identifying withdrawal. Must exceed HUB_SPRING_MM.
+PRECLEAR_MM = 50
+
+#: The normal full rollback of a departing filament.
+RETRACT_MM = 900
+
+#: One extruder reverse step with rollback assist, bounded by the target's retract contract (1..40).
+ASSISTED_REVERSE_STEP_MM = 25
+
+#: The most a sensor-guided feed may command. Must exceed FEED_RETRY_MM.
+FEED_TO_SENSOR_MM = 1200
+
+#: How far a feed retry advances before checking again.
+FEED_RETRY_MM = 200
+
+#: The travel budget for an adaptive swap.
+ADAPTIVE_TRAVEL_MM = 6000
+
+#: Speed of the first leg of a load over a remembered route, mm/s. 0 disables the fast leg.
+FAST_LOAD_SPEED = 100
+
+#: The fraction of a remembered arrival distance that fast leg covers.
+FAST_LOAD_FRACTION = 0.85
+
+#: How close a heater must be to its target before openACE treats it as ready, in degrees.
+TEMP_TOLERANCE = 10

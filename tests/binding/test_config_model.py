@@ -1,0 +1,150 @@
+import pytest
+from openace.binding.config_model import ConfigError, OpenACEConfig, build_topology, parse_config
+
+
+def base():
+    return ({"printer_adapter": "zr_ultra"},
+            {"h0": {"extruder": "extruder", "feed": "ace", "toolhead_sensor": "filament_switch_sensor filament0"},
+             "h1": {"extruder": "extruder1", "feed": "direct"}},
+            {"ace0": {"generation": "ace2", "usb_serial": "ABC"}})
+
+
+def test_defaults_and_parsing():
+    cfg, heads, units = parse_config(*base())
+    assert cfg.max_virtual_tools == 32 and cfg.temp_tolerance == 10 and cfg.job_poll_interval == 2.0
+    # Ownership defaults to `auto`: recognised vendor tool commands are taken over unless the target declines.
+    assert cfg.own_tool_commands == "auto"
+    assert heads[0].toolhead_sensor == "filament_switch_sensor filament0" and heads[1].feed == "direct"
+    assert units[0].generation == "ace2" and units[0].slots == 4
+    topo = build_topology(heads, units)
+    assert set(topo.heads) == {"h0", "h1"} and "ace0" in topo.units
+
+
+def test_ownership_can_be_opted_in():
+    cfg, _, _ = parse_config({"printer_adapter": "zr_ultra", "own_tool_commands": "auto"}, base()[1], base()[2])
+    assert cfg.own_tool_commands == "auto"
+
+
+def test_vendor_macro_names_are_unset_in_the_general_model_and_come_from_the_target():
+    """Separation batch A (2026-09-21): no printer's macro names are defaults of the general model; the
+    adapter's TargetDefaults fill what the operator left unset, an explicit value wins, an explicit
+    blank is an error rather than a silent fallback (Codex)."""
+    from openace.binding.target import TargetDefaults, resolve_target
+    cfg, _, _ = parse_config(*base())
+    assert (cfg.change_tool_macro, cfg.park_macro, cfg.unload_prep_macro, cfg.purge_macro,
+            cfg.wipe_macro, cfg.mount_hall, cfg.mount_hall_band) == (None,) * 7
+    target = TargetDefaults(macros={"park": "MY_PARK", "wipe": "MY_WIPE"}, mount_hall="hall",
+                            mount_hall_band=(1.0, 2.0))
+    resolved = resolve_target(cfg, target)
+    assert resolved.macros == {"park": "MY_PARK", "wipe": "MY_WIPE"}       # no entry for roles the target lacks
+    assert resolved.mount_hall == "hall" and resolved.mount_hall_band == (1.0, 2.0)
+    cfg, _, _ = parse_config({"printer_adapter": "zr_ultra", "park_macro": "PARK_TOOLHEAD",
+                              "mount_hall": "other", "mount_hall_band": "3, 4"}, base()[1], base()[2])
+    assert cfg.park_macro == "PARK_TOOLHEAD"
+    resolved = resolve_target(cfg, target)
+    assert resolved.macros["park"] == "PARK_TOOLHEAD" and resolved.macros["wipe"] == "MY_WIPE"
+    assert resolved.mount_hall == "other" and resolved.mount_hall_band == (3.0, 4.0)
+    with pytest.raises(ConfigError, match="park_macro"):
+        parse_config({"printer_adapter": "zr_ultra", "park_macro": "  "}, base()[1], base()[2])
+    assert resolve_target(parse_config(*base())[0], TargetDefaults()).macros == {}
+
+
+def test_printer_adapter_must_be_a_discovered_adapter_when_the_host_says_which_exist():
+    with pytest.raises(ConfigError, match="openace_adapter_prusa.py"):
+        parse_config({"printer_adapter": "prusa"}, base()[1], base()[2], adapters={"zr_ultra", "u1"})
+    cfg, _, _ = parse_config({"printer_adapter": "prusa"}, base()[1], base()[2])   # no view: not checked here
+    assert cfg.printer_adapter == "prusa"
+
+
+def test_moonraker_url_accepts_http_and_https():
+    cfg, _, _ = parse_config({"printer_adapter": "zr_ultra", "moonraker_url": "https://host:7125"},
+                             base()[1], base()[2])
+    assert cfg.moonraker_url == "https://host:7125"
+
+
+# ------------------------------------------------- hw fixes round 2, D6: capture options and the gate token
+
+
+def test_capture_options_default_to_unset_and_step_5():
+    _cfg, heads, _units = parse_config(*base())
+    assert heads[0].capture_mm == 0 and heads[0].capture_step_mm == 5
+    assert heads[1].capture_mm == 0 and heads[1].capture_step_mm == 5
+
+
+def test_capture_options_are_whole_millimetres():
+    main, heads, units = base()
+    heads["h0"] = dict(heads["h0"], capture_mm="23", capture_step_mm=" 4 ")
+    _cfg, parsed, _units = parse_config(main, heads, units)
+    assert parsed[0].capture_mm == 23 and parsed[0].capture_step_mm == 4
+    assert isinstance(parsed[0].capture_mm, int) and isinstance(parsed[0].capture_step_mm, int)
+
+
+def test_buffer_mode_is_explicit_and_only_for_ace2():
+    main, heads, units = base()
+    units['ace0']['assist_mode'] = 'buffer'
+    cfg, _, parsed = parse_config(main, heads, units)
+    assert parsed[0].assist_mode == 'buffer'
+    units['ace0']['generation'] = 'ace'
+    with pytest.raises(ConfigError, match='buffer'):
+        parse_config(main, heads, units)
+
+
+@pytest.mark.parametrize('value', ['nan', 'inf', '-inf', '-1'])
+def test_standby_temperature_must_be_finite_and_nonnegative(value):
+    main, heads, units = base()
+    main['standby_temp'] = value
+    with pytest.raises(ConfigError, match='standby_temp'):
+        parse_config(main, heads, units)
+
+
+def test_standby_default_and_warm_setting():
+    main, heads, units = base()
+    assert parse_config(main, heads, units)[0].standby_temp == 0
+    assert OpenACEConfig('zr_ultra').standby_temp == 0
+    main['standby_temp'] = '140.5'
+    assert parse_config(main, heads, units)[0].standby_temp == 140.5
+
+
+def test_installation_geometry_options_default_to_the_former_literals_and_are_bounded():
+    """Separation batch C (2026-09-21): the hub's spring travel, the pre-clear, the normal rollback, the
+    assisted reverse step and the feed envelope are [openace] options with the coordinator's former
+    literals as defaults, whole millimetres where commands are integers, cross-checked."""
+    cfg, _, _ = parse_config(*base())
+    assert (cfg.hub_spring_mm, cfg.preclear_mm, cfg.retract_mm, cfg.assisted_reverse_step_mm,
+            cfg.fast_load_speed, cfg.fast_load_fraction, cfg.feed_to_sensor_mm) == (30, 50, 900, 25, 100, 0.85, 1200)
+    cfg, _, _ = parse_config({"printer_adapter": "zr_ultra", "hub_spring_mm": "40", "preclear_mm": "70",
+                              "retract_mm": "1100", "assisted_reverse_step_mm": "40", "fast_load_speed": "0",
+                              "fast_load_fraction": "0.5", "feed_to_sensor_mm": "1500"}, base()[1], base()[2])
+    assert (cfg.hub_spring_mm, cfg.preclear_mm, cfg.retract_mm, cfg.assisted_reverse_step_mm,
+            cfg.fast_load_speed, cfg.fast_load_fraction, cfg.feed_to_sensor_mm) == (40, 70, 1100, 40, 0, 0.5, 1500)
+    for bad in ({"assisted_reverse_step_mm": "41"},          # beyond the target's retract contract (1..40)
+                {"assisted_reverse_step_mm": "2.5"},         # commands are whole millimetres
+                {"preclear_mm": "30"},                       # must exceed hub_spring_mm (30)
+                {"hub_spring_mm": "60"},                     # preclear 50 no longer exceeds it
+                {"feed_to_sensor_mm": "150"},                # feed_retry_mm 200 must stay below it
+                {"fast_load_fraction": "1.5"}, {"fast_load_fraction": "nan"}, {"retract_mm": "10"}):
+        with pytest.raises(ConfigError):
+            parse_config(dict({"printer_adapter": "zr_ultra"}, **bad), base()[1], base()[2])
+
+
+def test_physical_extruder_index_is_declared_or_derived_and_must_be_a_permutation():
+    """Batch C: the physical index is declared with extruder_index, else derived from the
+    extruder/extruderN name; a custom name needs the option; duplicates and sparse layouts are
+    refused because tool-command takeover scans T0..T<heads-1> by index."""
+    cfg, heads, units = parse_config(*base())
+    topo = build_topology(heads, units)
+    assert [topo.heads[h].extruder_index for h in ("h0", "h1")] == [0, 1]
+    heads_cfg = {"h0": {"extruder": "left_hotend", "extruder_index": "1"},
+                 "h1": {"extruder": "right_hotend", "extruder_index": "0"}}
+    _, heads, units = parse_config({"printer_adapter": "zr_ultra"}, heads_cfg, base()[2])
+    topo = build_topology(heads, units)
+    assert topo.heads["h0"].extruder_index == 1 and topo.heads["h1"].extruder_index == 0
+    assert topo.head_for_extruder("right_hotend") == "h1"
+    with pytest.raises(ConfigError, match="extruder_index"):
+        parse_config({"printer_adapter": "zr_ultra"}, {"h0": {"extruder": "left_hotend"}}, base()[2])
+    with pytest.raises(ConfigError, match="already used"):
+        parse_config({"printer_adapter": "zr_ultra"},
+                     {"h0": {"extruder": "extruder"}, "h1": {"extruder": "extruder1", "extruder_index": "0"}}, base()[2])
+    with pytest.raises(ConfigError, match="exactly 0..1"):
+        parse_config({"printer_adapter": "zr_ultra"},
+                     {"h0": {"extruder": "extruder"}, "h1": {"extruder": "extruder3"}}, base()[2])

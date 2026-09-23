@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openace"
+version = "0.1.0"
+description = "AnyCubic ACE / ACE 2 support for Klipper tool changers"
+license = {text = "GPL-3.0-or-later"}
+requires-python = ">=3.8"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7", "pyserial>=3.4", "jinja2>=3.0"]
+
+[tool.setuptools.packages.find]
+include = ["openace*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["production_stall_moves: run with the production MotionProgress.STALL_MOVES instead of the legacy two-observation fixtures"]

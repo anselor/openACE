@@ -1,0 +1,345 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "openACE — implementation and hardware status · 2026-09-18",
+    "output": "openace-status.html",
+    "quality_profile": "showcase",
+    "views": [
+      {
+        "id": "done",
+        "label": "Core merged",
+        "focus": [
+          "model",
+          "protocol",
+          "coordinator"
+        ],
+        "note": "Model, codecs and coordinator are merged. Simulation coverage does not qualify hardware."
+      },
+      {
+        "id": "p2",
+        "label": "Binding deployed",
+        "focus": [
+          "openace",
+          "savevars",
+          "lane_data",
+          "moonraker"
+        ],
+        "note": "ZR-Ultra install, rollback, status and command preservation checked; Orca and mapped-print acceptance remain pending."
+      },
+      {
+        "id": "p34",
+        "label": "ZR-Ultra qualification",
+        "focus": [
+          "ace_transport",
+          "ace_units",
+          "adapter",
+          "vendor_t"
+        ],
+        "note": "ACE2 identification, reconnect, h0 capture and assisted 100 mm pull passed. Full unload/swap/printing and U1 remain pending."
+      },
+      {
+        "id": "p5",
+        "label": "Slicer integration pending",
+        "focus": [
+          "orca",
+          "moonraker"
+        ],
+        "note": "Enhanced Orca contract is approved. End-to-end mapping, expectations and speculative preheat still need acceptance."
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "orca",
+      "type": "external",
+      "label": "OrcaSlicer",
+      "sublabel": "P5 Orca",
+      "pos": [
+        40,
+        300
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "moonraker",
+      "type": "backend",
+      "label": "Moonraker",
+      "sublabel": "existing",
+      "pos": [
+        280,
+        300
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "lane_data",
+      "type": "database",
+      "label": "lane_data",
+      "sublabel": "P2 merged",
+      "pos": [
+        280,
+        500
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "openace",
+      "type": "backend",
+      "label": "openace.py",
+      "sublabel": "P2 merged",
+      "pos": [
+        520,
+        300
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "model",
+      "type": "backend",
+      "label": "Core model",
+      "sublabel": "P1 ✓ done",
+      "pos": [
+        520,
+        110
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "protocol",
+      "type": "backend",
+      "label": "Protocol",
+      "sublabel": "P1 ✓ done",
+      "pos": [
+        1000,
+        110
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "savevars",
+      "type": "database",
+      "label": "save_variables",
+      "sublabel": "P2 merged",
+      "pos": [
+        520,
+        500
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "adapter",
+      "type": "backend",
+      "label": "Printer adapter",
+      "sublabel": "ZR · U1 pending",
+      "pos": [
+        760,
+        500
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "vendor_t",
+      "type": "backend",
+      "label": "Klipper printer",
+      "sublabel": "existing",
+      "pos": [
+        760,
+        700
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "ace_transport",
+      "type": "backend",
+      "label": "ACE drivers",
+      "sublabel": "P3 drivers",
+      "pos": [
+        1000,
+        300
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "ace_units",
+      "type": "external",
+      "label": "ACE units",
+      "sublabel": "ACE2 · partial",
+      "pos": [
+        1220,
+        300
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "coordinator",
+      "type": "backend",
+      "label": "Coordinator",
+      "sublabel": "qualify · assist",
+      "pos": [
+        760,
+        300
+      ],
+      "size": [
+        120,
+        60
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Printer host (Linux board)",
+      "wraps": [
+        "moonraker",
+        "lane_data",
+        "openace",
+        "model",
+        "protocol",
+        "savevars",
+        "adapter",
+        "vendor_t",
+        "ace_transport",
+        "coordinator"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "orca-moonraker",
+      "from": "orca",
+      "to": "moonraker",
+      "label": "upload · sync",
+      "variant": "emphasis"
+    },
+    {
+      "id": "moonraker-openace",
+      "from": "moonraker",
+      "to": "openace",
+      "label": "gcode",
+      "variant": "emphasis"
+    },
+    {
+      "id": "openace-model",
+      "from": "openace",
+      "to": "model",
+      "label": "resolve"
+    },
+    {
+      "id": "openace-savevars",
+      "from": "openace",
+      "to": "savevars",
+      "label": "persist",
+      "labelDy": 60
+    },
+    {
+      "id": "openace-lane",
+      "from": "openace",
+      "to": "lane_data",
+      "label": "inventory",
+      "variant": "dashed",
+      "labelDy": 60
+    },
+    {
+      "id": "openace-coordinator",
+      "from": "openace",
+      "to": "coordinator",
+      "label": "execute",
+      "variant": "emphasis"
+    },
+    {
+      "id": "adapter-vendor",
+      "from": "adapter",
+      "to": "vendor_t",
+      "label": "physical actions",
+      "labelDy": 60,
+      "labelDx": -40
+    },
+    {
+      "id": "coordinator-transport",
+      "from": "coordinator",
+      "to": "ace_transport",
+      "label": "feed / retract",
+      "variant": "emphasis"
+    },
+    {
+      "id": "transport-protocol",
+      "from": "ace_transport",
+      "to": "protocol",
+      "label": "frames"
+    },
+    {
+      "id": "transport-units",
+      "from": "ace_transport",
+      "to": "ace_units",
+      "label": "USB",
+      "variant": "emphasis"
+    },
+    {
+      "id": "coordinator-adapter",
+      "from": "coordinator",
+      "to": "adapter",
+      "label": "head actions",
+      "variant": "emphasis",
+      "labelDy": 60,
+      "labelDx": -50
+    },
+    {
+      "id": "transport-feedback",
+      "from": "ace_transport",
+      "to": "coordinator",
+      "label": "unit events",
+      "variant": "dashed",
+      "labelDy": 35
+    },
+    {
+      "id": "printer-feedback",
+      "from": "adapter",
+      "to": "coordinator",
+      "label": "printer events",
+      "variant": "dashed",
+      "labelDx": 55
+    },
+    {
+      "id": "printer-state",
+      "from": "vendor_t",
+      "to": "adapter",
+      "label": "sensors / state",
+      "variant": "dashed",
+      "labelDx": 60
+    }
+  ]
+}

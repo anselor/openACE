@@ -1,0 +1,49 @@
+name: gate
+
+# The gate is the WHOLE suite, not a subset of directories. Running four of eleven was the habit for
+# months, and a broken installer test sat undetected in one of the seven that were skipped.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.8 is the syntax floor, 3.9 is what a printer board typically runs, 3.11 is the newest
+        # target seen in the field. Keep all three: 3.12 and later SKIP the installer tests, so a
+        # matrix that only ran the newest would go green while testing less than it appears to.
+        python: ["3.8", "3.9", "3.11"]
+    name: python ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[test]"
+      - name: Run the gate
+        # The ACE 1 emulator is vendored under third_party/, so this flag turns a missing checkout into
+        # a failure rather than a silent skip: the V1 baseline is part of the gate, not optional.
+        env:
+          OPENACE_REQUIRE_UPSTREAM_EMULATOR: "1"
+        run: python -m pytest -q
+
+  imports:
+    runs-on: ubuntu-latest
+    name: import hygiene
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.8"
+      - name: Core must not import Klipper, and the extras must not import serial
+        run: |
+          python -m compileall -q openace tests klipper install scripts
+          python scripts/check_imports.py openace --allow-in serial=openace/transport/serial_port.py
+          python scripts/check_imports.py klipper --forbid serial
+          bash -n install/install.sh && bash -n install/uninstall.sh

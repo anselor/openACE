@@ -1,0 +1,79 @@
+{
+  "provenance": {
+    "commit": "d7145cf57ede717a8d92506ea8acc05371e99e26",
+    "file": "emulator/main.py",
+    "kind": "upstream-emulator",
+    "note": "Copied verbatim from the pinned emulator's fixed get_status reply. It is UPSTREAM's idea of a V1 status frame, not a hardware capture: the emulator answers every request with this one document. Note what it does NOT contain -- no per-slot slot_status -- which is why V1 motion is resolved from the unit-level status.",
+    "source": "https://github.com/printers-for-people/ACEResearch",
+    "symbol": "process_frame"
+  },
+  "response": {
+    "code": 0,
+    "id": 100,
+    "msg": "success",
+    "result": {
+      "cont_assist_time": 0.0,
+      "dryer_status": {
+        "duration": 0,
+        "remain_time": 0,
+        "status": "stop",
+        "target_temp": 0
+      },
+      "enable_rfid": 1,
+      "fan_speed": 7000,
+      "feed_assist_count": 0,
+      "slots": [
+        {
+          "color": [
+            0,
+            0,
+            0
+          ],
+          "index": 0,
+          "rfid": 1,
+          "sku": "",
+          "status": "ready",
+          "type": ""
+        },
+        {
+          "color": [
+            0,
+            0,
+            0
+          ],
+          "index": 1,
+          "rfid": 1,
+          "sku": "",
+          "status": "ready",
+          "type": ""
+        },
+        {
+          "color": [
+            0,
+            0,
+            0
+          ],
+          "index": 2,
+          "rfid": 1,
+          "sku": "",
+          "status": "ready",
+          "type": ""
+        },
+        {
+          "color": [
+            0,
+            0,
+            0
+          ],
+          "index": 3,
+          "rfid": 1,
+          "sku": "",
+          "status": "ready",
+          "type": ""
+        }
+      ],
+      "status": "ready",
+      "temp": 24
+    }
+  }
+}
