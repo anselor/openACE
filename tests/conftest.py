@@ -1,3 +1,4 @@
+from openace.interfaces.types import ASSIST_BOUNDED, AssistCaps
 import pytest
 from openace.interfaces.types import HeadCapabilities, PrinterCapabilities, UnitCapabilities
 from openace.model.topology import Head, Unit, Destination, Topology
@@ -9,8 +10,9 @@ from tests.emulator.clock import FakeClock
 from tests.emulator.unit_sim import UnitSim
 from tests.emulator.printer_sim import PrinterSim
 
-UCAPS = UnitCapabilities(feed_assist=True, rfid=True, dryer=True, max_feed_mm=3000, max_feed_s=120.0,
-                         concurrent_slots=False, stop_survives_disconnect=False, assist_device_bounded=True)
+UCAPS = UnitCapabilities(rfid=True, dryer=True, max_feed_mm=3000, max_feed_s=120.0,
+                         concurrent_slots=False, stop_survives_disconnect=False,
+                         assist=AssistCaps(kind=ASSIST_BOUNDED, bounded=True))
 
 
 def build_rig(second_unit=False):
@@ -19,12 +21,19 @@ def build_rig(second_unit=False):
     units = {"ace0": Unit("ace0", "ace2", "usb_serial:X")}
     if second_unit:
         units["ace1"] = Unit("ace1", "ace", "usb_path:1-1.4")
-    topo = Topology({"h0": Head("h0", "extruder", "ace", "s0"), "h1": Head("h1", "extruder1", "ace", "s1"),
-                     "h2": Head("h2", "extruder2", "direct", "s2")}, units)
-    topo.wire("h0", "ace0", [0, 1]); topo.wire("h1", "ace0", [2, 3])
+    topo = Topology({"h0": Head("h0", "extruder", "s0"), "h1": Head("h1", "extruder1", "s1"),
+                     "h2": Head("h2", "extruder2", "s2")}, units)
+    # 2026-09-24: a tool IS the route. There is no separate wiring step; declaring each tool declares
+    # which head its slot reaches, and the routes are derived from the tools. Same numbering as before:
+    # T0,T1 = h0 <- ace0:0,1; T2,T3 = h1 <- ace0:2,3; [T4 = h1 <- ace1:0]; last = h2 by hand.
+    tools = [Destination("h0", "ace0", 0), Destination("h0", "ace0", 1),
+             Destination("h1", "ace0", 2), Destination("h1", "ace0", 3)]
     if second_unit:
-        topo.wire("h1", "ace1", [0])
-    default = DefaultToolMap(); default.regenerate(topo, "head_major")  # T0,T1=h0; T2,T3=h1(ace0); [T4=h1(ace1)]; last=h2
+        tools.append(Destination("h1", "ace1", 0))
+    tools.append(Destination("h2"))
+    default = DefaultToolMap()
+    for tool, d in enumerate(tools):
+        default.assign(tool, d, topo)
     identities = {"ace0:%d" % i: FilamentIdentity("PLA", "#%02X0000" % (40 * i), 210, 60) for i in range(4)}
     if second_unit:
         identities["ace1:0"] = FilamentIdentity("PETG", "#00FF00", 240, 80)
@@ -66,3 +75,4 @@ def rig():
 @pytest.fixture
 def rig2():
     return build_rig(second_unit=True)
+

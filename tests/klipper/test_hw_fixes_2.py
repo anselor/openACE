@@ -25,6 +25,8 @@ import os
 
 import pytest
 
+from openace.interfaces.printer import PrinterHead, PrinterHeads
+
 from openace.binding.config_model import ConfigError, parse_config
 from openace.interfaces.types import EventKind
 from tests.klipper.fake_klippy import FakeCommandError, FakeDelayedGcode
@@ -313,7 +315,8 @@ def test_a_failure_after_the_macro_changed_modal_state_restores_it_and_keeps_the
     before = caller_state(r)
     r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_EXTRUDE").on_call = \
         bracket_body(r, EXTRUDE_BODY, raise_after=4)
-    assert r["adapter"].extrude("h0", 5, "op-1:capture:0:ext").ok
+    with pytest.raises(FakeCommandError):
+        r["adapter"].extrude("h0", 5, "op-1:capture:0:ext")
     assert not kinds(r["events"], EventKind.ACTION_DONE)
     reasons = failed_reasons(r)
     assert reasons == ["injected macro failure; gcode state restored"]
@@ -338,7 +341,8 @@ def test_the_next_invocation_failing_before_its_own_save_cannot_restore_an_older
     current = gmove(r).get_status()
     assert current["absolute_extrude"] is False and current["speed_factor"] == 0.75
     macro.on_call = bracket_body(r, EXTRUDE_BODY, raise_after=0)   # before the macro's own SAVE
-    assert r["adapter"].extrude("h0", 3, "op-1:capture:1:ext").ok
+    with pytest.raises(FakeCommandError):
+        r["adapter"].extrude("h0", 3, "op-1:capture:1:ext")
     assert failed_reasons(r) == ["injected macro failure; gcode state restored"]
     assert gmove(r).get_status() == current                       # not the first invocation's M82/S50
     saves = [i for i, line in enumerate(gmove(r).log) if line == "SAVE_GCODE_STATE NAME=_openace_outer"]
@@ -357,7 +361,8 @@ def test_a_restore_that_fails_is_appended_to_the_original_error(make):
     move.cmd_RESTORE_GCODE_STATE = broken
     r["printer"].lookup_object("gcode").register_command("RESTORE_GCODE_STATE", None)
     r["printer"].lookup_object("gcode").register_command("RESTORE_GCODE_STATE", broken)
-    assert r["adapter"].extrude("h0", 5, "op-1:capture:0:ext").ok
+    with pytest.raises(FakeCommandError):
+        r["adapter"].extrude("h0", 5, "op-1:capture:0:ext")
     assert failed_reasons(r) == ["injected macro failure; could not restore gcode state: Unknown g-code "
                                  "state: _openace_outer"]
 
@@ -372,7 +377,8 @@ def test_on_shutdown_nothing_is_dispatched_after_the_failure(make):
         printer.invoke_shutdown("mcu lost")
         raise FakeCommandError("Lost communication with MCU")
     printer.lookup_object("gcode_macro _OPENACE_ZRU_EXTRUDE").on_call = shutdown_mid_macro
-    assert r["adapter"].extrude("h0", 5, "op-1:capture:0:ext").ok
+    with pytest.raises(FakeCommandError):
+        r["adapter"].extrude("h0", 5, "op-1:capture:0:ext")
     reasons = failed_reasons(r)
     assert len(reasons) == 1 and reasons[0].startswith("Lost communication with MCU")
     assert "gcode state" not in reasons[0]
@@ -400,7 +406,8 @@ def test_a_failed_outer_save_is_a_refusal_before_the_macro_and_restores_nothing(
     r = make()
     gcode = r["printer"].lookup_object("gcode")
     gcode.register_command("SAVE_GCODE_STATE", None)
-    assert r["adapter"].park("h0", "op:park").ok
+    with pytest.raises(FakeCommandError):
+        r["adapter"].park("h0", "op:park")
     assert not r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_PARK").calls
     reasons = failed_reasons(r)
     assert reasons[0].startswith("could not save gcode state before park:")
@@ -570,6 +577,9 @@ def test_quiet_fails_by_name_when_the_sensor_cannot_be_found_or_read(make):
     assert not ok and "filament0" in reason and "not a registered object" in reason
     heads = r["host"].store.topology.heads
     heads["h1"] = dataclasses.replace(heads["h1"], toolhead_sensor=None)
+    r["adapter"].heads = PrinterHeads(
+        PrinterHead(h.id, h.extruder, h.extruder_index, h.toolhead_sensor)
+        for h in heads.values())
     ok, reason = r["adapter"].quiet_sensor("h1")
     assert not ok and "no toolhead_sensor" in reason
     assert r["adapter"].restore_sensor("h0") == (True, "")             # nothing was recorded
@@ -867,7 +877,11 @@ def test_unload_vendor_wait_uses_physical_head_and_restores_handlers(make, outco
         heaters.on_tick = lambda unused: aborted.__setitem__(0, True)
     elif outcome == "shutdown":
         heaters.on_tick = lambda unused: r["printer"].invoke_shutdown("heater failure")
-    assert r["adapter"].unload_prep("h0", "PLA", "op:unload").ok
+    if outcome in ("error", "shutdown"):
+        with pytest.raises(FakeCommandError):
+            r["adapter"].unload_prep("h0", "PLA", "op:unload")
+    else:
+        assert r["adapter"].unload_prep("h0", "PLA", "op:unload").ok
     assert heaters.calls[-1] == ("extruder", 250., True)
     assert heaters.waits
     assert {name: gcode._handlers.get(name) for name in previous} == previous

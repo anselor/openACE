@@ -34,7 +34,8 @@ def test_zero_shutdown_budget_does_not_start_followup_work(rig):
     try:
         r.obj._await_shutdown_delivery([('ace0', 0, runtime.session, result)], 'zero budget')
         assert not calls
-        assert r.obj.shutdown_stop_delivery['ace0']['bounded-stop:followup'] == 'timed out'
+        # The follow-up was still due, so the stop's delivery is incomplete: timed out, not written.
+        assert r.obj.shutdown_stop_delivery['ace0']['bounded-stop'] == 'timed out'
     finally:
         driver.service_stops = original
 
@@ -49,6 +50,8 @@ def test_stop_admission_wakes_idle_poller_without_exceeding_active_cadence():
             calls.append(reactor.monotonic())
         def next_poll_interval(self):
             return 2.0
+        def set_activity_listener(self, listener):
+            self.activity_callback = listener
     driver = Driver()
     poller = load_extra('openace_runtime').UnitPoller(reactor, driver)
     poller.start()

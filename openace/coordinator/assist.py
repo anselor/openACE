@@ -1,20 +1,36 @@
 """ACE2 buffer-mode ownership. Regulation is not a length bound or a disconnect guarantee."""
-from ..interfaces.types import slot_presence_refusal, EventKind
+from ..interfaces.types import AssistUse, slot_presence_refusal, EventKind
 from ..model.loaded import Evidence, HeadLoad
 from .reservations import unit_keys
+from .unit_caps import assist_required_while_loading, buffer_assist
+from .assist_state import (ASSIST_ENABLED, ASSIST_STARTING, ASSIST_STOPPING,
+                           ASSIST_UNCERTAIN, AssistOwners)
+from .operations import Commit, HoldForOperator
 
 
 class BufferAssistMixin:
+    def _drop_buffer_owner(self, head):
+        """Remove a head's owner AND anything kept for it off the published record (Codex, 2026-09-27)."""
+        owner = self.buffer_owners.pop(head, None)
+        if owner is not None:
+            edge = getattr(self, "_edge_stops", {}).pop(owner.owner_id, None)
+            if edge is not None:
+                try:
+                    self.motion_executor.cancel_stop(edge)
+                except Exception:
+                    pass
+        return owner
+
     def _init_buffer_assist(self):
         self._preparing_select = None
-        self.buffer_owners = {}       # head -> owner, including unconfirmed stops
+        self.buffer_owners = AssistOwners()  # includes owners whose stop is unconfirmed
         self._buffer_sessions = {}   # session reconciled by explicit assist-off/stop
 
     def _buffer_required(self, d):
-        return not d.is_direct and getattr(self.units[d.unit], "requires_buffer_assist", False)
+        return not d.is_direct and assist_required_while_loading(self.units[d.unit])
 
     def _buffer_mode(self, unit):
-        return getattr(getattr(unit, "config", None), "assist_mode", "disabled") == "buffer"
+        return buffer_assist(unit)
 
     def _buffer_preflight(self, d):
         if not self._buffer_required(d):
@@ -29,35 +45,66 @@ class BufferAssistMixin:
         return slot_presence_refusal(d.unit, d.slot, snap.slots)   # positive presence only; empty/unknown distinct
 
     def buffer_status(self):
-        return {h: {k: v for k, v in o.items() if k != "destination"}
-                for h, o in self.buffer_owners.items()}
+        """Return an explicit JSON-safe DTO projection, never live owner state."""
+        return self.buffer_owners.status()
+
+    def assist_alerts(self):
+        """Track 1 I9 (M16): one critical alert per assist owner whose stop is unconfirmed. The owner
+        stays registered until a confirmed stop resolves it, so the alert clears by itself. The ACE 2
+        feeds without bound when nothing pulls (2026-09-19 incident): openACE cannot stop it.
+
+        A driver stop obligation no uncertain assist owner explains is a warning, not critical: it is
+        an unconfirmed stop of a move whose kind openACE does not know (a bounded feed or retract, or
+        motion nobody commanded), so the alert says only that, never that assist is running. Both kinds
+        clear when a confirmed stop resolves them, and neither depends on the print state (F9)."""
+        alerts = [{"severity": "critical", "kind": "assist_stop_unconfirmed",
+                   "unit": owner.unit, "slot": owner.slot, "head": owner.head,
+                   "message": "openACE cannot stop the feed assist on %s slot %d (%s): its stop is "
+                              "unconfirmed. Power the unit off or unplug it now, then run "
+                              "OPENACE_RECOVER" % (owner.unit, owner.slot, owner.reason)}
+                  for owner in self.buffer_owners.values() if owner.state == ASSIST_UNCERTAIN]
+        covered = {(a["unit"], a["slot"]) for a in alerts}
+        for unit_id, unit in sorted(self.units.items()):
+            for slot in unit.stop_obligations():
+                if (unit_id, slot) in covered:
+                    continue
+                covered.add((unit_id, slot))
+                alerts.append({"severity": "warning", "kind": "stop_unconfirmed",
+                               "unit": unit_id, "slot": slot, "head": self.topology.head_for_slot(unit_id, slot),
+                               "message": "openACE could not confirm %s slot %d stopped; check it, then "
+                                          "run OPENACE_RECOVER" % (unit_id, slot)})
+        return alerts
 
     def _buffer_fault(self, owner, reason, preserve_load=False):
-        already = owner["state"] == "uncertain"
-        stopping = owner["state"] == "stopping"
-        owner["state"], owner["reason"] = "uncertain", reason
+        already = owner.state == ASSIST_UNCERTAIN
+        stopping = owner.state == ASSIST_STOPPING
+        owner.state, owner.reason = ASSIST_UNCERTAIN, reason
         # The real driver reports the assist's MOTION_FAULT before CONNECTION_LOST:
         # a fault raised by a link that is already gone -- or that says so -- is the same lost link,
         # and moves nothing.
         try:
-            preserve_load = (preserve_load or not self.units[owner["unit"]].snapshot().connected
+            preserve_load = (preserve_load or not self.units[owner.unit].snapshot().connected
                              or "connection" in str(reason).lower())
         except Exception:
             pass
         if preserve_load:
             # A lost LINK moves nothing (operator, 2026-09-20): the head keeps its destination as a
             # historical record for recovery to corroborate by the sensor, and its purge provenance.
-            load = self.loaded.get(owner["head"])
+            load = self.loaded.get(owner.head)
             if load.state == "loaded" and load.destination is not None:
-                self.loaded.set(owner["head"], HeadLoad("loaded", load.destination, load.identity, Evidence.PERSISTED))
+                self.loaded.set(owner.head, HeadLoad("loaded", load.destination, load.identity, Evidence.PERSISTED))
         else:
-            self.loaded.mark_unknown(owner["head"])
-            self._head_tool.pop(owner["head"], None)
-        self.stop_pending[owner["unit"]] = True
-        self._unresolved.setdefault(owner["id"], set()).add(owner["unit"])
-        self.reservations.acquire(unit_keys(owner["unit"], owner["slot"],
-                                           self.units[owner["unit"]].capabilities()), owner["id"])
-        if not already and not stopping and owner["head"] in self._head_for_op.values():
+            self.loaded.mark_unknown(owner.head)
+            self._head_tool.pop(owner.head, None)
+        operation = self.operation_manager.ensure(owner.owner_id, None, "assist")
+        operation.track_slot(owner.unit, owner.slot)
+        self.operation_manager.add_unresolved(owner.owner_id, owner.unit)
+        self.operation_manager.ensure_lease(
+            owner.owner_id, unit_keys(owner.unit, owner.slot,
+                                      self.units[owner.unit].capabilities()))
+        if not self.operation_manager.terminal_decided(owner.owner_id):
+            operation.finish(HoldForOperator(reason, (owner.unit,)))
+        if not already and not stopping and self.operation_manager.head_in_flight(owner.head):
             self.request_abort(reason)
         callback = self.config.assist_fault
         if callback is not None and not already:
@@ -65,15 +112,15 @@ class BufferAssistMixin:
 
     def _on_buffer_event(self, ev):
         for owner in list(self.buffer_owners.values()):
-            if ev.source != owner["unit"] or ev.session < owner["session"]:
+            if ev.source != owner.unit or ev.session < owner.session:
                 continue
             if ev.kind == EventKind.CONNECTION_LOST:
                 self._buffer_fault(owner, "assist connection lost; stop unconfirmed", preserve_load=True)
-            elif ev.session == owner["session"] and ev.kind == EventKind.SLOT_REMOVED \
-                    and ev.data.get("slot") == owner["slot"]:
+            elif ev.session == owner.session and ev.kind == EventKind.SLOT_REMOVED \
+                    and ev.data.get("slot") == owner.slot:
                 self._buffer_fault(owner, "assist slot lost filament; stop unconfirmed")
-            elif ev.session == owner["session"] and ev.kind == EventKind.MOTION_FAULT \
-                    and ev.op_id == owner["id"] + ":start":
+            elif ev.session == owner.session and ev.kind == EventKind.MOTION_FAULT \
+                    and ev.op_id == owner.owner_id + ":start":
                 self._buffer_fault(owner, str(ev.data.get("reason", "assist fault")))
 
     def _start_buffer(self, d, op, qualification=False, direction="feed"):
@@ -85,7 +132,7 @@ class BufferAssistMixin:
         if not self._buffer_mode(unit):
             return "assist_mode: buffer is required"
         if direction == "rollback":
-            if not unit.capabilities().rollback_assist:
+            if not unit.capabilities().assist.rollback:
                 return "rollback assist is unsupported on this unit"
             # Operator (2026-09-20): rollback assist is the default unload on ACE 2; the driver's
             # stop protocol (confirmed stops, watchdogs) is the safeguard, not a config token.
@@ -95,31 +142,36 @@ class BufferAssistMixin:
                 return why
         old = self.buffer_owners.get(d.head)
         if old is not None:
-            if old["destination"] == d and old["session"] == unit.snapshot().session \
-                    and old["state"] == "enabled" and old.get("direction", "feed") == direction:
+            if old.destination == d and old.session == unit.snapshot().session \
+                    and old.state == ASSIST_ENABLED and old.direction == direction:
                 return ""
             return "assist owner is unresolved; recover before starting another"
         snap = unit.snapshot()
-        owner = dict(id=self._op("buffer"), head=d.head, unit=d.unit, slot=d.slot,
-                     session=snap.session, state="starting", reason="", destination=d,
-                     qualification=qualification, parent=op, mode="buffer", direction=direction,
-                     regulation="device buffer; no length bound or USB-loss guarantee")
-        self.buffer_owners[d.head] = owner
-        sub = owner["id"] + ":start"
+        owner = self.buffer_owners.create(
+            owner_id=self._op("buffer"), head=d.head, unit=d.unit, slot=d.slot,
+            session=snap.session, state=ASSIST_STARTING, reason="", destination=d,
+            qualification=qualification, abort_scope=op, mode="buffer", direction=direction,
+            regulation="device buffer; no length bound or USB-loss guarantee")
+        owner_operation = self.operation_manager.ensure(owner.owner_id, None, "assist")
+        owner_operation.track_slot(d.unit, d.slot)
+        parent_operation = self.operation_manager.handle(op)
+        if parent_operation is not None:
+            parent_operation.track_slot(d.unit, d.slot)
+        sub = owner.owner_id + ":start"
         w = self._arm(lambda e: e.source == d.unit and e.session == snap.session and e.seq > snap.seq
                       and e.op_id == sub and e.kind in (EventKind.ASSIST_READY, EventKind.MOTION_FAULT),
                       self.config.stop_confirm_s, op)
-        self._track_slot(op, d.unit, d.slot)
         try:
-            result = (unit.assist(d.slot, True, sub) if direction == "feed"
-                      else unit.assist(d.slot, True, sub, direction="rollback"))
+            result = (unit.assist(d.slot, True, sub, purpose=AssistUse.REGULATED_PULL)
+                      if direction == "feed" else unit.assist(
+                          d.slot, True, sub, direction="rollback", purpose=AssistUse.REGULATED_PULL))
             if result.ok:
                 self._settle(w)
             else:
                 w.cancel()
             if result.ok and w.result == "event" and w.event.kind == EventKind.ASSIST_READY \
-                    and not self._aborting(op) and owner["state"] != "uncertain":
-                owner["state"] = "enabled"
+                    and not self._aborting(op) and owner.state != ASSIST_UNCERTAIN:
+                owner.state = ASSIST_ENABLED
                 return ""
         except Exception:
             self._buffer_fault(owner, "assist start raised; acceptance unknown")
@@ -128,33 +180,58 @@ class BufferAssistMixin:
         self._stop_buffer(d.head)
         return "assist start was not acknowledged; load refused"
 
+    def _complete_buffer_stop(self, owner, stopped, reason):
+        # Confirmation belongs to this exact owner, not whoever now occupies
+        # the same head after the stop wait yielded.
+        current = self.buffer_owners.get(owner.head) is owner
+        if stopped:
+            if current:
+                self._drop_buffer_owner(owner.head)
+            self.operation_manager.resolve(owner.owner_id)
+            return True
+        if current:
+            self._buffer_fault(owner, reason)
+        else:
+            # The old unit's unconfirmed stop remains real, without changing a
+            # replacement head's load or assist record.
+            self._mark_stop_pending(owner.unit, owner.owner_id)
+        return False
+
     def _stop_buffer(self, head):
         owner = self.buffer_owners.get(head)
         if owner is None:
             return True
-        if owner["state"] == "stopping":
+        if owner.state == ASSIST_STOPPING:
             return False
-        owner["state"] = "stopping"
-        unit = self.units[owner["unit"]]
-        # Never retry queued start motion after abort, including a start not written yet.
-        cancel = getattr(unit, "cancel_pending", None)
+        owner.state = ASSIST_STOPPING
+        unit = self.units[owner.unit]
+        edge = getattr(self, "_edge_stops", {}).pop(owner.owner_id, None)
+        reason = ("inlet-edge stop unconfirmed; run OPENACE_RECOVER" if edge is not None
+                  else "buffer assist-off unconfirmed; run OPENACE_RECOVER")
         try:
-            if cancel is not None:
-                cancel(owner["id"])
-            stopped = self._confirmed_stop(unit, owner["slot"], self._op("buffer-off"),
-                                           assist=not owner.get("edge_stop", False))
+            if edge is not None:
+                # Confirm the existing inlet-edge ticket through the executor,
+                # including its one fresh retry; never send a competing stop.
+                stopped = self.motion_executor.finish_stop(
+                    edge, timeout_s=self.config.stop_confirm_s).confirmed
+            else:
+                # Never retry queued start motion after abort, including a
+                # start not written yet. Cancel its independent owner's parent.
+                unit.cancel_pending(owner.owner_id)
+                stopped = self._confirmed_stop(unit, owner.slot, self._op("buffer-off"),
+                                               assist=not owner.edge_stop_issued)
         except Exception as exc:
-            self._buffer_fault(owner, "buffer assist-off raised: %s" % exc)
+            classify = getattr(getattr(self, "printer", None), "is_safety_exception", lambda error: False)
+            try:
+                self._complete_buffer_stop(owner, False, "buffer assist-off raised: %s" % exc)
+            except Exception as cleanup:
+                if classify(exc):
+                    raise exc from cleanup
+                raise
+            if classify(exc):
+                raise
             return False
-        if not stopped:
-            self._buffer_fault(owner, "buffer assist-off unconfirmed; run OPENACE_RECOVER")
-            return False
-        self.buffer_owners.pop(head, None)
-        self._unresolved.pop(owner["id"], None)
-        self._op_slots.pop(owner["id"], None)
-        self.reservations.release(owner["id"])
-        self._reconcile_stop_pending(owner["unit"])
-        return True
+        return self._complete_buffer_stop(owner, stopped, reason)
 
     def assist_off(self, head):
         """Operator stop of a persistent owner; never a filament unload or state confirmation.
@@ -165,40 +242,74 @@ class BufferAssistMixin:
         """
         if head not in self.topology.heads:
             return "head %s is not configured" % head
-        if self.current_trial() is not None or self._head_for_op or self._preparing_select is not None:
+        if (self.current_trial() is not None or self.operation_manager.has_workflows()
+                or self._preparing_select is not None):
             return "an operation or qualification trial is in progress; use its stop/abort path"
         if head not in self.buffer_owners:
-            if any(self.stop_pending.values()) or any(self._unresolved.values()):
+            if any(self.stop_pending.values()) or self.operation_manager.has_unresolved():
                 return "assist is not owned, but a stop remains unresolved; run OPENACE_RECOVER"
             return ""
         if not self._stop_buffer(head):
             return "buffer assist-off unconfirmed; reservations retained; run OPENACE_RECOVER"
         return ""
 
-    def stop_buffers(self, reason, uncertain=False):
-        """Used even when there is no selection in flight. Shutdown uses the non-waiting form."""
+    def stop_buffers(self, reason, uncertain=False, owner_ids=None, scope_check=None):
+        """Stop owned assist; a failed RESUME may restrict this to its new owners.
+
+        Recheck yielding binding scope before each owner, and never substitute a
+        replacement owner for the one captured at entry. Shutdown is non-waiting.
+        """
         for head, owner in list(self.buffer_owners.items()):
+            if scope_check is not None and not scope_check():
+                return
+            if self.buffer_owners.get(head) is not owner:
+                continue
+            if owner_ids is not None and owner.owner_id not in owner_ids:
+                continue
+            if not uncertain and owner.state == ASSIST_STOPPING:
+                # Another yielding stop owns this exact owner's result. A lifecycle poll is not
+                # failed confirmation and must not discard the verified filament source.
+                continue
             if uncertain:
                 # A shutdown/disconnect cannot confirm anything: the head's state is unknown.
                 self.loaded.mark_unknown(head)
                 # The priority off must not overtake an unsent start that could turn assist back on
                 # after shutdown. Cancel by the start's transport parent, not the ended selection.
-                cancel = getattr(self.units[owner["unit"]], "cancel_pending", None)
                 try:
-                    if cancel is not None:
-                        cancel(owner["id"])
+                    self.units[owner.unit].cancel_pending(owner.owner_id)
                 except Exception as exc:
                     reason = "%s; pending assist cancellation raised: %s" % (reason, exc)
                 self._buffer_fault(owner, reason)
-            elif owner["state"] == "uncertain" or not self.units[owner["unit"]].snapshot().connected:
+            elif owner.state == ASSIST_UNCERTAIN or not self.units[owner.unit].snapshot().connected:
                 # Already faulted, or the link is gone: nothing to send, nothing moved; the record
                 # keeps its historical destination and the stop stays unresolved.
                 self._buffer_fault(owner, reason, preserve_load=True)
             elif not self._stop_buffer(head):
+                if (self.buffer_owners.get(head) is not owner
+                        or (scope_check is not None and not scope_check())):
+                    continue
                 # Live 2026-09-20: a completed print marked its loaded head unknown here for no
                 # reason. Assist-off confirmed leaves the filament exactly where it was; only an
                 # unconfirmed stop makes the record uncertain.
                 self.loaded.mark_unknown(head)
+
+    def _cleanup_unhanded_assist(self, op_id):
+        """A failed completed workflow may still own an assist awaiting handoff.
+
+        Stop only that creating scope's owners. A newer owner on the same head
+        is not its cleanup, and a completed workflow record is never recreated.
+        """
+        owner_ids = {owner.owner_id for owner in self.buffer_owners.values()
+                     if owner.abort_scope == op_id}
+        self.stop_buffers("workflow assist handoff did not complete", owner_ids=owner_ids)
+
+    def hold_assist_cleanup(self, owner_ids, reason, scope_check=None):
+        """Retain exact owners if binding cleanup raises before confirming them."""
+        for owner in list(self.buffer_owners.values()):
+            if scope_check is not None and not scope_check():
+                return
+            if self.buffer_owners.get(owner.head) is owner and owner.owner_id in owner_ids:
+                self._buffer_fault(owner, reason)
 
     def run_with_assist(self, d, fn):
         """Run a vendor macro that pulls filament from the ACE (EXTRUDE_FILAMENT) inside a guarded
@@ -218,11 +329,11 @@ class BufferAssistMixin:
         if not snap.connected:
             return "unit %s is not connected" % d.unit
         owner = self.buffer_owners.get(d.head)
-        if owner is not None and not (owner["state"] == "enabled" and owner["destination"] == d
-                                      and owner["session"] == snap.session
-                                      and owner.get("direction", "feed") == "feed"):
+        if owner is not None and not (owner.state == ASSIST_ENABLED and owner.destination == d
+                                      and owner.session == snap.session
+                                      and owner.direction == "feed"):
             return "assist owner on %s is %s (%s, %s); run OPENACE_RECOVER" % (
-                d.head, owner["state"], owner.get("direction", "feed"), owner["destination"])
+                d.head, owner.state, owner.direction, owner.destination)
         started = owner is None
         op = self._op("purge")
         keys = ["head:%s" % d.head, "printer:motion"]
@@ -230,16 +341,16 @@ class BufferAssistMixin:
             keys += unit_keys(d.unit, d.slot, unit.capabilities())
         else:
             leased = [k for k in unit_keys(d.unit, d.slot, unit.capabilities())
-                      if self.reservations.holder(k) not in (None, owner["id"])]
+                      if self.operation_manager.holder(k) not in (None, owner.owner_id)]
             if leased:
                 return "resources busy: %s" % leased
-        if not self.reservations.acquire(keys, op):
-            busy = [k for k in keys if self.reservations.holder(k) not in (None, op)]
+        operation = self.operation_manager.open(op, d.head, "purge", keys)
+        if operation is None:
+            busy = [k for k in keys if self.operation_manager.holder(k) not in (None, op)]
             return "resources busy: %s" % busy
         problems = []
         settled = True                                   # nothing has moved until the vendor macro runs
-        self._begin_op(op, d.head)
-        self._begin_printer_operation()
+        operation.begin_printer(self._printer_operation_horizon())
         try:
             if started:
                 why = self._start_buffer(d, op)
@@ -261,7 +372,7 @@ class BufferAssistMixin:
                     settled, why = False, "the motion barrier raised: %s" % exc
             if not settled:
                 problems.append("motion did not settle after the purge: %s" % why)
-                self._raise_motion_hold(op, op + ":settle", why)
+                operation.hold_motion(op + ":settle", why)
             if started and not self._stop_buffer(d.head):
                 problems.append("feed assist could not be confirmed off after the purge")
             if not settled or (started and d.head in self.buffer_owners):
@@ -275,13 +386,11 @@ class BufferAssistMixin:
                 if not self._stop_buffer(d.head):
                     self.loaded.mark_unknown(d.head, interrupted=True)
             if settled and not (started and d.head in self.buffer_owners):
-                self._end_op(op)
-                self.reservations.release(op)
+                operation.finish(Commit())
             else:
-                self._held_after_abort.add(op)          # recover() confirms the barrier / the stop, then releases
-                if started and d.head in self.buffer_owners:
-                    self._unresolved[op] = {d.unit}
-            self._end_printer_operation()
+                unresolved = (d.unit,) if started and d.head in self.buffer_owners else ()
+                operation.finish(HoldForOperator("purge cleanup requires recovery", unresolved,
+                                                 "" if settled else why))
 
     def _reconcile_buffer_unit(self, unit_id):
         unit = self.units[unit_id]
@@ -299,20 +408,22 @@ class BufferAssistMixin:
             self._buffer_sessions[unit_id] = snap.session
             return True
         key = self._op("buffer-reconcile")
-        self._unresolved[key] = {unit_id}
-        self.stop_pending[unit_id] = True
-        self.reservations.acquire(unit_keys(unit_id, 0, unit.capabilities()), key)
+        operation = self.operation_manager.open(
+            key, None, "buffer-reconcile", unit_keys(unit_id, 0, unit.capabilities()))
+        if operation is None:
+            operation = self.operation_manager.ensure(key, None, "buffer-reconcile")
+        operation.finish(HoldForOperator("buffer assist reconciliation failed", (unit_id,)))
         return False
 
     def _prepare_buffer_selection(self, d, needs_change, op, keys):
-        owners = {o["id"] for o in self.buffer_owners.values()}
-        if any(self.reservations.holder(k) not in (None, op) and
-               self.reservations.holder(k) not in owners for k in keys):
+        owners = {o.owner_id for o in self.buffer_owners.values()}
+        if any(self.operation_manager.holder(k) not in (None, op) and
+               self.operation_manager.holder(k) not in owners for k in keys):
             return "resources busy"
         for head, owner in list(self.buffer_owners.items()):
-            if owner["state"] != "enabled":
+            if owner.state != ASSIST_ENABLED:
                 return "assist stop unresolved; run OPENACE_RECOVER"
-            if owner["destination"] == d and not needs_change and owner["state"] == "enabled":
+            if owner.destination == d and not needs_change and owner.state == ASSIST_ENABLED:
                 continue  # retain lease through every potentially yielding preparation below
             elif not self._stop_buffer(head):
                 return "could not confirm previous head assist stopped"
@@ -324,23 +435,54 @@ class BufferAssistMixin:
         owner = self.buffer_owners.get(d.head)
         if owner is not None:
             # Atomic borrow: no yielding until the caller acquires the operation keys.
-            self.reservations.release(owner["id"])
+            self.operation_manager.borrow_lease(owner.owner_id)
         return ""
 
     def _lease_buffer(self, head):
         owner = self.buffer_owners.get(head)
         if owner is not None:
-            unit = self.units[owner["unit"]]
-            assert self.reservations.acquire(unit_keys(owner["unit"], owner["slot"], unit.capabilities()),
-                                             owner["id"]), "assist lease transfer must be atomic"
+            unit = self.units[owner.unit]
+            self.operation_manager.restore_lease(
+                owner.owner_id, unit_keys(owner.unit, owner.slot, unit.capabilities()))
+            self.buffer_owners.handoff(head)
 
     def forget_head(self, head):
         if head not in self.topology.heads:
             return "head %s is not configured" % head
-        if self.current_trial() is not None or self._head_for_op:
+        if self.current_trial() is not None or self.operation_manager.has_workflows():
             return "an operation or qualification trial is in progress"
         self.loaded.mark_unknown(head)
+        self.loaded.hold_unknown(head)          # an operator's FORGET is deliberate: never settled away
         self._head_tool.pop(head, None)
         if not self._stop_buffer(head):
             return "head is unknown; assist stop remains unconfirmed"
+        return ""
+
+    def confirm_empty(self, head):
+        """The operator says the head is empty (Codex review 2026-09-24): after someone pulls hand-loaded
+        filament from a head with no sensor, nothing else can put it back in service -- recovery keeps the
+        verified hand load and FORGET leaves it unknown, which selection still refuses. A sensor that
+        reads filament overrules the operator; one that reads nothing, or none at all, does not."""
+        if head not in self.topology.heads:
+            return "head %s is not configured" % head
+        if self.current_trial() is not None or self.operation_manager.has_workflows():
+            return "an operation or qualification trial is in progress"
+        load = self.loaded.get(head)
+        # An unknown head has no load to erase. A qualified sensor that reads clear settles it at RECOVER
+        # (operator, 2026-10-04); this is the way out for a head whose sensor cannot say.
+        if not (load.state == "unknown"
+                or (load.state == "loaded" and load.destination is not None and load.destination.is_direct)):
+            # Anything else -- an ACE load above all -- has filament openACE put there and can take out;
+            # erasing it on someone's word would let another source feed into an occupied head.
+            return ("head %s does not hold hand-loaded filament; EMPTY=1 only clears a hand load (use "
+                    "OPENACE_UNLOAD or OPENACE_RECOVER HEAD=%s for anything else)" % (head, head))
+        caps = self.printer.capabilities().heads[head]
+        present = self._presence(head, caps)
+        if present is True:
+            return "head %s: the sensor still sees filament; pull it out first" % head
+        if present is None and caps.sensor_reports_presence:
+            # A sensor that should answer and cannot is not the same as having none.
+            return "head %s: its sensor cannot be read right now; check it and try again" % head
+        self.loaded.set(head, HeadLoad.empty(Evidence.USER_CONFIRMED))
+        self._head_tool.pop(head, None)
         return ""

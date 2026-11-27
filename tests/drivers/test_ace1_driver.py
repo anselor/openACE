@@ -131,7 +131,7 @@ def test_assist_is_refused_on_v1_too_until_its_capability_is_established(rig):
     r = rig()
     r.device.insert(0)
     assert r.open().ok
-    result = r.driver.assist(0, True, "op-1")
+    result = r.driver.assist(0, True, "op-1", purpose="regulated_pull")
     assert not result.ok and "feed assist is disabled" in result.reason
 
 
@@ -157,7 +157,7 @@ def test_v1_uses_two_quiet_samples_without_the_ace2_followup_stop(rig):
     assert r.run(lambda: r.driver.snapshot().slots[0].moving)
     assert r.driver.stop(0, "stop").ok
     assert r.marshal.wait(lambda: r.driver._stops[0].stop_barrier >= 0)
-    assert r.driver._guards[0].followup       # no delayed stop is required for this generation
+    assert r.driver._guards[0].required_stops_issued  # no delayed stop is required for this generation
 
     first_poll = r.driver._poll
     r.driver.poll()
@@ -189,3 +189,19 @@ def test_a_reply_whose_result_is_not_an_object_refuses_the_unit_instead_of_raisi
     assert not report.ok
     assert "answered get_info with list" in report.reason
     assert not r.driver.snapshot().connected
+
+
+def test_a_v1_stop_ack_failure_still_faults_and_is_not_confirmed_from_idle(rig):
+    """Codex, 2026-09-27: an ACE1 guard starts with followup=True and no duplicate stop is ever sent;
+    the ACE2 tolerance for an unacknowledged follow-up must not swallow a V1 stop-ack failure."""
+    from types import SimpleNamespace
+    r = rig()
+    r.device.insert(0)
+    assert r.open().ok
+    assert r.driver.stop(0, "stop").ok
+    stop, guard = r.driver._stops[0], r.driver._guards[0]
+    assert guard.required_stops_issued and guard.generation == 0
+    r.driver._guard_ack(0, stop, guard, SimpleNamespace(ok=False, error="timeout", response=None))
+    faults = [e for e in r.kinds(EventKind.MOTION_FAULT) if e.op_id == "stop"]
+    assert faults and faults[-1].data["stop_confirmed"] is False
+    assert 0 not in r.driver._stops

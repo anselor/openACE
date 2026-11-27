@@ -1,6 +1,7 @@
 import pytest
 from tests.klipper.fake_klippy import FakeCommandError
 from tests.klipper.test_openace_load import CFG, boot
+from tests.klipper.tool_helpers import define_tools, heads_of
 
 
 def test_explicit_false_leaves_stock_tool_commands_alone(tmp_path):
@@ -27,9 +28,9 @@ def test_auto_ownership_wraps_vendor_macros_and_registers_aliases(tmp_path):
     assert st["capabilities"]["owns_tool_commands"] is True and "recognized" in st["ownership_reason"]
     names = gcode.registered_commands()
     assert "_OPENACE_VENDOR_T0" in names and "T7" in names and "T8" not in names
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
-    gcode.run("OPENACE_MAP_DEFAULT")
-    with pytest.raises(FakeCommandError, match="no ACE driver loaded.*h0"):
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0)]})
+    with pytest.raises(FakeCommandError, match="h0.*unit ace0 is unbound"):
         gcode.run("T0")
     with pytest.raises(FakeCommandError, match="T5 is unassigned"):
         gcode.run("T5")

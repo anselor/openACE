@@ -22,7 +22,9 @@ import configparser
 import jinja2
 
 _NATIVE = ("G90", "G91", "M82", "M83", "M220", "M221", "G92", "G0", "G1", "M400",
-           "SAVE_GCODE_STATE", "RESTORE_GCODE_STATE", "SET_GCODE_VARIABLE", "RESPOND", "M109")
+           "SAVE_GCODE_STATE", "RESTORE_GCODE_STATE", "SET_GCODE_VARIABLE", "RESPOND", "M109",
+           # homing (2026-09-27): recorded only; no modal state is modelled for them
+           "G28", "_WMP_HOME_Z_BOTTOM")
 
 
 class MacroError(Exception):
@@ -194,6 +196,12 @@ class MacroHarness:
     def _cmd_M400(self, args):
         pass
 
+    def _cmd_G28(self, args):
+        pass
+
+    def _cmd__WMP_HOME_Z_BOTTOM(self, args):
+        pass
+
     def _cmd_SAVE_GCODE_STATE(self, args):
         self.saved_states[self._params(args).get("NAME", "default")] = self.state()
 
@@ -219,6 +227,9 @@ def default_printer(extruder="extruder", temperature=210.0, homed="xyz", min_ext
             "save_variables": {"variables": {}},
             "configfile": {"settings": {extruder: {"max_temp": 320, "min_extrude_temp": min_extrude_temp,
                                                    "max_extrude_only_distance": max_extrude_only_distance}}},
-            extruder: {"temperature": temperature, "target": temperature}}
+            extruder: {"temperature": temperature, "target": temperature},
+            # both exist on every ZR-Ultra; idle unless a test says otherwise
+            "print_stats": {"state": "standby"},
+            "pause_resume": {"is_paused": False}}
 
 

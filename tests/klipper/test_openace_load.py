@@ -5,6 +5,7 @@ from openace.model.topology import Destination
 from tests.binding.test_publisher import MemTransport
 from tests.klipper.fake_klippy import FakeCommandError, FakeConfigError, make_printer
 from tests.klipper.loader import load_extra
+from tests.klipper.tool_helpers import define_tools, heads_of
 
 CFG = """
 [save_variables]
@@ -35,13 +36,10 @@ own_tool_commands: auto
 
 [openace_head h0]
 extruder: extruder
-feed: ace
 toolhead_sensor: filament_switch_sensor filament0
 
 [openace_head h1]
 extruder: extruder1
-feed: direct
-
 [openace_unit ace0]
 generation: ace2
 usb_serial: ABC123
@@ -89,8 +87,8 @@ def test_config_error_surfaces_as_config_error(tmp_path):
 def test_state_persists_across_restart_including_unit_names(tmp_path):
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0,1")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0), ("ace0", 1)]})
     gcode.run('OPENACE_RENAME_UNIT UNIT=ace0 NAME="Left ACE"')
     sv = printer.lookup_object("save_variables")
     assert "openace_state" in sv.allVariables
@@ -107,7 +105,7 @@ def test_missing_save_variables_makes_editing_read_only(tmp_path):
     st = obj.get_status(0.0)
     assert st["persistence"] == "unconfigured" and "save_variables" in st["last_error"]
     with pytest.raises(FakeCommandError, match="save_variables"):
-        printer.lookup_object("gcode").run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
+        printer.lookup_object("gcode").run("OPENACE_MAP_TOOL TOOL=0 HEAD=h0 UNIT=ace0 SLOT=0")
     assert obj.get_status(0.0)["config_revision"] == 0
 
 
@@ -130,7 +128,7 @@ def test_newer_feature_warning_is_repeated_immediately_before_the_downgrade_writ
     warning = obj.get_status(0.0)["last_error"]
     assert "feature level" in warning and "future_root" in warning
     assert sum(warning in record.getMessage() for record in caplog.records) == 1
-    printer.lookup_object("gcode").run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
+    printer.lookup_object("gcode").run("OPENACE_MAP_TOOL TOOL=0 HEAD=h0 UNIT=ace0 SLOT=0")
     assert sum(warning in record.getMessage() for record in caplog.records) == 2
     saved = printer.lookup_object("save_variables").allVariables["openace_state"]
     assert saved["features"] == FEATURE_LEVEL and "future_root" not in saved
@@ -143,7 +141,6 @@ def test_a_persisted_assignment_above_max_virtual_tools_is_incompatible_not_a_cr
     refuse edits with a reason naming T7 and both remedies, and leave the stored document untouched."""
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0,1,2,3")
     gcode.run("OPENACE_MAP_TOOL TOOL=7 HEAD=h0 UNIT=ace0 SLOT=0")
     sv = printer.lookup_object("save_variables")
     before = dict(sv.allVariables)
@@ -155,7 +152,7 @@ def test_a_persisted_assignment_above_max_virtual_tools_is_incompatible_not_a_cr
     assert "OPENACE_RESET_STATE FORCE=1" in st["last_error"]
     assert st["default_tool_map"] == {}                        # configured defaults, nothing restored
     with pytest.raises(FakeCommandError, match="max_virtual_tools"):
-        printer2.lookup_object("gcode").run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
+        printer2.lookup_object("gcode").run("OPENACE_MAP_TOOL TOOL=0 HEAD=h0 UNIT=ace0 SLOT=0")
     assert dict(printer2.lookup_object("save_variables").allVariables) == before   # document untouched
 
 
@@ -170,7 +167,6 @@ def test_reset_state_force_recovers_from_an_incompatible_document(tmp_path):
     vars_file.write_text("[Variables]\nbox_modify_t0 = 2\n")
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0,1,2,3")
     gcode.run("OPENACE_MAP_TOOL TOOL=7 HEAD=h0 UNIT=ace0 SLOT=0")
     small_cfg = CFG.replace("max_virtual_tools: 8", "max_virtual_tools: 4")
     printer2, obj2 = boot(tmp_path, small_cfg)
@@ -182,13 +178,14 @@ def test_reset_state_force_recovers_from_an_incompatible_document(tmp_path):
     assert "incompatible stored state" in "\n".join(gcode2.responses)
     assert st["default_tool_map"] == {}                            # defaults: T7 is gone, discarded on purpose
     revision = st["config_revision"]
-    gcode2.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")            # editable again
+    gcode2.run("OPENACE_MAP_TOOL TOOL=0 HEAD=h0 UNIT=ace0 SLOT=0")            # editable again
     assert obj2.get_status(0.0)["config_revision"] == revision + 1
     sv2 = printer2.lookup_object("save_variables")
     assert sv2.allVariables["box_modify_t0"] == 2                   # vendor key untouched by the reset
     assert "box_modify_t0 = 2" in vars_file.read_text()
     reread = type(sv2)(sv2.path); reread.load()                     # the write really landed on disk
-    assert reread.allVariables["openace_state"]["default_map"] == {}
+    # the reset discarded the stale T7; the only tool now is the one defined after it, proving edits work
+    assert "7" not in reread.allVariables["openace_state"]["default_map"]
 
 
 def test_raising_max_virtual_tools_and_restarting_restores_the_saved_assignment(tmp_path):
@@ -198,7 +195,6 @@ def test_raising_max_virtual_tools_and_restarting_restores_the_saved_assignment(
     vars_file = tmp_path / "vars.cfg"
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0,1,2,3")
     gcode.run("OPENACE_MAP_TOOL TOOL=7 HEAD=h0 UNIT=ace0 SLOT=0")
     original = vars_file.read_text()
     small_cfg = CFG.replace("max_virtual_tools: 8", "max_virtual_tools: 4")
@@ -222,7 +218,7 @@ def test_a_corrupt_document_makes_editing_read_only_until_it_is_discarded(tmp_pa
     gcode = printer.lookup_object("gcode")
     assert obj.get_status(0.0)["persistence"] == "corrupt"
     with pytest.raises(FakeCommandError, match="OPENACE_RESET_STATE FORCE=1"):
-        gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
+        gcode.run("OPENACE_MAP_TOOL TOOL=0 HEAD=h0 UNIT=ace0 SLOT=0")
     with pytest.raises(FakeCommandError, match="repeat it with FORCE=1"):
         gcode.run("OPENACE_RESET_STATE")                 # the unforced form never discards anything
     assert obj.get_status(0.0)["persistence"] == "corrupt"
@@ -230,7 +226,7 @@ def test_a_corrupt_document_makes_editing_read_only_until_it_is_discarded(tmp_pa
     assert obj.get_status(0.0)["persistence"] == "ok"
     assert "unreadable stored state discarded" in "\n".join(gcode.responses)
     revision = obj.get_status(0.0)["config_revision"]     # the reset is itself a revision
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")   # editable again
+    gcode.run("OPENACE_MAP_TOOL TOOL=0 HEAD=h0 UNIT=ace0 SLOT=0")   # editable again
     assert obj.get_status(0.0)["config_revision"] == revision + 1
 
 
@@ -257,8 +253,8 @@ def test_reset_state_really_resets_the_configuration(tmp_path):
     """A reset builds a fresh candidate from the CONFIGURED topology; it is not a flag flip."""
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0,1")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0), ("ace0", 1)]})
     gcode.run("OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=0 MATERIAL=PLA COLOR=ff0000 TEMP=210 BED=60")
     gcode.run('OPENACE_RENAME_UNIT UNIT=ace0 NAME="Left ACE"')
     before = obj.get_status(0.0)
@@ -266,7 +262,8 @@ def test_reset_state_really_resets_the_configuration(tmp_path):
     gcode.run("OPENACE_RESET_STATE FORCE=1")
     st = obj.get_status(0.0)
     assert st["default_tool_map"] == {} and st["inventory"] == {}
-    assert st["destinations"] == [{"head": "h1", "unit": None, "slot": None}]   # only the direct head left
+    # A tool IS the route: resetting removes every tool, so there are no routes left at all.
+    assert st["destinations"] == []
     assert st["units"][0]["name"] == "ace0"                                     # display name gone
     assert obj.store.topology.wiring == {}
     assert st["config_revision"] == before["config_revision"] + 1
@@ -278,8 +275,8 @@ def test_reset_state_really_resets_the_configuration(tmp_path):
 def test_a_failed_reset_leaves_the_live_configuration_untouched(tmp_path):
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0,1")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0), ("ace0", 1)]})
     before = obj.get_status(0.0)
     printer.lookup_object("save_variables").fail_next = "No space left on device"
     with pytest.raises(FakeCommandError, match="reset failed, so nothing was changed"):
@@ -293,8 +290,8 @@ def test_a_failed_reset_leaves_the_live_configuration_untouched(tmp_path):
 def test_reset_state_is_refused_while_a_job_is_active(tmp_path):
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0,1")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0), ("ace0", 1)]})
     printer.lookup_object("print_stats").note_start()      # a print openACE did not start ...
     gcode.run("OPENACE_JOB_MAP DEFAULT=1")                 # ... established by hand
     with pytest.raises(FakeCommandError, match="a job is active"):
@@ -309,8 +306,8 @@ def test_reset_state_is_refused_while_a_job_is_active(tmp_path):
 def test_reset_state_is_refused_while_a_job_is_unestablished(tmp_path):
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0)]})
     printer.lookup_object("print_stats").note_start()      # a resume openACE did not start
     printer.get_reactor().advance(3.0)
     assert obj.get_status(0.0)["job"]["state"] == "unestablished"
@@ -350,8 +347,8 @@ def test_reset_state_without_save_variables_gives_the_no_persistence_message(tmp
 def test_job_map_default_rejects_a_non_literal_value(tmp_path):
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0)]})
     printer.lookup_object("print_stats").note_start()
     printer.get_reactor().advance(3.0)
     with pytest.raises(FakeCommandError, match="DEFAULT takes only the literal value 1"):
@@ -361,8 +358,8 @@ def test_job_map_default_rejects_a_non_literal_value(tmp_path):
 def test_job_map_rejects_map_and_default_together(tmp_path):
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0)]})
     printer.lookup_object("print_stats").note_start()
     printer.get_reactor().advance(3.0)
     with pytest.raises(FakeCommandError, match="give exactly one of MAP"):
@@ -372,8 +369,8 @@ def test_job_map_rejects_map_and_default_together(tmp_path):
 def test_job_map_accepts_an_explicit_map_on_an_unestablished_job(tmp_path):
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0)]})
     printer.lookup_object("print_stats").note_start()      # a resume openACE did not start
     printer.get_reactor().advance(3.0)
     assert obj.get_status(0.0)["job"]["state"] == "unestablished"
@@ -387,8 +384,8 @@ def test_job_clear_force_does_not_override_an_actively_printing_printer(tmp_path
     record of a validated map while the printer is still printing/paused (rule 11)."""
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0)]})
     printer.lookup_object("print_stats").note_start()
     gcode.run("OPENACE_JOB_MAP DEFAULT=1")
     with pytest.raises(FakeCommandError, match="printer reports printing"):
@@ -405,19 +402,12 @@ printer_adapter: zr_ultra
 
 [openace_head h0]
 extruder: extruder
-feed: ace
-
 [openace_head h1]
 extruder: extruder1
-feed: ace
-
 [openace_head h2]
 extruder: extruder2
-feed: ace
-
 [openace_head h3]
 extruder: extruder3
-feed: ace
 """
 
 

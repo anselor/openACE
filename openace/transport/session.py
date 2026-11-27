@@ -30,30 +30,23 @@ reproduced. What is implemented here instead:
     lock, so a request is either cancelled before it is committed -- and then never encoded, never
     written -- or committed and then seen through; there is no window where a cancelled request reaches
     the wire.
-  * **Id policy (R8-amended, R16-amended).** Request ids are NEVER reused -- not after a timeout, not
-    after a success, and **not after a reconnect or a renewal**. The counter belongs to the transport
-    for the life of the runtime, not to a session, because a successful identification on a reopened
-    port does not prove that a reply written by the device before the reopen cannot still arrive. An id
-    that is never issued twice cannot be matched twice, whatever the wire does.
+  * **ID rollover.** Wire IDs wrap inside a per-unit pool. Outstanding submissions, committed
+    writers and recently retired IDs are excluded. Retirement survives reconnects, and ordinary
+    requests cannot use the dedicated stop reserve. Every completion compares the exact pending
+    object so a timeout/reuse race cannot complete another request sharing its old integer ID.
 
-    The 16-bit space is therefore finite for the whole runtime, and the transport **fails closed** as it
-    nears the end: non-stop requests are refused with a named error and `id_space_exhausted` is
-    reported, while a reserved block of ids is kept back so a stop -- an abort -- can still be sent. A
-    restart re-opens the port with a fresh runtime, and that is all a restart is claimed to do: it is
-    not a proven barrier against a reply already on the wire.
-
-    Renewal (a controlled close/reopen) is still available for a unit whose runtime says it is idle, and
-    is authorised by the runtime rather than by this module, because an empty request table is NOT
-    idleness: an acknowledged feed may be moving with nothing outstanding.
+    A defensive late-response guard delays reuse. V1 has no command discriminator, and V2 repeating
+    the same command is also ambiguous if an arbitrarily old frame arrives after reuse. The finite
+    guard does not claim to make that impossible. It prevents recent stale responses from being
+    credited; normal rollover does not require reconnecting or restarting the printer.
 
 **The correlation contract**, in full, because every clause of it is a way a reply can complete the
 wrong operation:
 
   1. *Range and wraparound.* Ids run 1..MAX_ID (0xFFFE) and wrap. V2 masks the id to 16 bits on the wire
      (`v2.py:143`), and 0xFFFE < 0x10000, so the masking is lossless and no two live ids can alias.
-  2. *No reuse, ever.* An id is issued once for the life of the runtime -- across reconnects and
-     renewals -- so a long-running request can never have its id reissued underneath it, and a reply
-     delayed across a reconnect finds an id that is retired and is dropped.
+  2. *Owned reuse.* No live submission or writer loses its ID. Completed IDs enter quarantine
+     before becoming eligible; reconnecting does not discard that quarantine.
   3. *Late replies.* A reply whose id is no longer outstanding completes nothing; a reply that arrives
      after its own deadline completes its request as a timeout, not as a success.
   4. *Session invalidation.* Every request and every result carries the session id minted at connect. A
@@ -75,6 +68,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ..protocol.common import ProtocolError, Request, Response
 from ..protocol.v1 import CrcCollision
+from .delivery import DeliveryJournal
 
 DEFAULT_MAX_OUTSTANDING = 8
 DEFAULT_READ_SIZE = 256
@@ -82,9 +76,10 @@ DEFAULT_TICK_S = 0.05
 MAX_ID = 0xFFFE
 MAX_ENCODE_RETRIES = 4
 JOIN_DEADLINE_S = 2.0
-# The last ids are reserved for stops, so an abort is still possible after the transport has failed
-# closed (R16-amended). Big enough to cover the encode-collision retries and several aborts.
+# A dedicated ID range stays available to stops when ordinary IDs are busy or quarantined.
+# Admission also reserves queue capacity; ID space and queue capacity are separate bounds.
 STOP_RESERVE = 64
+ID_QUARANTINE_S = 60.0  # defensive late-reply guard, not a firmware maximum response time
 
 # result.error values (empty means success)
 ERR_TIMEOUT = "timeout"
@@ -95,10 +90,10 @@ ERR_NOT_CONNECTED = "not_connected"
 ERR_ENCODE = "encode_failed"
 ERR_CANCELLED = "cancelled"
 ERR_NO_ID = "id_space_exhausted"
-EXHAUSTED_MESSAGE = ("openACE has used every request id this runtime can issue without reusing one, so "
-                     "no further commands can be correlated safely. Restart Klipper: that re-opens the "
-                     "port with a fresh runtime. (It does not prove an old reply cannot still arrive; "
-                     "it means openACE stops issuing ids that could be confused with one.)")
+EXHAUSTED_MESSAGE = ("openACE has no eligible ordinary request IDs: they are in use or waiting for "
+                     "the late-response guard. Stop capacity is reserved separately. This is temporary "
+                     "pool availability, not a lifetime counter limit; inspect the connection and "
+                     "retry after IDs become eligible.")
 ERR_OPEN_FAILED = "open_failed"
 
 
@@ -139,6 +134,9 @@ class _Pending:
     committed: bool = False        # the writer has taken it; cancellation can no longer take it back
     written: bool = False          # the bytes went to the port: DELIVERY, never acceptance (R39)
     priority: bool = False
+    id_owner: Any = field(default_factory=object)
+    completed: bool = False
+    writer_ids: List[int] = field(default_factory=list)
 
 
 @dataclass
@@ -170,44 +168,121 @@ class _Worker:
         return any(t.is_alive() for t in self.threads)
 
 
+@dataclass
+class _IdOwnership:
+    token: Any
+    pins: int = 0
+    retired: bool = False
+    guard_s: float = 0.0
+
+
 class IdAllocator:
-    """Request ids for ONE UNIT, for the life of the runtime (R35a).
+    """Bounded wire-ID pool, shared by every connection for one physical unit.
 
-    It is handed to every `SerialSession` rather than constructed by one, because the property that
-    matters -- an id is issued once and never again -- has to hold across reconnects and renewals, and a
-    per-session counter cannot provide it. A software restart builds a new allocator, and that is
-    honestly outside the proven boundary: it does not demonstrate that a reply written before the
-    restart cannot arrive, only that openACE stops issuing ids that could be confused with one.
+    Rollover is normal. Live submissions and writers retain their IDs; retirement survives
+    reconnects. Quarantine protects recent late replies, not arbitrarily delayed identical frames.
+    Only sessions acquire this lock; the pool never calls back into a session.
     """
-
-    def __init__(self, unit_id: str, max_id: int = MAX_ID, stop_reserve: int = STOP_RESERVE) -> None:
-        self.unit_id = unit_id
-        self.max_id = max_id
-        self.stop_reserve = stop_reserve
+    def __init__(self, unit_id: str, max_id: int = MAX_ID, stop_reserve: int = STOP_RESERVE,
+                 now: Callable[[], float] = time.monotonic,
+                 quarantine_s: float = ID_QUARANTINE_S) -> None:
+        if not 0 <= stop_reserve < max_id or quarantine_s < 0:
+            raise ValueError("invalid ID pool size, stop reserve or quarantine")
+        self.unit_id, self.max_id, self.stop_reserve = unit_id, max_id, stop_reserve
+        self._now, self.quarantine_s = now, quarantine_s
         self._next = 0
+        self._issued = 0
+        self._owners = {}  # type: Dict[int, _IdOwnership]
+        self._quarantine = {}  # type: Dict[int, float]
+        self._seen = set()  # bounded by the wire ID count
+        self._late_replies = 0
         self._lock = threading.Lock()
 
-    def allocate(self, priority: bool = False) -> Optional[int]:
+    def _prune(self, moment):
+        for request_id, until in list(self._quarantine.items()):
+            if until <= moment:
+                del self._quarantine[request_id]
+
+    def allocate(self, priority: bool = False, owner=None, exclude=()) -> Optional[int]:
         with self._lock:
-            if self._next >= self.max_id:
-                return None
-            if self._next >= self.max_id - self.stop_reserve and not priority:
-                return None
-            self._next += 1
-            return self._next
+            self._prune(self._now())
+            limit = self.max_id if priority else self.max_id - self.stop_reserve
+            # Ordinary rollover skips the dedicated stop range rather than consuming it.
+            for _ in range(limit):
+                self._next = self._next % limit + 1
+                request_id = self._next
+                if request_id in self._owners or request_id in self._quarantine or request_id in exclude:
+                    continue
+                self._owners[request_id] = _IdOwnership(owner if owner is not None else object())
+                self._seen.add(request_id)
+                self._issued += 1
+                return request_id
+            return None
+
+    def pin(self, request_id, owner) -> bool:
+        with self._lock:
+            entry = self._owners.get(request_id)
+            if entry is None or entry.token is not owner or entry.retired:
+                return False
+            entry.pins += 1
+            return True
+
+    def _retire(self, request_id, entry):
+        del self._owners[request_id]
+        self._quarantine[request_id] = self._now() + max(self.quarantine_s, entry.guard_s)
+
+    def retire(self, request_id, owner, guard_s=0.0) -> bool:
+        with self._lock:
+            entry = self._owners.get(request_id)
+            if entry is None or entry.token is not owner:
+                return False
+            entry.retired = True
+            entry.guard_s = max(entry.guard_s, guard_s)
+            if not entry.pins:
+                self._retire(request_id, entry)
+            return True
+
+    def unpin(self, request_id, owner) -> bool:
+        with self._lock:
+            entry = self._owners.get(request_id)
+            if entry is None or entry.token is not owner or not entry.pins:
+                return False
+            entry.pins -= 1
+            if not entry.pins and entry.retired:
+                self._retire(request_id, entry)
+            return True
+
+    def late_response(self, request_id) -> bool:
+        """Previously issued, unmatched replies are never unsolicited fresh telemetry."""
+        with self._lock:
+            if request_id not in self._seen:
+                return False
+            self._late_replies += 1
+            if request_id not in self._owners:
+                self._quarantine[request_id] = max(self._quarantine.get(request_id, 0), self._now() + self.quarantine_s)
+            return True
+
+    def status(self):
+        with self._lock:
+            self._prune(self._now())
+            ordinary = self.max_id - self.stop_reserve
+            unavailable = set(self._owners) | set(self._quarantine)
+            return {"ordinary_available": ordinary - sum(i <= ordinary for i in unavailable),
+                    "stop_available": self.max_id - len(unavailable),
+                    "stop_reserve_available": self.stop_reserve - sum(i > ordinary for i in unavailable),
+                    "active": len(self._owners), "quarantined": len(self._quarantine),
+                    "earliest_available_at": min(self._quarantine.values(), default=None),
+                    "late_replies": self._late_replies, "issued": self._issued}
 
     @property
     def exhausted(self) -> bool:
-        with self._lock:
-            return self._next >= self.max_id - self.stop_reserve
+        return self.remaining() == 0
 
     def remaining(self) -> int:
-        with self._lock:
-            return max(0, self.max_id - self.stop_reserve - self._next)
+        return self.status()["ordinary_available"]
 
     def issued(self) -> int:
-        with self._lock:
-            return self._next
+        return self.status()["issued"]
 
 
 class SerialSession:
@@ -231,7 +306,7 @@ class SerialSession:
         # on anything outside this module (R19).
         self._schedule = schedule
         # Owned by the UnitRuntime and shared across every session for this unit (R35a).
-        self.ids = ids if ids is not None else IdAllocator(unit_id)
+        self.ids = ids if ids is not None else IdAllocator(unit_id, now=now)
         self._housekeeping_at = None     # the deadline the timer is currently armed for
         self._read_size = read_size
         self._tick_s = tick_s
@@ -240,10 +315,7 @@ class SerialSession:
         self._pending = {}           # type: Dict[int, _Pending]
         # Ids whose bytes reached the port. DELIVERY only: it says the frame was handed to the OS, not
         # that the unit accepted it and certainly not that anything stopped moving (R39).
-        self._written = set()
-        self._written_at = {}       # stable handle -> monotonic write completion
-        self._not_written = set()  # atomically cancelled before writer commitment
-        self._failed = set()          # handles whose write raised: a terminal delivery state (R48)
+        self._delivery = DeliveryJournal()
         self._handles = 0
         self._worker = None          # type: Optional[_Worker]
         self._retiring = []          # type: List[_Worker]
@@ -376,7 +448,8 @@ class SerialSession:
             limit = self._max_outstanding if priority else self._max_outstanding - 1
             if len(self._pending) >= limit:
                 return Result(self.unit_id, self._session, 0, method, op_id, None, ERR_QUEUE_FULL)
-            request_id = self.ids.allocate(priority)
+            owner = object()
+            request_id = self.ids.allocate(priority, owner)
             if request_id is None:
                 return Result(self.unit_id, self._session, 0, method, op_id, None, ERR_NO_ID)
             session, worker = self._session, self._worker
@@ -384,8 +457,9 @@ class SerialSession:
             self._handles += 1
             pending = _Pending(request, method, op_id, self._now() + timeout_s, timeout_s, on_result,
                                session, self._expected_command(request), parent_op=parent_op,
-                               handle=self._handles, priority=priority)
+                               handle=self._handles, priority=priority, id_owner=owner)
             self._pending[request_id] = pending
+            self._delivery.pin(pending.handle)  # through terminal callback delivery
             # A stop goes to the HEAD of the queue: the reserved admission slot is only half the
             # guarantee, and a stop sitting behind four queued feeds is still a stop that did not
             # happen (R18).
@@ -417,7 +491,7 @@ class SerialSession:
                     except ValueError:
                         pass
         for pending in doomed:
-            self._complete(pending.request.id, None, reason)
+            self._complete(pending.request.id, None, reason, entry=pending)
         return len(doomed)
 
     def delivery_state(self, handle: int) -> str:
@@ -428,10 +502,9 @@ class SerialSession:
         track of the very stop it is waiting for. None of these states is ever "the unit stopped".
         """
         with self._lock:
-            if handle in self._written:
-                return "written"
-            if handle in self._failed:
-                return "failed"
+            state = self._delivery.state(handle)
+            if state != "unknown":
+                return state
             if any(p.handle == handle for p in self._pending.values()):
                 return "pending"
             return "unknown"
@@ -439,11 +512,20 @@ class SerialSession:
     def delivery_time(self, handle: int) -> Optional[float]:
         """Write-completion time, never command acceptance or motor-start evidence."""
         with self._lock:
-            return self._written_at.get(handle)
+            return self._delivery.time(handle)
 
     def cancelled_before_write(self, handle: int) -> bool:
         with self._lock:
-            return handle in self._not_written
+            return self._delivery.cancelled_before_write(handle)
+
+    def retain_delivery_handles(self, owner, handles):
+        """A client explicitly needs delivery evidence past the recent-history cache."""
+        with self._lock:
+            self._delivery.retain(owner, handles)
+
+    def release_delivery_owner(self, owner):
+        with self._lock:
+            self._delivery.release(owner)
 
     def queued(self) -> int:
         """How many requests are waiting to be written. Cancelled ones are gone, not tombstoned."""
@@ -602,7 +684,7 @@ class SerialSession:
 
     def _writer_loop(self, worker: _Worker) -> None:
         while not worker.stop.is_set():
-            expired = []  # type: List[int]
+            expired = []  # exact pending objects, never reusable integer snapshots
             with self._lock:
                 pending = None
                 now = self._now()
@@ -611,41 +693,57 @@ class SerialSession:
                     if self._pending.get(candidate.request.id) is not candidate:
                         continue
                     if candidate.deadline <= now:
-                        expired.append(candidate.request.id)   # R30: do not commit a dead request
+                        expired.append(candidate)
                         continue
-                    # COMMIT under the same lock cancellation takes (R18): from here the request is
-                    # going to be encoded and written, and `cancel_operation` will leave it alone.
+                    # Commitment and the ID pin share cancellation's lock. A timeout may
+                    # finish logical work while write blocks; it cannot free this wire ID.
+                    if not self.ids.pin(candidate.request.id, candidate.id_owner):
+                        expired.append(candidate)
+                        continue
+                    candidate.writer_ids.append(candidate.request.id)
+                    self._delivery.pin(candidate.handle)
                     candidate.committed = True
                     pending = candidate
                     break
                 if pending is None:
                     worker.wake.clear()
-            for request_id in expired:
-                self._complete(request_id, None, ERR_TIMEOUT)
+            for candidate in expired:
+                self._complete(candidate.request.id, None, ERR_TIMEOUT, entry=candidate)
             if pending is None:
                 worker.wake.wait(self._tick_s)
                 continue
-            if worker.stop.is_set():
-                return
-            frame = self._encode(pending)
-            if frame is None:
-                continue                              # _encode completed it with a named failure
-            if pending.deadline <= self._now():
-                # It expired between the commitment and the wire. Writing it now would put a command on
-                # the device that openACE has already given up on, and whose reply it would drop (R30).
-                self._complete(pending.request.id, None, ERR_TIMEOUT)
-                continue
             try:
-                worker.port.write(frame)
-            except Exception as exc:
+                if worker.stop.is_set():
+                    self._complete(pending.request.id, None, ERR_SESSION_CLOSED, entry=pending)
+                    return
+                frame = self._encode(pending)
+                if frame is None:
+                    continue
+                if pending.deadline <= self._now():
+                    self._complete(pending.request.id, None, ERR_TIMEOUT, entry=pending)
+                    continue
                 with self._lock:
-                    self._failed.add(pending.handle)
-                self._lose(worker, "%s" % exc)
-                return
-            with self._lock:
-                pending.written = True
-                self._written.add(pending.handle)
-                self._written_at[pending.handle] = self._now()
+                    live = self._worker is worker and self._pending.get(pending.request.id) is pending
+                if not live or worker.stop.is_set():
+                    continue
+                try:
+                    worker.port.write(frame)
+                except Exception as exc:
+                    with self._lock:
+                        self._delivery.failed(pending.handle)
+                    self._lose(worker, "%s" % exc)
+                    return
+                with self._lock:
+                    pending.written = True
+                    self._delivery.written(pending.handle, self._now())
+            finally:
+                # Includes encode collisions and retiring workers. A completed request's
+                # quarantine starts only after the final possible write has ended.
+                for request_id in pending.writer_ids:
+                    self.ids.unpin(request_id, pending.id_owner)
+                pending.writer_ids.clear()
+                with self._lock:
+                    self._delivery.unpin(pending.handle)
 
     def _encode(self, pending: _Pending) -> Optional[bytes]:
         """Encode, reallocating the request id when the framing refuses this one.
@@ -667,23 +765,29 @@ class SerialSession:
                 old_id = pending.request.id
                 fresh = None
                 with self._lock:
-                    if self._pending.get(old_id) is not pending:
+                    if self._pending.get(old_id) is not pending or pending.completed:
                         return None
-                    del self._pending[old_id]
-                    fresh = self.ids.allocate(pending.priority)
+                    fresh = self.ids.allocate(pending.priority, pending.id_owner,
+                                              exclude=pending.writer_ids)
                     if fresh is not None:
+                        if pending.writer_ids:
+                            self.ids.pin(fresh, pending.id_owner)
+                            pending.writer_ids.append(fresh)
+                        del self._pending[old_id]
                         pending.request.id = fresh
                         self._pending[fresh] = pending
+                        self.ids.retire(old_id, pending.id_owner, pending.timeout_s)
                 if fresh is None:
+                    # The original entry still owns old_id. No detached pop fallback.
                     self._complete(old_id, None, ERR_NO_ID, entry=pending)
                     return None
                 continue
             except ProtocolError as exc:
-                self._complete(pending.request.id, None, "%s: %s" % (ERR_ENCODE, exc))
+                self._complete(pending.request.id, None, "%s: %s" % (ERR_ENCODE, exc), entry=pending)
                 return None
             return frame
         self._complete(pending.request.id, None,
-                       "%s: %d id reallocations all collided" % (ERR_ENCODE, MAX_ENCODE_RETRIES))
+                       "%s: %d id reallocations all collided" % (ERR_ENCODE, MAX_ENCODE_RETRIES), entry=pending)
         return None
 
     def _accept(self, worker: _Worker, response: Response) -> None:
@@ -699,6 +803,8 @@ class SerialSession:
                 logging.warning("openace: %s: dropped a reply to id %d answering command %s, which is "
                                 "not what that request asked", self.unit_id, response.id,
                                 response.command)
+            if self.ids.late_response(response.id):
+                return
             if self._on_unsolicited is not None:
                 session = worker.session
                 self._marshal(lambda: self._on_unsolicited(session, response)
@@ -707,9 +813,9 @@ class SerialSession:
         if self._now() > pending.deadline:
             # The answer came, but not in time. Completing it as a success here would make the deadline a
             # suggestion, and a late "ok" to a feed is exactly the evidence that must not be trusted.
-            self._complete(response.id, None, ERR_TIMEOUT)
+            self._complete(response.id, None, ERR_TIMEOUT, entry=pending)
             return
-        self._complete(response.id, response, "")
+        self._complete(response.id, response, "", entry=pending)
 
     def _lose(self, worker: _Worker, reason: str) -> None:
         """A transport-level failure on a worker: invalidate the session, then report it."""
@@ -733,8 +839,7 @@ class SerialSession:
             # Everything still outstanding on this session will never be written now, and saying so is
             # more truthful than letting a caller wait for a deadline and call it "timed out" (R48).
             for pending in self._pending.values():
-                if pending.handle not in self._written:
-                    self._failed.add(pending.handle)
+                self._delivery.failed(pending.handle)
         self._fail_all("%s: %s" % (ERR_DISCONNECTED, reason))
         self._emit_connection(worker.session, False, reason)
 
@@ -749,11 +854,14 @@ class SerialSession:
         never be answered, which is precisely the unbounded storage the bound exists to prevent.
         """
         with self._lock:
-            pending = self._pending.pop(request_id, None) or entry
-            if pending is None:
+            pending = self._pending.get(request_id)
+            if pending is None or (entry is not None and pending is not entry) or pending.completed:
                 return False
+            del self._pending[request_id]
+            pending.completed = True
+            self.ids.retire(request_id, pending.id_owner, pending.timeout_s)
             if not pending.committed:
-                self._not_written.add(pending.handle)
+                self._delivery.cancelled(pending.handle)
             worker = self._worker
             if worker is not None and not pending.committed:
                 try:
@@ -768,6 +876,9 @@ class SerialSession:
         callback = pending.on_result
         if callback is not None:
             self._deliver(pending.session, callback, result)
+        else:
+            with self._lock:
+                self._delivery.unpin(pending.handle)
         return True
 
     def _deliver(self, session: int, callback, result: Result) -> None:
@@ -781,33 +892,33 @@ class SerialSession:
         for exactly that reason; a caller waiting on a session that ended is answered there, not here.
         """
         def run():
-            if session != self.session:
-                # Neither successes NOR failures from an obsolete session are delivered (R41). A driver
-                # instance belongs to its session: a failure aimed at the previous one would reach the
-                # new driver as though its own request had failed. What unblocks the old session's
-                # callers is the disconnect, which is delivered once, to the driver that is current.
-                logging.info("openace: %s: dropped a %s from session %d (now %d)", self.unit_id,
-                             "success" if result.ok else "failure", session, self.session)
-                return
-            callback(result)
+            try:
+                if session != self.session:
+                    logging.info("openace: %s: dropped a %s from session %d (now %d)", self.unit_id,
+                                 "success" if result.ok else "failure", session, self.session)
+                    return
+                callback(result)
+            finally:
+                with self._lock:
+                    self._delivery.unpin(result.handle)
 
         self._marshal(run)
 
     def _expire(self, now: float) -> None:
         with self._lock:
-            due = [p.request.id for p in self._pending.values() if p.deadline <= now]
-        for request_id in due:
-            self._complete(request_id, None, ERR_TIMEOUT)
+            due = [p for p in self._pending.values() if p.deadline <= now]
+        for pending in due:
+            self._complete(pending.request.id, None, ERR_TIMEOUT, entry=pending)
 
     def _fail_all(self, error: str) -> None:
         with self._lock:
-            ids = list(self._pending)
-        for request_id in ids:
-            self._complete(request_id, None, error)
+            entries = list(self._pending.values())
+        for pending in entries:
+            self._complete(pending.request.id, None, error, entry=pending)
 
     @property
     def id_space_exhausted(self) -> bool:
-        """True once ordinary requests can no longer be issued. Surfaced in status."""
+        """No ordinary ID is eligible now; this is temporary capacity, not a lifetime limit."""
         return self.ids.exhausted
 
     def ids_remaining(self) -> int:

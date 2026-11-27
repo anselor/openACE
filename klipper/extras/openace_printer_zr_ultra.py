@@ -60,11 +60,13 @@ Two more rules from the machine (hardware fixes round 2, read on the ZR-Ultra 20
 from contextlib import contextmanager
 import importlib.util
 import math
+import hashlib
 import os
 import sys
 
 from openace.binding.gcode_params import quote_param_value
 from openace.interfaces.types import EventKind, OpResult
+from openace.interfaces.continuation import ContinuationPlan, ContinuationStage, StageResult
 
 
 def _load_base():
@@ -135,8 +137,21 @@ VENDOR_TIP_SHAPE = "_TIP_SHAPE_RETRACT"
 NET_RETRACT_MM = {"pla": 57, "abs": 57, "soft": 57, "petg": 27}
 UNLOAD_MARGIN_MM = 10
 
+# Recognize the loaded WM macro configuration once. This identifies the physical
+# sequence being split, not Python source/build changes or live software updates.
+WM_RESUME_SOURCES = {
+    'RESUME': 'f9576944ca8ef9572f5650bca06712ffe2f4d251acb874fcd393a6f81d4b7ad3',
+    'E_axis_move': '0ce073e297d0667343180e4d176df4cfa616794107b0f31900ece92383e1483c',
+    'WIPE_NOZZLE': '64e99bf2845613dc9595b8c20e14013d38e3fda0a55837ee079b44130ee25613',
+    'M106': 'cc28211e30b0ee6013efe24134328b8f69cd63b8bfacaf9bd20504e7d74d93a3',
+    'M24': '3e4d45749da66f8f5c77d86f6abd5e0df2a177a9eadf6f40af64cd2db2b90422',
+    'M190': '2085a4d0b675fb982ff7df78959a6d65cf6ee2938792ec54b71a753213503bf9',
+}
+
 
 class ZrUltraPrinter(KlipperPrinterBase):
+    RESUME_STATE_NAMES = ("PAUSE_STATE", "PAUSE", "PAUSEPARK")
+    RETURN_STATE_NAMES = ("PAUSE_STATE", "PAUSE")
     """Implements `openace/interfaces/printer.py` for the Wondermaker ZR-Ultra, on the shared base."""
     EXTRUDE_MACRO = MACRO_EXTRUDE
     RETRACT_MACRO = MACRO_RETRACT
@@ -144,19 +159,47 @@ class ZrUltraPrinter(KlipperPrinterBase):
     OPENACE_MACROS = OPENACE_MACROS
     INSTALL_HINT = "install config/openace-zr_ultra.cfg"
     HEAT_WHILE_PARKED = True          # the ZR-Ultra heats a docked tool without complaint (live since 2026-09-18)
+    DIRECT_PRIME_MM = 80              # grip to nozzle for a hand load, with a little over (live 2026-09-27)
+    # The vendor's toolhead LED colours (macros _RGB_LOAD / _RGB_UNLOAD): blue with filament, red without.
+    LED_OBJECT = "neopixel T%d_RGB"
+    LED_PRESENT = (0.0, 0.0, 1.0, 0.0)
+    LED_ABSENT = (1.0, 0.0, 0.0, 0.0)
 
     def __init__(self, host, macros=None, ready_band_c=2.0,
                  dock_sensors=None, fallback_poll_hz=0.0, abort_check=None, mount_hall="custom_hall",
-                 mount_hall_band=(3450.0, 6000.0), capture_mm=None, capture_step_mm=None):
+                 mount_hall_band=(3450.0, 6000.0), capture_mm=None, capture_step_mm=None, heads=None,
+                 owned_action_fault=None, boundary_action_fault=None, command_checkpoint=None):
         effective = dict(DEFAULT_MACROS)
         effective.update(macros or {})
         KlipperPrinterBase.__init__(self, host, effective, ready_band_c, fallback_poll_hz,
-                                    abort_check, capture_mm, capture_step_mm)
+                                    abort_check, capture_mm, capture_step_mm, heads, owned_action_fault,
+                                    boundary_action_fault, command_checkpoint)
         self.mount_hall = mount_hall or ""
         self.mount_hall_band = (float(mount_hall_band[0]), float(mount_hall_band[1]))
         self.dock_sensors = dict(dock_sensors or {})
+        self._wm_resume_source_known = None
 
     # ------------------------------------------------------------------ target hooks
+    def _sensor_edge_feedback(self, head, present):
+        """Set the head's LED the moment its inlet sensor changes, while openACE is running an operation.
+
+        Operator, 2026-09-27: the LED lagged the sensor during loads and swaps. The vendor's screen client
+        sends _RGB_LOAD / _RGB_UNLOAD promptly, but through the G-code queue, where it waits behind the
+        openACE command still running -- up to minutes. Outside an operation the client's own update is
+        prompt, so nothing is done here then. The LED is driven directly (no G-code), from the reactor."""
+        host = self.host
+        coordinator = getattr(host, "coordinator", None)
+        busy = (getattr(host, "operation", None) is not None
+                or bool(coordinator and coordinator.has_active_operations()))
+        if not busy or present is None:
+            return
+        led = self.printer.lookup_object(self.LED_OBJECT % self._index(head), None)
+        helper = getattr(led, "led_helper", None)
+        if helper is None:
+            return
+        helper.set_color(None, self.LED_PRESENT if present else self.LED_ABSENT)
+        helper.check_transmit(None)
+
     def _selection_command(self, head):
         """`_CHANGE_TOOL T=<physical>` (R2). Not the preserved `T<n>` macro: that one maps the index
         through `box_modify_t<n>` first, so calling it would apply a second logical map on top of
@@ -220,8 +263,267 @@ class ZrUltraPrinter(KlipperPrinterBase):
         macro's PAUSE / PAUSEPARK) still point at the aborted start-up's position. Re-save them at the
         position START_PRINT just finished in, so the vendor RESUME continues from there instead of
         travelling back to where the selection failed."""
-        for name in ("PAUSE_STATE", "PAUSE", "PAUSEPARK"):
+        for name in self.RESUME_STATE_NAMES:
             self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=%s" % name)
+
+    def prepare_return_state(self, saved, head):
+        """A finite saved point cannot establish the ZR's current XYZ reference.
+
+        Check fresh target evidence before the vendor's extrusion/wipe tail.
+        Never home here, and preserve native safety exceptions from the read.
+        """
+        toolhead = self.printer.lookup_object("toolhead", None)
+        read = getattr(toolhead, "get_status", None)
+        status = read(self.reactor.monotonic()) if callable(read) else None
+        homed = status.get("homed_axes") if isinstance(status, dict) else None
+        if (not isinstance(homed, str) or any(axis not in "xyz" for axis in homed)
+                or len(set(homed)) != len(homed)):
+            raise RuntimeError("ZR return homing evidence is unreadable (homed_axes=%r); "
+                               "restore the target's axis reference before RESUME" % homed)
+        missing = "".join(axis for axis in "xyz" if axis not in homed)
+        if missing:
+            raise RuntimeError("ZR return axes %s are not homed (homed_axes=%r); "
+                               "restore the target's axis reference before RESUME; no automatic homing" %
+                               (missing, homed))
+        return super().prepare_return_state(saved, head)
+
+    def capture_print_intent(self):
+        """Freeze WM's fan/mapping intent before PAUSE turns fans off and resets mapping.
+
+        Missing readings remain unavailable, never inferred from correction settings.
+        This is metadata only: no G-code, heating or motion is performed here.
+        """
+        intent = super().capture_print_intent()
+        eventtime = self.reactor.monotonic()
+        fans, unavailable = {}, []
+        for name in ('fan', 'fan_generic auxiliary_fan', 'fan_generic air_fan'):
+            obj = self.printer.lookup_object(name, None)
+            read = getattr(obj, 'get_status', None)
+            status = read(eventtime) if callable(read) else None
+            speed = status.get('speed') if isinstance(status, dict) else None
+            if _finite(speed) and 0 <= speed <= 1:
+                fans[name] = float(speed)
+            else:
+                fans[name] = None
+                if obj is not None or name != 'fan_generic air_fan':
+                    unavailable.append(name)
+        saved = self.printer.lookup_object('save_variables', None)
+        read = getattr(saved, 'get_status', None)
+        status = read(eventtime) if callable(read) else None
+        variables = status.get('variables') if isinstance(status, dict) else None
+        variables = variables if isinstance(variables, dict) else {}
+        mapping = []
+        for i in range(4):
+            name = 'box_modify_t%d' % i
+            value = variables.get(name)
+            if type(value) is int and 0 <= value <= 3:
+                mapping.append(value)
+            else:
+                mapping.append(None)
+                unavailable.append(name)
+        intent['wm_resume'] = {'fans': fans, 'mapping': mapping,
+                               'unavailable': unavailable}
+        return intent
+
+    @staticmethod
+    def _resume_heater_targets(intent):
+        """Use declared selection intent without rewriting the observed pause targets."""
+        targets = dict(intent['heaters'])
+        targets.update(intent.get('selection_heaters', {}))
+        return targets
+
+    def prepare_resume_handoff(self, head, intent=None):
+        """Restore frozen physical print targets into WM's metadata before its RESUME.
+
+        Recovery heat is not sliced intent. A captured zero means off; without a
+        capture, only the vendor's existing positive saved target is established.
+        """
+        macro = self.printer.lookup_object("gcode_macro RESUME", None)
+        variables = getattr(macro, "variables", {})
+        if intent is not None:
+            targets = self._resume_heater_targets(intent)
+            values = {"resume_temperature%d" % self.heads.get(h).physical_index:
+                      targets[self.heads.get(h).extruder] for h in self.heads.ids()}
+            if "heater_bed" in targets:
+                values["resume_bed"] = targets["heater_bed"]
+            for name, value in values.items():
+                if name in variables:
+                    self.gcode.run_script_from_command(
+                        "SET_GCODE_VARIABLE MACRO=RESUME VARIABLE=%s VALUE=%.4f" % (name, value))
+            return
+        index = self.heads.get(head).physical_index
+        name = "resume_temperature%d" % index
+        if name not in variables:
+            return  # native/older handlers without this WM contract remain untouched
+        saved = _number(variables[name], None)
+        if saved is not None and saved > 0:
+            return
+        raise RuntimeError("head %s's original print temperature is not established; recovery heat is not print intent" % head)
+
+    def _resume_status(self, name):
+        obj = self.printer.lookup_object(name, None)
+        read = getattr(obj, 'get_status', None)
+        value = read(self.reactor.monotonic()) if callable(read) else None
+        return value if isinstance(value, dict) else {}
+
+    def resume_continuation_plan(self, parameters, head):
+        """Split only the recognized loaded WM sequence; custom targets remain opaque."""
+        if self.make_command_checkpoint is None or head not in self.heads.ids():
+            return None
+        settings = self._resume_status('configfile').get('settings', {})
+        if self._wm_resume_source_known is None:
+            known = True
+            for name, expected in WM_RESUME_SOURCES.items():
+                row = settings.get('gcode_macro ' + name.lower(), {})
+                source = row.get('gcode')
+                if not isinstance(source, str) or not self._macro_registered(name.upper()):
+                    known = False
+                    break
+                lines = [line.strip() for line in source.splitlines()
+                         if line.strip() and not line.lstrip().startswith(('#', ';'))]
+                if hashlib.sha256('\n'.join(lines).encode()).hexdigest() != expected:
+                    known = False
+                    break
+            self._wm_resume_source_known = known
+        if not self._wm_resume_source_known:
+            return None
+        # Power-loss recovery has a different entry contract, owned by WM.
+        if self._resume_status('gcode_macro _WMP_RECOVERY_BEGIN').get('active') is not False:
+            return None
+        variables = self._resume_status('save_variables').get('variables', {})
+        count = variables.get('thr_number')
+        wipe = variables.get('wipe_position', [-13., 240.])
+        speed = self._resume_status('gcode_macro WIPE_NOZZLE').get('wipe_speed')
+        timeout = settings.get('idle_timeout', {}).get('timeout')
+        if (type(count) is not int or count != len(self.heads.ids())
+                or {self._index(h) for h in self.heads.ids()} != set(range(count))
+                or not isinstance(wipe, (list, tuple)) or len(wipe) != 2
+                or not all(_finite(v) for v in wipe)
+                or not _finite(speed) or speed <= 0 or not _finite(timeout) or timeout <= 0):
+            return None
+        # The source applies Jinja's integer filter twice, including default2.5→2.
+        value = parameters.get('E', 2.5)
+        try:
+            retract = int(value)
+        except (ValueError, TypeError, OverflowError):
+            try:
+                retract = int(float(value))
+            except (ValueError, TypeError, OverflowError):
+                retract = 0
+        signature = repr((head, retract, tuple(wipe), speed, timeout, count))
+        return ContinuationPlan('wm-resume-20261012', signature, (
+            ContinuationStage('heat', 'WM_HEAT', 'heat', True),
+            ContinuationStage('metadata', 'WM_METADATA', 'metadata', True),
+            ContinuationStage('retract', 'E_axis_move L=%d S=900' % -retract,
+                              repairable=True),
+            ContinuationStage('wipe', 'WIPE_NOZZLE', repairable=True),
+            ContinuationStage('return', 'WM_RETURN', 'return', True),
+            ContinuationStage('release', 'WM_RELEASE', 'release', True)), off_target_safe=True)
+
+    def _resume_entry_problem(self, head, states):
+        """Fresh target frame and raised park plane; no homing or guessed safe position."""
+        mounted, reason = self._mount_check(head)
+        if not mounted:
+            return reason
+        th = self._resume_status('toolhead')
+        if not all(axis in th.get('homed_axes', '') for axis in 'xyz'):
+            return 'XYZ reference is not established; restore it before RESUME'
+        current = self._resume_status('gcode_move').get('position')
+        minimum, maximum = th.get('axis_minimum'), th.get('axis_maximum')
+        move = self.printer.lookup_object('gcode_move', None)
+        offsets = getattr(move, 'homing_position', None)
+        park = (states or {}).get('PAUSEPARK', {})
+        saved = park.get('last_position')
+        old = park.get('homing_position')
+        vectors = (current, minimum, maximum, offsets, saved, old)
+        if any(not isinstance(v, (list, tuple)) or len(v) < 3
+               or not all(_finite(x) for x in v[:3]) for v in vectors):
+            return 'current axis limits, return frame or original raised park position are unavailable'
+        floor = saved[2] + offsets[2] - old[2]
+        if current[2] + .01 < floor:
+            return 'head is at Z%.2f; restore the raised park plane Z%.2f before RESUME' % (current[2], floor)
+        variables = self._resume_status('save_variables').get('variables', {})
+        wipe = variables.get('wipe_position', [-13., 240.])
+        base = getattr(move, 'base_position', None)
+        if not isinstance(base, (list, tuple)) or len(base) < 3 or not all(_finite(x) for x in base[:3]):
+            return 'current G-code frame is unavailable'
+        returned = (states or {}).get('PAUSE', {}).get('last_position')
+        if not isinstance(returned, (list, tuple)) or len(returned) < 3:
+            return 'original return position is unavailable'
+        points = (current, returned,
+                  (wipe[0] + base[0], wipe[1] + base[1], current[2]),
+                  (wipe[0] + base[0], wipe[1] + 35. + base[1], current[2]),
+                  (wipe[0] + base[0], 200. + base[1], current[2]))
+        if any(any(not _finite(p[i]) or not minimum[i] <= p[i] <= maximum[i]
+                   for i in range(3)) for p in points):
+            return 'the WM wipe/return path is outside the current axis limits'
+        return ''
+
+    def verify_resume_repair(self, stage, head, intent, states):
+        """An operator accepts the uncertain remainder; no motion or completion is invented."""
+        if stage.name not in ('retract', 'wipe') or not stage.repairable:
+            return StageResult(False, 'only the declared retract/wipe remainder can be repaired')
+        problem = self._resume_entry_problem(head, states)
+        if problem:
+            return StageResult(False, problem)
+        ready, reason = self.verify_print_ready(head)
+        if not ready:
+            return StageResult(False, reason)
+        return StageResult(True, evidence={
+            'disposition': 'operator_repaired', 'remainder': 'skipped',
+            'head': head, 'stage': stage.name,
+            'position': list(self._resume_status('gcode_move')['position'])})
+
+    def run_resume_stage(self, stage, gcmd, head, intent, states):
+        """Use the existing physical helpers/barrier; return facts before fault freshness."""
+        plan = self.resume_continuation_plan(gcmd.get_command_parameters(), head)
+        if plan is None or stage not in plan.stages:
+            return StageResult(False, 'this target does not recognize the RESUME stage')
+        checkpoint = self.make_command_checkpoint(gcmd)
+        if checkpoint():
+            return StageResult(False, 'RESUME was interrupted before this stage')
+        metadata = (intent or {}).get('wm_resume')
+        if not isinstance(metadata, dict) or metadata.get('unavailable'):
+            return StageResult(False, 'original WM fan/mapping settings are unavailable; no motion was issued')
+        if stage.physical:
+            problem = self._resume_entry_problem(head, states)
+            if problem:
+                return StageResult(False, problem)
+        if stage.name == 'heat':
+            for name, target in self._resume_heater_targets(intent).items():
+                self.gcode.run_script_from_command('SET_HEATER_TEMPERATURE HEATER=%s TARGET=%.4f' % (name, target))
+                if target > 0 and not self.wait_for_physical_heater(name, checkpoint):
+                    return StageResult(False, 'RESUME heating was interrupted', submitted=True)
+            return StageResult(True, completed=True)
+        if stage.name == 'metadata':
+            for i, value in enumerate(metadata['mapping']):
+                self.gcode.run_script_from_command('SAVE_VARIABLE VARIABLE=box_modify_t%d VALUE=%d' % (i, value))
+            timeout = self._resume_status('configfile')['settings']['idle_timeout']['timeout']
+            self.gcode.run_script_from_command('SET_IDLE_TIMEOUT TIMEOUT=%g\nG91\nM83\nG90' % timeout)
+            return StageResult(True, completed=True)
+        if stage.name == 'release':
+            self.gcode.run_script_from_command('CLEAR_PAUSE\nM24')
+            return StageResult(True, completed=True)
+        line = stage.command
+        if stage.name == 'return':
+            fans = metadata['fans']
+            line = 'G90\nG0 Y200 F12000\nM400\nM106 S%d\nM106 P2 S%d' % (
+                int(fans['fan'] * 255), int(fans['fan_generic auxiliary_fan'] * 255))
+            if fans['fan_generic air_fan'] is not None:
+                line += '\nM106 P3 S%d' % int(fans['fan_generic air_fan'] * 255)
+            line += '\nRESTORE_GCODE_STATE NAME=PAUSE MOVE=1 MOVE_SPEED=60'
+        outcome = self._run_script_outcome(line, 'resume_' + stage.name, head, 'resume:' + stage.name)
+        if outcome is None:
+            return StageResult(True, submitted=True, completed=True)
+        # Let the journal retain independent completion before consuming an owned
+        # interruption. Native safety and unexpected helper errors keep the same
+        # priority and exception identity as every other printer action.
+        _, error = self._script_failure_errors(outcome, include_boundary=False)
+        if error is not None:
+            raise error
+        return StageResult(False, outcome.reason, submitted=outcome.submitted,
+                           completed=outcome.completed,
+                           evidence={'motion': outcome.motion})
 
     # ------------------------------------------------------------------ mount evidence (rule 6, D3)
     def _mount_check(self, head):
@@ -298,11 +600,15 @@ class ZrUltraPrinter(KlipperPrinterBase):
         index = self.host.store.topology.heads[head].extruder_index
         def handler(wait):
             def heat(gcmd):
-                if self.abort_check() or self.printer.is_shutdown():
+                if self.printer.is_shutdown():
                     raise gcmd.error("openace: unload heating aborted before the vendor heater call")
+                if self.abort_check():
+                    raise self.ActionInterrupted("openace: unload heating aborted before the vendor heater call")
                 self.host.heater_primitive.heat_physical(index, gcmd.get_float("S", 0.), wait)
-                if self.abort_check() or self.printer.is_shutdown():
+                if self.printer.is_shutdown():
                     raise gcmd.error("openace: unload heating aborted; no tip moves may follow")
+                if self.abort_check():
+                    raise self.ActionInterrupted("openace: unload heating aborted; no tip moves may follow")
             return heat
         try:
             for name in ("M104", "M109"):
@@ -429,6 +735,8 @@ class ZrUltraPrinter(KlipperPrinterBase):
 
 def make_printer(host, macros=None, ready_band_c=2.0, dock_sensors=None,
                  fallback_poll_hz=0.0, abort_check=None, mount_hall="custom_hall",
-                 mount_hall_band=(3450.0, 6000.0), capture_mm=None, capture_step_mm=None):
+                 mount_hall_band=(3450.0, 6000.0), capture_mm=None, capture_step_mm=None, heads=None,
+                 owned_action_fault=None, boundary_action_fault=None, command_checkpoint=None):
     return ZrUltraPrinter(host, macros, ready_band_c, dock_sensors, fallback_poll_hz,
-                          abort_check, mount_hall, mount_hall_band, capture_mm, capture_step_mm)
+                          abort_check, mount_hall, mount_hall_band, capture_mm, capture_step_mm, heads,
+                          owned_action_fault, boundary_action_fault, command_checkpoint)

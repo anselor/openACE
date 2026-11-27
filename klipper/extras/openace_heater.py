@@ -15,8 +15,11 @@ calls the adapter's PHYSICAL heater primitive, so the vendor's own `box_modify_t
 applied a second time (phase-2 Global Constraint 12).
 """
 import logging
+import math
+from contextlib import contextmanager
 
 from openace.coordinator.temp_policy import route_temp_command
+from openace.interfaces.faults import OpenACEFault, ROUTING_UNKNOWN, INTERNAL_ERROR, RETRY_NEVER, RETRY_AFTER_RECOVERY
 
 # Said in status whenever heater routing is unavailable, so nobody has to infer what "unavailable" means.
 UNROUTED_NOTE = ("vendor M104/M109 untouched; T<n> on those commands keeps the vendor's physical-head "
@@ -24,8 +27,65 @@ UNROUTED_NOTE = ("vendor M104/M109 untouched; T<n> on those commands keeps the v
 
 
 class HeaterRouting:
-    def __init__(self, host):
+    def __init__(self, host, refuse):
         self.host = host
+        self.refuse = refuse
+        self._replay_targets = None
+        self._wait_replay_intent = None
+
+    @contextmanager
+    def collect_replay_targets(self, wait_intent=None):
+        """Evidence of completed heater commands in this synchronous replay only.
+
+        Recovery's loading heat is outside this scope. The caller commits these
+        targets only after the command and its post-wait checkpoint succeed and
+        the job, pause record and fault sequence still match.
+        """
+        previous = self._replay_targets
+        previous_wait = self._wait_replay_intent
+        targets = {}
+        self._replay_targets = targets
+        self._wait_replay_intent = wait_intent
+        try:
+            yield targets
+        finally:
+            self._replay_targets = previous
+            self._wait_replay_intent = previous_wait
+
+    def _completed_replay_target(self, targets, head):
+        if targets is not None and head is not None:
+            extruder = self.host.store.topology.heads[head].extruder
+            targets[extruder] = self.host.printer_actions.capture_print_intent()["heaters"][extruder]
+
+    def is_heat_command(self, name):
+        """Repeatable thermal readiness, including target-declared heater macros."""
+        return (name in ("M104", "M109", "TEMPERATURE_WAIT")
+                or name in getattr(self.host.adapter, "VENDOR_HEATER_MACROS", ()))
+
+    def record_completed_macro_heat(self, name):
+        """Commit only the physical targets this target's macro actually controls."""
+        targets = self._replay_targets
+        names = getattr(self.host.adapter, "VENDOR_HEATER_TARGETS", {}).get(name, ())
+        if targets is None or not names:
+            return
+        current = self.host.printer_actions.capture_print_intent()["heaters"]
+        for heater in names:
+            targets[heater] = current[heater]
+
+    def await_requested_heat(self, gcmd, head):
+        """Finish thermal readiness without reselecting or changing the file target."""
+        host = self.host
+        waiter = getattr(host.printer_actions, "wait_for_physical_heater", None)
+        if waiter is None:
+            return False
+        transaction = host.resume_transaction
+        scope = transaction.capture_command_scope()
+        current, target = host.printer_actions.snapshot().temps.get(head, (None, None))
+        if (not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                    for v in (current, target)) or target <= 0):
+            return False
+        checkpoint = transaction.command_checkpoint(gcmd, scope)
+        return waiter(host.store.topology.heads[head].extruder, checkpoint)
 
     def active_head(self):
         host = self.host
@@ -104,6 +164,58 @@ class HeaterRouting:
         settings = cf.get_status(host.reactor.monotonic()).get("settings", {}) if cf is not None else {}
         primitive, reason = host.adapter.heater_primitive(host.printer, host.gcode, settings)
         host.heater_primitive = primitive
+        # TEMPERATURE_WAIT is Klipper's own, and it YIELDS. The vendor start macro waits on it for the
+        # probe temperature, so without a checkpoint here a latched fault survives the whole home and
+        # mesh that follows (live 2026-09-23). The wrapper only consumes a fault; the wait itself is
+        # untouched.
+        prev_wait = host.gcode.register_command("TEMPERATURE_WAIT", None)
+        if prev_wait is not None:
+            def wait_handler(gcmd, prev=prev_wait, host=host):
+                transaction = host.resume_transaction
+                scope = transaction.capture_command_scope()
+                def checkpoint():
+                    if not transaction.command_scope_is_current(scope):
+                        transaction.retire_command(scope)
+                        return True
+                    return transaction.checkpoint_command(gcmd)
+                def prepare():
+                    if checkpoint():
+                        return True
+                    if self._wait_replay_intent is not None:
+                        restore = getattr(host.printer_actions, "restore_wait_target", None)
+                        if restore is None:
+                            raise ValueError("this target cannot restore the interrupted temperature wait")
+                        restore(gcmd.get("SENSOR"), self._wait_replay_intent)
+                        return checkpoint()
+                    return False
+                checked = getattr(host.printer_actions, "run_checked_temperature_wait", None)
+                if checked is not None and checked(gcmd, prev, checkpoint, prepare):
+                    checkpoint()
+                    return None
+                # Custom handlers retain their own execution. Invalid native-style
+                # ranges reach their original validator before restoration heats.
+                try:
+                    minimum = gcmd.get_float("MINIMUM", float("-inf"))
+                    maximum = gcmd.get_float("MAXIMUM", float("inf"))
+                except host.printer.command_error:
+                    return prev(gcmd)
+                if maximum <= minimum or (minimum == float("-inf") and maximum == float("inf")):
+                    return prev(gcmd)
+                if prepare():
+                    return None
+                result = prev(gcmd)
+                checkpoint()
+                return result
+            host.gcode.register_command("TEMPERATURE_WAIT", wait_handler,
+                                        desc="TEMPERATURE_WAIT (openACE checks for filament faults around it)")
+
+        for name in getattr(host.adapter, "VENDOR_HEATER_MACROS", ()):
+            previous = host.gcode.register_command(name, None)
+            if previous is not None:
+                host.gcode.register_command(
+                    name, host.resume_transaction.heater_macro_handler(name, previous),
+                    desc="openACE-wrapped %s (recoverable heater wait)" % name)
+
         if not host.ownership.own:
             host.heater_routing = "unavailable"
             host.heater_routing_reason = "openACE does not own T<n>; %s" % UNROUTED_NOTE
@@ -127,8 +239,22 @@ class HeaterRouting:
 
         def handler(gcmd):
             params = gcmd.get_command_parameters()
+            replay_targets = self._replay_targets
+            # A plain `M109 S220` yields exactly like a routed one, so it needs the checkpoints even
+            # though openACE does not route it (Codex, 2026-09-24). ROUTING stays conditional on T=;
+            # consuming a latched fault does not.
             if "T" not in params:
-                return prev(gcmd)                       # no T: the vendor handler keeps its own behaviour
+                if host._checkpoint(gcmd):
+                    return None
+                head = self.active_head()
+                transaction = host.resume_transaction
+                scope = transaction.capture_command_scope()
+                result = prev(gcmd)                     # the vendor handler keeps its own behaviour
+                if not transaction.command_scope_is_current(scope):
+                    return transaction.retire_command(scope)
+                if not host._checkpoint(gcmd):
+                    self._completed_replay_target(replay_targets, head)
+                return result
             # A T-addressed M104/M109 is a routed operation, so the order matters and is: reconcile the
             # print state, apply the guard, and only THEN resolve the destination. Resolving first would
             # read `_job_map` as it was before reconciliation - the finished print's override - and
@@ -148,7 +274,15 @@ class HeaterRouting:
                                             host._job_map, host.store.default_map,
                                             host.config.stock_temp_policy)
             except ValueError as e:
-                raise gcmd.error("openace: %s" % e)
+                # A missing logical route is our refusal, not a heater safety error. In a
+                # frozen job, editing the default table cannot repair the consumed file line.
+                # Keep that job paused rather than silently heating a newly invented route.
+                fault = OpenACEFault(ROUTING_UNKNOWN, str(e),
+                                     retry=RETRY_NEVER,
+                                     recovery=("The print's tool map is frozen; correct the file or "
+                                               "map before restarting this job")
+                                     if host.job_active else None)
+                return self.refuse(gcmd, fault)
             if action.kind == "passthrough":
                 return prev(gcmd)
             if action.kind == "defer":
@@ -159,9 +293,48 @@ class HeaterRouting:
             head = host.store.topology.heads[action.head]
             # The logical tool was resolved exactly once, here. The primitive is a PHYSICAL handler, so the
             # vendor's own tool mapping is not applied a second time.
-            host.heater_primitive.heat_physical(head.extruder_index, action.target, action.wait)
+            transaction = host.resume_transaction
+            scope = transaction.capture_command_scope()
+            def retired():
+                return not transaction.command_scope_is_current(scope)
+            def retire_command():
+                # Returning is safe for a consumed standalone file line, but not for a
+                # nested macro's remaining heat/purge. Only the outer start boundary may
+                # consume this scope-retirement carrier; it records no fault on a new job.
+                logging.info('openace: retired old %s heater command after its scope changed', cmd)
+                return transaction.retire_command(scope)
+            try:
+                checked = getattr(host.heater_primitive, "heat_physical_checked", None)
+                waiter = getattr(host.printer_actions, "wait_for_physical_heater", None)
+                checkpoint = transaction.command_checkpoint(gcmd, scope)
+                if checked is not None and waiter is not None:
+                    completed = checked(head.extruder_index, action.target, action.wait,
+                                        lambda name: waiter(name, checkpoint))
+                    if not completed:
+                        return None
+                else:
+                    host.heater_primitive.heat_physical(head.extruder_index, action.target, action.wait)
+            except Exception as exc:
+                # Only our physical routing implementation is contained here, not arbitrary
+                # vendor handlers or native safety errors. A consumed file line needs its own
+                # replay/one-retry D4 record even when no selection workflow owns this call.
+                if host.printer.is_shutdown() or isinstance(exc, host.printer.command_error):
+                    raise
+                if retired():
+                    logging.exception('openace: old routed %s implementation failed after scope retirement', cmd)
+                    return retire_command()
+                if not scope.from_sd or not scope.job_active:
+                    raise
+                logging.exception('openace: routed %s implementation failed', cmd)
+                message = '%s for T%d failed internally (%s: %s)' % (cmd, tool, type(exc).__name__, exc)
+                host.last_error, host.error_scope = message, 'filament'
+                return self.refuse(gcmd, OpenACEFault(INTERNAL_ERROR, message,
+                                                     head=action.head, retry=RETRY_AFTER_RECOVERY))
+            if retired():
+                return retire_command()
             # C4: heating YIELDS (M109 waits), so this is the checkpoint that matters most -- the vendor's
             # next statement after M109 is the purge. Nothing can interleave between here and it.
-            host._checkpoint(gcmd)
+            if not host._checkpoint(gcmd):
+                self._completed_replay_target(replay_targets, action.head)
             return None
         return handler

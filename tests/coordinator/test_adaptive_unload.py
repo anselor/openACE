@@ -15,6 +15,8 @@ def recipe(rig, distance=0):
     assert not errors
     c.unload_status = {'attempts': []}
     p.set_sensor('h0', False)
+    for op in ('adaptive-1', 'adaptive-2', 'adaptive-3', 'a', 'cached'):
+        c.operation_manager.ensure(op, 'h0', 'test')
     return c, u, p, result
 
 
@@ -35,21 +37,18 @@ def test_adaptive_reverse_credits_decoder_only_after_confirmed_stop(rig):
                           dict(decoder_mm=-2,motor_length_mm=2,motor_steps=24)]
     assert not c._adaptive_retract_source(r, 'adaptive-1', 'adaptive-1:source:0', 20)
     assert r['clearance_observed_mm'] == 18   # 2 mm shortfall is within counter tolerance: credited as observed, no catch-up
-    assert [a['telemetry']['decoder_mm'] for a in c.unload_status['attempts']]==[-18]
+    assert [a['telemetry']['travel_mm'] for a in c.unload_status['attempts']]==[-18]
     assert any(call[0] == 'stop' for call in u.calls)
 
 
-@pytest.mark.parametrize('bad', [
-    {'decoder_mm': float('nan')},
-    {'op_id': 'other'}, {'session': 99}, {'valid': False}, {'stale': True},
-    {'attribution_failed': True}, {'padded': True}, {'generation': -1},
-    {'fields_valid': {'steps': True, 'length': False, 'decoder': True}},
-    {'received_at': -1}, {'identity': [9]}, {'motor_length_mm': None},
+@pytest.mark.parametrize('observation', [
+    {'status': 'measured', 'travel_mm': float('nan')},
+    {'status': 'rejected', 'reason': 'driver rejected invalid telemetry'},
+    {'decoder_mm': 20},
 ])
-def test_invalid_or_short_reverse_refuses_credit(rig, bad):
+def test_invalid_or_wrong_direction_reverse_refuses_credit(rig, observation):
     c, u, p, r = recipe(rig)
-    u.observed_reverse = dict(decoder_mm=-20, motor_length_mm=20, motor_steps=240)
-    u.observed_reverse.update(bad)
+    u.observed_reverse = observation
     why = c._adaptive_retract_source(r, 'adaptive-1', 'adaptive-1:source:0', 20)
     assert why
     assert r['clearance_observed_mm'] == 0
@@ -57,7 +56,7 @@ def test_invalid_or_short_reverse_refuses_credit(rig, bad):
 
 def test_missing_telemetry_support_refuses_before_motion(rig):
     c, u, p, r = recipe(rig)
-    u.supports_motion_telemetry = False
+    u.declare(measures_travel=False)
     u.moves.clear()
     assert c._adaptive_retract_source(r, 'a', 'a:0', 20)
     assert not u.moves
@@ -87,8 +86,7 @@ def test_adaptive_configured_clearance_observed_in_chunks(rig):
 
 @pytest.mark.parametrize('observation', [
     dict(decoder_mm=0,motor_length_mm=5,motor_steps=60),
-    dict(decoder_mm=-5,motor_length_mm=5,motor_steps=60,op_id='old'),
-    dict(decoder_mm=-5,motor_length_mm=5,motor_steps=60,fields_valid={'steps':True,'length':False,'decoder':True}),
+    dict(status='rejected', reason='driver rejected invalid telemetry'),
 ])
 def test_paired_nip_reverse_also_validates_telemetry_before_continuing(rig,observation):
     c,u,p,r=recipe(rig)
@@ -96,7 +94,7 @@ def test_paired_nip_reverse_also_validates_telemetry_before_continuing(rig,obser
     u.observed_reverse=observation
     why=c._automatic_unload(r,'a')
     assert why and ('observation' in why or 'consecutive no-progress' in why)
-    assert len([m for m in u.moves if m[0]=='retract']) == (2 if observation['decoder_mm']==0 else 1)
+    assert len([m for m in u.moves if m[0]=='retract']) == (2 if observation.get('decoder_mm')==0 else 1)
     assert r['clearance_observed_mm']==0
 
 
@@ -107,7 +105,7 @@ def test_valid_nip_reverse_is_measured_but_never_clearance_credited(rig):
     assert not c._automatic_unload(r,'a')
     assert r['last_reverse_observation']['actual_mm']==5
     assert r['clearance_observed_mm']==0
-    assert c.unload_status['attempts'][-1]['telemetry']['decoder_mm']==-5
+    assert c.unload_status['attempts'][-1]['telemetry']['travel_mm']==-5
 
 
 def test_cached_adaptive_clearance_uses_configured_adaptive_deadline(rig):
@@ -145,8 +143,10 @@ def test_source_slot_reporting_empty_stops_every_further_retract(rig, monkeypatc
     def snapshot():
         snap = real()
         slots = list(snap.slots); s = slots[0]
-        slots[0] = SlotSnapshot(s.index, False, s.has_identity, s.motion, s.identity)
-        return UnitSnapshot(snap.unit, snap.session, snap.seq, snap.connected, slots, snap.fault)
+        slots[0] = SlotSnapshot(s.index, False, s.has_identity, s.motion, s.identity,
+                                s.firmware_identified, s.filament_state, s.filament_word, s.position)
+        return UnitSnapshot(snap.unit, snap.session, snap.seq, snap.connected, slots, snap.fault,
+                            snap.device)
     monkeypatch.setattr(u, 'snapshot', snapshot)
     moves = len(u.moves)
     why = c._adaptive_retract_source(r, 'adaptive-3', 'adaptive-3:source:0', 20)
@@ -160,7 +160,7 @@ def test_failed_catch_up_keeps_the_travel_the_first_command_observed(rig):
     credited under the parent submission so a retry continues from where the filament is."""
     c, u, p, r = recipe(rig)
     u.observed_reverse = [dict(decoder_mm=-70, motor_length_mm=70, motor_steps=864),
-                          dict(decoder_mm=-3, motor_length_mm=30, motor_steps=370, valid=False)]
+                          dict(status='rejected', reason='driver rejected invalid telemetry')]
     why = c._adaptive_retract_source(r, 'adaptive-1', 'adaptive-1:source:0', 100)
     assert why
     assert r['clearance_observed_mm'] == 70

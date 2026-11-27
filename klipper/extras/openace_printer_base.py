@@ -32,9 +32,13 @@ the method.
 """
 import collections
 import logging
+from copy import deepcopy
+from dataclasses import dataclass
 import math
+from types import CodeType, FunctionType, MethodType
 
-from openace.binding.config_model import CAPTURE_STEP_DEFAULT_MM
+from openace.interfaces.defaults import CAPTURE_STEP_DEFAULT_MM
+from openace.interfaces.printer import PrinterHeads
 from openace.interfaces.types import (SENSOR_MOTION, SENSOR_NONE, SENSOR_QUALIFIED,
                                       SENSOR_UNQUALIFIED, Event, EventKind, HeadCapabilities,
                                       OpResult, PrinterCapabilities, PrinterSnapshot)
@@ -44,6 +48,7 @@ ACTIONS = ("change_tool", "park", "unload_prep", "purge", "wipe")
 OUTER_STATE = "_openace_outer"
 # The extrude helper is one capture half-step; `capture_step_mm` is bounded to 1..10 (D6).
 MAX_EXTRUDE_STEP_MM = 10
+
 # The retract helper is the qualification's cleanup retract: `extruder_mm + 5`, bounded to 1..40.
 MAX_RETRACT_MM = 40
 # C1 revalidation: the toolhead must be within this of the park macro's target (plan 2026-09-18). A
@@ -68,6 +73,17 @@ MOTION_SENSOR_PREFIX = "filament_motion_sensor"
 MAX_CALLS_HISTORY = 32
 
 
+@dataclass(frozen=True)
+class ScriptFailure:
+    reason: str
+    motion: str
+    cause: object = None
+    barrier_error: object = None
+    restore_error: object = None
+    submitted: bool = False
+    completed: bool = False
+
+
 class KlipperPrinterBase:
     """The printer-neutral half of `openace/interfaces/printer.py` for any Klipper machine.
 
@@ -87,6 +103,281 @@ class KlipperPrinterBase:
     EXTRUDE_MACRO = None
     RETRACT_MACRO = None
     ASSIST_PULL_MACRO = None
+    RESUME_STATE_NAMES = ("PAUSE_STATE",)
+    RETURN_STATE_NAMES = ("PAUSE_STATE",)
+
+    def capture_interrupt_state(self):
+        """Snapshot native modal/position metadata without dispatching G-code or moving.
+
+        Klipper's SAVE handler copies its current state synchronously. Calling that
+        handler directly avoids the G-code mutex and reuses the installed fork's
+        state layout; no script, reactor wait or motion belongs in this port.
+        """
+        move = self.printer.lookup_object("gcode_move", None)
+        if move is None or not callable(getattr(move, "cmd_SAVE_GCODE_STATE", None)):
+            raise RuntimeError("native G-code state capture is unavailable")
+        name = "_OPENACE_INTERRUPTED_PRINT"
+        previous = move.saved_states.get(name)
+        try:
+            command = self.gcode.create_gcode_command("SAVE_GCODE_STATE", "SAVE_GCODE_STATE", {"NAME": name})
+            move.cmd_SAVE_GCODE_STATE(command)
+            state = deepcopy(move.saved_states[name])
+            position = state.get("last_position")
+            if (not isinstance(position, (list, tuple)) or len(position) < 3
+                    or any(not _finite(value) for value in position)):
+                raise RuntimeError("native print position is unavailable or non-finite: %r" % (position,))
+            return state
+        finally:
+            if previous is None:
+                move.saved_states.pop(name, None)
+            else:
+                move.saved_states[name] = previous
+
+    def bind_interrupt_state(self, saved, interrupted):
+        """Use first-interruption return coordinates; keep the new vendor park state."""
+        saved = deepcopy(saved)
+        for name in self.RETURN_STATE_NAMES:
+            if name not in saved:
+                raise RuntimeError("pause did not establish return state %s" % name)
+            saved[name] = deepcopy(interrupted)
+        self.restore_resume_state(saved)
+        return saved
+
+    def capture_resume_state(self):
+        """Opaque metadata only; no motion. Vendor state names belong to the target subclass."""
+        move = self.printer.lookup_object("gcode_move", None)
+        states = getattr(move, "saved_states", {})
+        return {name: deepcopy(states[name]) for name in self.RESUME_STATE_NAMES if name in states}
+
+    def prepare_return_state(self, saved, head):
+        """Rebase the original logical return point into the selected head's native frame.
+
+        A native RESTORE overwrites homing/base offsets. Selection may have installed another
+        head's offsets, so copying the old state wholesale would undo that selection. Preserve the
+        original G92 shift and modal state, add the current-minus-original homing delta to XYZ base
+        and machine return positions, and retain current homing offsets. No MOVE is issued here;
+        native RESTORE still owns E compensation and the eventual return barrier.
+        """
+        if self._read_active_head() != head:
+            raise RuntimeError("the required head %s is not selected for resume coordinates" % head)
+        move = self.printer.lookup_object("gcode_move", None)
+        current = getattr(move, "homing_position", None)
+        def vector(value, label):
+            if (not isinstance(value, (list, tuple)) or len(value) != 4
+                    or any(not _finite(part) for part in value)):
+                raise RuntimeError("resume coordinate frame %s is unreadable: %r" % (label, value))
+            return value
+        vector(current, "current homing offsets")
+        prepared = deepcopy(saved)
+        for name in self.RETURN_STATE_NAMES:
+            if name not in prepared:
+                raise RuntimeError("resume coordinate frame %s is missing" % name)
+            state = prepared[name]
+            old = vector(state.get("homing_position"), name + " original homing offsets")
+            delta = [current[i] - old[i] for i in range(3)]
+            if any(not _finite(value) for value in delta):
+                raise RuntimeError("resume coordinate frame %s offset delta is non-finite" % name)
+            for field in ("base_position", "last_position"):
+                values = vector(state.get(field), name + " " + field)
+                rebased = list(values)
+                rebased[:3] = [values[i] + delta[i] for i in range(3)]
+                vector(rebased, name + " rebased " + field)
+                state[field] = tuple(rebased) if isinstance(values, tuple) else rebased
+            offsets = list(old)
+            offsets[:3] = current[:3]
+            state["homing_position"] = tuple(offsets) if isinstance(old, tuple) else offsets
+        self.restore_resume_state(prepared)
+        return prepared
+
+    def capture_print_intent(self):
+        """Physical heater targets, including deliberately off heaters; never measured heat."""
+        names = [self.heads.get(head).extruder for head in self.heads.ids()]
+        if self.printer.lookup_object("heater_bed", None) is not None:
+            names.append("heater_bed")
+        targets = {}
+        for name in names:
+            obj = self.printer.lookup_object(name, None)
+            target = _number(obj.get_status(self.reactor.monotonic()).get("target"), None) if obj else None
+            if target is None or not _finite(target) or target < 0:
+                raise RuntimeError("heater %s's original print target is unreadable" % name)
+            targets[name] = target
+        return {"heaters": targets}
+
+    def wait_for_physical_heater(self, extruder, checkpoint):
+        """Keep the native thermal wait, checking filament faults on each sample.
+
+        Only this call's heater argument is wrapped. Native thermal/shutdown errors
+        propagate unchanged; a recoverable filament pause ends this wait promptly.
+        """
+        heaters = self.printer.lookup_object("heaters")
+        heater = heaters.lookup_heater(extruder)
+
+        class WaitInterrupted(Exception):
+            pass
+
+        class CheckedHeater:
+            def __getattr__(self, name):
+                return getattr(heater, name)
+
+            def check_busy(self, *args, **kwargs):
+                busy = heater.check_busy(*args, **kwargs)
+                if checkpoint():
+                    raise WaitInterrupted()
+                return busy
+
+        try:
+            heaters._wait_for_temperature(CheckedHeater())
+        except WaitInterrupted:
+            return False
+        return True
+
+    def restore_wait_target(self, sensor, intent):
+        """Restore a captured heater target before replaying a consumed sensor wait.
+
+        MINIMUM/MAXIMUM are arrival bounds, not heat commands. Recovery heat must
+        never become the target of the resumed print. A non-heater sensor has no
+        target to restore. Native heater validation and safety errors propagate.
+        """
+        targets = intent.get("heaters", {}) if intent is not None else {}
+        configured = {self.heads.get(head).extruder for head in self.heads.ids()}
+        configured.add("heater_bed")
+        if sensor not in targets:
+            if sensor in configured:
+                raise ValueError("original print target for %s is unavailable; the print stays paused" % sensor)
+            return
+        target = _number(targets[sensor], None)
+        if target is None or not _finite(target) or target < 0:
+            raise ValueError("original print target for %s is invalid; the print stays paused" % sensor)
+        obj = self.printer.lookup_object(sensor, None)
+        if obj is None:
+            raise ValueError("heater %s is unavailable; the print stays paused" % sensor)
+        heater = obj.get_heater()
+        self.printer.lookup_object("heaters").set_temperature(heater, target, False)
+
+    def _native_temperature_wait_owner(self, original, gcmd):
+        """Recognize a native leaf through standard extended/mux registration.
+
+        Inspect only; never patch a handler, sensor getter or reactor. The
+        registering class's native API and nested code objects identify wrappers.
+        This is an API contract, not a runtime source/compiler fingerprint. Software
+        mutation without a Klipper restart is outside the recovery contract.
+        A different SENSOR leaf or unknown closure remains opaque.
+        """
+        gcode = self.printer.lookup_object("gcode")
+        def native_dispatch(name):
+            bound = getattr(gcode, name, None)
+            method = getattr(type(gcode), name, None)
+            return (isinstance(bound, MethodType) and bound.__self__ is gcode
+                    and bound.__func__ is method
+                    and method.__qualname__ == "GCodeDispatch." + name)
+        def registered_wrapper(fn, method):
+            if not isinstance(fn, FunctionType):
+                return False
+            code = fn.__code__
+            register = getattr(type(gcode), method, None)
+            parent = getattr(register, "__code__", None)
+            return native_dispatch(method) and parent is not None and any(isinstance(item, CodeType) and item is code
+                                             for item in parent.co_consts)
+        def cells(fn):
+            return dict(zip(fn.__code__.co_freevars,
+                            (cell.cell_contents for cell in (fn.__closure__ or ()))))
+        if registered_wrapper(original, "register_command"):
+            if not native_dispatch("_get_extended_params"):
+                return None
+            closed = cells(original)
+            if closed.get("self") is not gcode or "origfunc" not in closed:
+                return None
+            original = closed["origfunc"]
+        if registered_wrapper(original, "register_mux_command"):
+            if not native_dispatch("_cmd_mux"):
+                return None
+            closed = cells(original)
+            if closed.get("self") is not gcode or closed.get("cmd") != "TEMPERATURE_WAIT":
+                return None
+            key, values = gcode.mux_commands.get("TEMPERATURE_WAIT", (None, {}))
+            if key != "SENSOR":
+                return None
+            value = gcmd.get(key, None) if None in values else gcmd.get(key)
+            original = values.get(value)
+        owner = self.printer.lookup_object("heaters", None)
+        method = getattr(type(owner), "cmd_TEMPERATURE_WAIT", None)
+        if (owner is None or not isinstance(original, MethodType)
+                or original.__self__ is not owner
+                or getattr(original, "__func__", None) is not method):
+            return None
+        return owner if method.__qualname__ == "PrinterHeaters.cmd_TEMPERATURE_WAIT" else None
+
+    def run_checked_temperature_wait(self, gcmd, original, checkpoint, prepare):
+        """Run a qualified native sensor wait with scoped checks after samples.
+
+        Native validation, lookup, logging, debug and shutdown order is retained.
+        Sensor errors precede a coincident filament latch. prepare restores only
+        explicitly captured bare-wait intent; it is not an arrival observation.
+        False means the original custom/unqualified handler must be dispatched.
+        """
+        native = self._native_temperature_wait_owner(original, gcmd)
+        if native is None:
+            return False
+        sensor_name = gcmd.get("SENSOR")
+        minimum = gcmd.get_float("MINIMUM", float("-inf"))
+        maximum = gcmd.get_float("MAXIMUM", float("inf"), above=minimum)
+        if minimum == float("-inf") and maximum == float("inf"):
+            raise gcmd.error("Error on 'TEMPERATURE_WAIT': missing MINIMUM or MAXIMUM.")
+        if self.printer.get_start_args().get("debugoutput") is not None:
+            return True
+        sensor = native.heaters[sensor_name] if sensor_name in native.heaters else self.printer.lookup_object(sensor_name)
+        toolhead = self.printer.lookup_object("toolhead")
+        eventtime = self.reactor.monotonic()
+        if prepare():
+            return True
+        while not self.printer.is_shutdown():
+            temperature, target = sensor.get_temp(eventtime)
+            if checkpoint():
+                return True
+            if minimum <= temperature <= maximum:
+                return True
+            toolhead.get_last_move_time()
+            gcmd.respond_raw(native._get_temp(eventtime))
+            eventtime = self.reactor.pause(eventtime + 1.)
+        return True
+
+    def restore_resume_state(self, saved):
+        """Restore pre-handoff metadata after native re-pause, without a MOVE command."""
+        move = self.printer.lookup_object("gcode_move", None)
+        if move is None:
+            raise RuntimeError("gcode_move is unavailable; original resume state cannot be restored")
+        for name, state in saved.items():
+            if name not in self.RESUME_STATE_NAMES:
+                raise ValueError("resume state %s is not owned by this target" % name)
+            move.saved_states[name] = deepcopy(state)
+
+    def verify_print_ready(self, head):
+        """Klipper owns the extrusion safety threshold; never invent one in the workflow."""
+        extruder = self.printer.lookup_object(self.heads.get(head).extruder, None)
+        if extruder is None:
+            return False, "head %s's extruder object is unavailable" % head
+        status = extruder.get_status(self.reactor.monotonic())
+        if status.get("can_extrude") is not True:
+            return False, "head %s reports can_extrude=%r; check its heater readings before continuing" % (
+                head, status.get("can_extrude"))
+        return True, ""
+
+    def prepare_resume_handoff(self, head, intent=None):
+        """Optional target metadata preparation. Shared Klipper has no vendor variables."""
+        return None
+
+    def resume_continuation_plan(self, parameters, head):
+        """None means this target has not qualified staged vendor continuation."""
+        return None
+
+    def run_resume_stage(self, stage, gcmd, head, intent, states):
+        """A target without a qualified plan cannot dispatch an arbitrary stage command."""
+        from openace.interfaces.continuation import StageResult
+        return StageResult(False, "this target has no staged RESUME contract")
+
+    def verify_resume_repair(self, stage, head, intent, states):
+        from openace.interfaces.continuation import StageResult
+        return StageResult(False, 'this target has no manual continuation repair contract')
     OPENACE_MACROS = ()
     INSTALL_HINT = "install this printer target's openACE macro file"
     PARK_TOLERANCE_MM = PARK_TOLERANCE_MM
@@ -95,14 +386,23 @@ class KlipperPrinterBase:
     HEAT_WHILE_PARKED = False
 
     def __init__(self, host, macros=None, ready_band_c=2.0, fallback_poll_hz=0.0,
-                 abort_check=None, capture_mm=None, capture_step_mm=None):
+                 abort_check=None, capture_mm=None, capture_step_mm=None, heads=None,
+                 owned_action_fault=None, boundary_action_fault=None, command_checkpoint=None):
         self.host = host
+        self.ActionInterrupted = type("ActionInterrupted", (host.printer.command_error,), {})
+        external_owned = owned_action_fault or (lambda exc: False)
+        self.owned_action_fault = lambda exc: isinstance(exc, self.ActionInterrupted) or external_owned(exc)
+        self.boundary_action_fault = boundary_action_fault or (lambda exc: False)
+        if not isinstance(heads, PrinterHeads):
+            raise TypeError("printer target requires an injected PrinterHeads view")
+        self.heads = heads
         self.capture_mm = dict(capture_mm or {})   # head -> inlet switch to gear nip (D6), 0 = unset
         self.capture_step_mm = dict(capture_step_mm or {})   # head -> commanded step bound, 1..10
         # Returns a reason when an abort has been requested. Checked immediately after `wait_moves()`
         # returns, which is the moment the machine has actually stopped moving and the moment openACE
         # would otherwise issue the next thing (R28, second detail).
         self.abort_check = abort_check or (lambda: "")
+        self.make_command_checkpoint = command_checkpoint
         # Sampling presence is opt-in and capped: it is a fallback for a sensor that could not be
         # hooked, never the normal path, and the device-side feed length stays the hard bound (R12).
         rate = min(float(fallback_poll_hz or 0.0), MAX_FALLBACK_HZ)
@@ -192,7 +492,7 @@ class KlipperPrinterBase:
         `(eventtime, is_filament_present)` on current master -- so the wrapper reads the LAST positional
         argument and works under both.
         """
-        name = self.host.store.topology.heads[head].toolhead_sensor
+        name = self.heads.get(head).toolhead_sensor
         if not name:
             self._sensor_mode[head] = "none"
             return
@@ -243,13 +543,22 @@ class KlipperPrinterBase:
         self._sensors[head] = present
         self._emit(EventKind.SENSOR_CHANGED, None, {"head": head, "present": present,
                                                     "source": self._sensor_mode.get(head, "none")})
+        try:
+            self._sensor_edge_feedback(head, present)
+        except Exception:
+            logging.exception("openace: sensor feedback for %s failed", head)
+
+    def _sensor_edge_feedback(self, head, present):
+        """Target hook: show the operator a head sensor change as it happens. Default: nothing."""
+        return None
 
 
     # ------------------------------------------------------------------ Printer
     def capabilities(self):
         """Capabilities are LIVE facts: what is configured and present on this machine right now."""
         heads = {}
-        for head_id, head in self.host.store.topology.heads.items():
+        for head_id in self.heads.ids():
+            head = self.heads.get(head_id)
             state = self._sensor_state(head_id)
             step = int(self.capture_step_mm.get(head_id, CAPTURE_STEP_DEFAULT_MM))
             heads[head_id] = HeadCapabilities(
@@ -290,7 +599,7 @@ class KlipperPrinterBase:
     def _sensor_qualified(self, head_id):
         """A configured presence sensor whose object exists on the printer is usable: its readings are
         taken fresh and an unreadable one refuses by name at the point of use."""
-        name = self.host.store.topology.heads[head_id].toolhead_sensor
+        name = self.heads.get(head_id).toolhead_sensor
         return bool(name) and self.printer.lookup_object(name, None) is not None
 
     def _sensor_state(self, head_id):
@@ -301,7 +610,7 @@ class KlipperPrinterBase:
         its per-head token recorded, and recovery told the operator there was no toolhead sensor -- so
         they went looking for a wiring fault that did not exist.
         """
-        name = self.host.store.topology.heads[head_id].toolhead_sensor
+        name = self.heads.get(head_id).toolhead_sensor
         if not name:
             return SENSOR_NONE
         if name.split()[0] == MOTION_SENSOR_PREFIX:
@@ -383,7 +692,7 @@ class KlipperPrinterBase:
         self._emit(EventKind.HEAD_SELECTED, op_id, {"head": head, "evidence": evidence})
         return OpResult(True, op_id)
 
-    def _run_script(self, line, action, head, op_id):
+    def _run_script(self, line, action, head, op_id, failure_data=None):
         """Run a vendor script and WAIT FOR ITS MOTION (R3). False means the failure was already emitted.
 
         A macro returns as soon as its moves are queued, so without the barrier "done" means "the
@@ -394,11 +703,50 @@ class KlipperPrinterBase:
         outcome = self._run_script_outcome(line, action, head, op_id)
         if outcome is None:
             return True
-        reason, motion = outcome
-        self._fail(op_id, action, head, reason, motion=motion)
+        extra = failure_data(outcome.motion) if failure_data is not None else None
+        self._report_script_failure(outcome, op_id, action, head, extra)
         return False
 
-    def _run_bracketed(self, line, action, head, op_id):
+    def _critical_exception(self, exc):
+        return exc is not None and (self.printer.is_shutdown() or (
+            isinstance(exc, self.printer.command_error) and not self.owned_action_fault(exc)))
+
+    def is_safety_exception(self, exc):
+        """Target-owned classification; core must not import Klipper exception classes."""
+        return self._critical_exception(exc)
+
+    def _script_failure_errors(self, outcome, include_boundary=True):
+        """One priority rule for actions and staged continuation: native, internal, carrier.
+
+        A stage may return an owned interruption as completion facts to its journal;
+        independent native and internal errors must still reach containment unchanged.
+        """
+        causes = (outcome.cause, outcome.barrier_error, outcome.restore_error)
+        critical = next((exc for exc in causes
+                         if self._critical_exception(exc)), None)
+        unknown = next((exc for exc in causes if exc is not None and not self.owned_action_fault(exc)), None)
+        boundary = next((exc for exc in causes if exc is not None and self.boundary_action_fault(exc)), None)
+        # A trusted START/RESUME carrier must still unwind its macro, but never outrank an
+        # independent native safety error from the motion barrier or modal-state restoration.
+        original = critical if critical is not None else unknown if unknown is not None else (
+            boundary if include_boundary else None)
+        return critical, original
+
+    def _report_script_failure(self, outcome, op_id, action, head, extra=None):
+        # Exceptions stay local. Published action data never contains an exception object.
+        critical, original = self._script_failure_errors(outcome)
+        try:
+            self._fail(op_id, action, head, outcome.reason, motion=outcome.motion, extra=extra)
+        except Exception as reporting_error:
+            if original is None:
+                raise
+            logging.exception("openace: action failure publication failed; preserving original exception")
+            if critical is None and self._critical_exception(reporting_error):
+                raise reporting_error from original
+        if original is not None:
+            raise original
+
+    def _run_bracketed(self, line, action, head, op_id, failure_data=None):
         """`_run_script` inside the adapter's OWN gcode-state bracket (rule 7). False = failure emitted.
 
         The openACE macros save and restore modal state (M82/M83, M220, M221, feedrate) around their
@@ -415,20 +763,27 @@ class KlipperPrinterBase:
         try:
             self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=%s" % OUTER_STATE)
         except Exception as exc:
-            self._fail(op_id, action, head, "could not save gcode state before %s: %s" % (action, exc))
+            self._report_script_failure(ScriptFailure(
+                "could not save gcode state before %s: %s" % (action, exc),
+                "stopped", cause=exc), op_id, action, head)
             return False                            # no save succeeded: nothing may be restored
         outcome = self._run_script_outcome(line, action, head, op_id)
         if outcome is None:
             return True
-        reason, motion = outcome
+        reason, motion = outcome.reason, outcome.motion
+        restore_error = None
         if not self.printer.is_shutdown():
             try:
                 self.gcode.run_script_from_command("RESTORE_GCODE_STATE NAME=%s" % OUTER_STATE)
             except Exception as exc:
                 reason = "%s; could not restore gcode state: %s" % (reason, exc)
+                restore_error = exc
             else:
                 reason = "%s; gcode state restored" % reason
-        self._fail(op_id, action, head, reason, motion=motion)
+        extra = failure_data(motion) if failure_data is not None else None
+        self._report_script_failure(ScriptFailure(reason, motion, outcome.cause,
+            outcome.barrier_error, restore_error, outcome.submitted, outcome.completed),
+            op_id, action, head, extra)
         return False
 
     def _run_script_outcome(self, line, action, head, op_id):
@@ -437,7 +792,7 @@ class KlipperPrinterBase:
         if aborting:
             # Checked BEFORE the vendor call as well as after it (R38): a purge that was already
             # delivered does not entitle the wipe that follows it to run.
-            return "aborted before %s was issued: %s" % (action, aborting), "stopped"
+            return ScriptFailure("aborted before %s was issued: %s" % (action, aborting), "stopped")
         during = ""
         failure = None
         try:
@@ -479,14 +834,19 @@ class KlipperPrinterBase:
                 # the action failed in the first place.
                 reason = ("%s; %s, so whether the queued moves finished is UNKNOWN -- treat this head "
                           "as uncertain and run OPENACE_RECOVER" % (reason, uncertain))
-            return reason, motion
+            return ScriptFailure(reason, motion, failure, barrier, submitted=True)
         if uncertain:
-            return ("%s after %s, so whether the queued moves finished is UNKNOWN -- treat this "
-                    "head as uncertain and run OPENACE_RECOVER" % (uncertain, action)), motion
+            return ScriptFailure("%s after %s, so whether the queued moves finished is UNKNOWN -- treat this "
+                    "head as uncertain and run OPENACE_RECOVER" % (uncertain, action), motion,
+                    barrier_error=barrier, submitted=True)
         aborting = during or self.abort_check()
         if aborting:
             when = "while %s was running" % action if during else "after the moves completed"
-            return "aborted %s: %s" % (when, aborting), "stopped"
+            # The body and its barrier completed independently of the abort.
+            # A continuation may retain that receipt without permitting a next
+            # stage. Stop evidence alone never supplies this completion fact.
+            return ScriptFailure("aborted %s: %s" % (when, aborting), "stopped",
+                                 submitted=True, completed=True)
         return None
 
     def _barrier(self):
@@ -504,7 +864,7 @@ class KlipperPrinterBase:
             return exc
         return None
 
-    def _fail(self, op_id, action, head, reason, motion="stopped"):
+    def _fail(self, op_id, action, head, reason, motion="stopped", extra=None):
         """`motion` is what the adapter can SAY about the machine, not about the action.
 
         "stopped" means a motion barrier completed (or none was ever needed, because the failure landed
@@ -512,8 +872,9 @@ class KlipperPrinterBase:
         moves may still be executing -- and the coordinator must keep holding the printer rather than
         handing it to the next operation.
         """
-        self._emit(EventKind.ACTION_FAILED, op_id, {"op": action, "head": head, "reason": reason,
-                                                    "motion": motion})
+        data = {"op": action, "head": head, "reason": reason, "motion": motion}
+        data.update(extra or {})
+        self._emit(EventKind.ACTION_FAILED, op_id, data)
 
     def verify_motion_stopped(self):
         """Re-run the barrier for a recovery that is trying to release an uncertain hold.
@@ -523,6 +884,8 @@ class KlipperPrinterBase:
         """
         barrier = self._barrier()
         if barrier is not None:
+            if self._critical_exception(barrier):
+                raise barrier
             return False, "the motion barrier is still failing (%s)" % barrier
         if self.printer.is_shutdown():
             return False, "the printer is shut down; restart it before recovering"
@@ -550,6 +913,11 @@ class KlipperPrinterBase:
         try:
             primitive.heat_physical(self._index(head), float(target), False)
         except Exception as exc:
+            # A declared filament interruption is an action refusal. An implementation exception
+            # must retain its identity for the host's bounded INTERNAL_ERROR_HOLD, not become an
+            # indefinitely repeatable heater failure. Native safety errors propagate unchanged.
+            if self._critical_exception(exc) or self.boundary_action_fault(exc) or not self.owned_action_fault(exc):
+                raise
             return OpResult(False, op_id, "heater command failed: %s" % exc)
         self._heat_watch[head] = (float(target), op_id, self._op_token)
         self._arm()
@@ -587,12 +955,46 @@ class KlipperPrinterBase:
             return OpResult(False, op_id, "purge volume %r is not a finite, non-negative number of mm^3"
                             % (purge_mm3,))
         self.calls.append(("finish_load", head, op_id))
+        purge_name = self.macros.get("purge") or ""
+        purge_object = self.printer.lookup_object("gcode_macro %s" % purge_name, None)
+        report_supported = False
+        if purge_object is not None:
+            try:
+                report_supported = "openace_extruded_mm" in purge_object.get_status(self.reactor.monotonic())
+            except Exception:
+                report_supported = "openace_extruded_mm" in (getattr(purge_object, "variables", {}) or {})
+        if report_supported:
+            try:
+                self.gcode.run_script_from_command(
+                    "SET_GCODE_VARIABLE MACRO=%s VARIABLE=openace_extruded_mm VALUE=-1" % purge_name)
+            except Exception:
+                # Evidence is optional during the transition. A stale or older installed macro must
+                # degrade verification to unsupported, never turn a valid load into an action error.
+                report_supported = False
+        def report(complete, motion="stopped"):
+            macro = purge_object
+            values = None
+            if report_supported and macro is not None:
+                try:
+                    values = macro.get_status(self.reactor.monotonic())
+                except Exception:
+                    values = getattr(macro, "variables", None)
+            value = values.get("openace_extruded_mm") if isinstance(values, dict) else None
+            # An older installed macro has no reporting variable. Loading remains supported and the
+            # later verifier sees `unsupported`; an uncertain barrier cannot prove queued extrusion.
+            if not _finite(value) or value < 0 or motion != "stopped":
+                value = None
+            return {"extrusion": {"extruded_mm": float(value) if value is not None else None,
+                                  "complete": bool(complete),
+                                  "source": ("purge_macro" if value is not None else "unsupported")}}
         if not self._run_bracketed("%s PURGE=%.1f" % (self.macros["purge"], purge_mm3), "finish_load",
-                                   head, op_id):
+                                   head, op_id, failure_data=lambda motion: report(False, motion)):
             return OpResult(True, op_id)
-        if not self._run_bracketed(self.macros["wipe"], "finish_load", head, op_id):
+        if not self._run_bracketed(self.macros["wipe"], "finish_load", head, op_id,
+                                   failure_data=lambda motion: report(False, motion)):
             return OpResult(True, op_id)
-        self._emit(EventKind.ACTION_DONE, op_id, {"op": "finish_load", "head": head})
+        self._emit(EventKind.ACTION_DONE, op_id,
+                   dict({"op": "finish_load", "head": head}, **report(True)))
         return OpResult(True, op_id)
 
     def extrude(self, head, mm, op_id):
@@ -807,7 +1209,7 @@ class KlipperPrinterBase:
         target's `_cancel_vendor_runout_pause`. Returns `(ok, reason)`. A partial setup (disabled, but the cancel failed)
         keeps its record, so `restore_sensor` still puts the sensor back.
         """
-        name = self.host.store.topology.heads[head].toolhead_sensor
+        name = self.heads.get(head).toolhead_sensor
         if not name:
             return False, "head %s has no toolhead_sensor to quiet" % head
         if self.printer.is_shutdown():
@@ -874,7 +1276,7 @@ class KlipperPrinterBase:
 
     # ------------------------------------------------------------------ internals
     def _extruder_name(self, head):
-        return self.host.store.topology.heads[head].extruder
+        return self.heads.get(head).extruder
 
     def _extruder_settings(self, head):
         """`min_extrude_temp` and `max_extrude_only_distance` of this head's [extruder] section, from
@@ -1007,13 +1409,13 @@ class KlipperPrinterBase:
             self.reactor.update_timer(self._poll_timer, self.reactor.monotonic() + ACTIVE_POLL_S)
 
     def _heads(self):
-        return sorted(self.host.store.topology.heads)
+        return list(self.heads.ids())
 
     def _index(self, head):
-        return self.host.store.topology.heads[head].extruder_index
+        return self.heads.get(head).physical_index
 
     def _heater(self, head):
-        extruder = self.printer.lookup_object(self.host.store.topology.heads[head].extruder, None)
+        extruder = self.printer.lookup_object(self.heads.get(head).extruder, None)
         return extruder.get_heater() if extruder is not None else None
 
     def _read_sensor(self, head):
@@ -1024,7 +1426,7 @@ class KlipperPrinterBase:
         it in. Asking for the published status first means a fork that renamed or dropped the attribute
         still answers, instead of openACE deciding the sensor does not exist.
         """
-        name = self.host.store.topology.heads[head].toolhead_sensor
+        name = self.heads.get(head).toolhead_sensor
         if not name:
             return None
         sensor = self.printer.lookup_object(name, None)
@@ -1046,7 +1448,7 @@ class KlipperPrinterBase:
         toolhead = self.printer.lookup_object("toolhead", None)
         if toolhead is None:
             return None
-        return self.host.store.topology.head_for_extruder(toolhead.get_extruder().get_name())
+        return self.heads.head_for_extruder(toolhead.get_extruder().get_name())
 
     def _macro_registered(self, name):
         return name in self.gcode.get_status(self.reactor.monotonic()).get("commands", {})

@@ -8,9 +8,35 @@ any hook or timer is installed and before any device port opens (`missing_printe
 operation that needs one refuses by name. Nothing here names a printer model; the words for mount
 evidence, dock state and sensors are the target's own.
 """
-from typing import Callable, List, Optional, Protocol, Tuple
+from dataclasses import dataclass
+from typing import Callable, Dict, Iterable, List, Optional, Protocol, Tuple
 
 from .types import Event, OpResult, PrinterCapabilities, PrinterSnapshot
+from .continuation import ContinuationPlan, ContinuationStage, StageResult
+
+
+@dataclass(frozen=True)
+class PrinterHead:
+    id: str
+    extruder: str
+    physical_index: int
+    toolhead_sensor: Optional[str] = None
+
+
+class PrinterHeads:
+    """Immutable printer-facing projection of configured heads."""
+    def __init__(self, heads: Iterable[PrinterHead]):
+        self._heads = dict((h.id, h) for h in heads)  # type: Dict[str, PrinterHead]
+        self._by_extruder = dict((h.extruder, h.id) for h in self._heads.values())
+
+    def ids(self):
+        return tuple(sorted(self._heads))
+
+    def get(self, head: str) -> PrinterHead:
+        return self._heads[head]
+
+    def head_for_extruder(self, extruder: str) -> Optional[str]:
+        return self._by_extruder.get(extruder)
 
 REQUIRED_PRINTER_METHODS = (
     "capabilities", "snapshot", "subscribe", "start", "stop", "begin_operation", "end_operation",
@@ -21,6 +47,10 @@ OPTIONAL_PRINTER_METHODS = (
     "unload_prep", "finish_load", "auto_unload_recipe", "preflight_auto_unload", "preflight_load",
     "preflight_qualify", "preflight_reverse", "extrude", "retract", "assist_pull", "at_park",
     "quiet_sensor", "restore_sensor", "mount_evidence", "sensor_modes", "sensor_notes",
+    "capture_resume_state", "restore_resume_state", "verify_print_ready", "prepare_resume_handoff",
+    "is_safety_exception", "prepare_return_state", "capture_interrupt_state", "capture_print_intent",
+    "bind_interrupt_state", "resume_continuation_plan", "run_resume_stage", "verify_resume_repair", "restore_wait_target",
+    "run_checked_temperature_wait", "wait_for_physical_heater",
 )
 
 
@@ -30,6 +60,84 @@ def missing_printer_methods(printer) -> List[str]:
 
 
 class Printer(Protocol):
+    def run_checked_temperature_wait(self, gcmd, original, checkpoint: Callable,
+                                     prepare: Callable) -> bool:
+        """Optional qualified native wait; False preserves opaque original dispatch."""
+        ...
+
+    def restore_wait_target(self, sensor: str, intent: Optional[Dict]) -> None:
+        """Optional non-waiting restore of captured physical heat before sensor-wait replay.
+
+        Never infer a target from the command's temperature bounds; non-heater
+        sensors have no target. Missing original heater intent refuses replay.
+        """
+        ...
+
+    def resume_continuation_plan(self, parameters: Dict, head: str) -> Optional[ContinuationPlan]:
+        """Optional target/source-qualified plan; None retains opaque vendor dispatch.
+
+        The fingerprint covers the contract and action inputs. An interrupted opaque dispatch
+        cannot acquire a retrospective cursor. Querying this port performs no physical motion.
+        """
+        ...
+
+    def run_resume_stage(self, stage: ContinuationStage, gcmd, head: str,
+                         intent: Optional[Dict], states: Optional[Dict]) -> StageResult:
+        """Optional target-owned stage, with completion proven by its motion barrier.
+
+        A submitted but incomplete physical action has unknown progress. Ordinary recovery
+        does not prove its completion or authorize its repetition.
+        """
+        ...
+
+    def verify_resume_repair(self, stage: ContinuationStage, head: str,
+                             intent: Optional[Dict], states: Optional[Dict]) -> StageResult:
+        """Non-moving entry proof for an explicit operator disposition; never completion.
+
+        The binding owns stop/source/thermal checks and revision correlation.
+        The target owns safe frame/mount/path entry to the subsequent stage.
+        Unsupported targets refuse; an accepted result does not authorize release.
+        """
+        ...
+
+    def is_safety_exception(self, exc: Exception) -> bool:
+        """Optional target classifier for safety precedence when exception cleanup also fails.
+
+        Klipper targets recognise their own unclassified command errors. Simulator targets may
+        omit this port; core never interprets an exception message or imports a host error type.
+        """
+        ...
+
+    def capture_interrupt_state(self) -> Dict:
+        """Optional synchronous native modal/coordinate snapshot before park or recovery.
+
+        No G-code dispatch, mutex wait or physical movement. Unavailable/non-finite evidence raises
+        rather than supplying an invented return position.
+        """
+        ...
+
+    def capture_print_intent(self) -> Dict:
+        """Optional physical heater-target snapshot, preserving deliberate zero separately from absent.
+
+        Measured temperature and recovery loading heat are not original sliced target evidence.
+        """
+        ...
+
+    def bind_interrupt_state(self, saved: Dict, interrupted: Dict) -> Dict:
+        """Optional binding of original return metadata to this pause's target-owned states.
+
+        Keeps newly established vendor park metadata and issues no return MOVE.
+        """
+        ...
+
+    def prepare_return_state(self, saved: Dict, head: str) -> Dict:
+        """Optional: rebase original logical return metadata into the selected head's frame.
+
+        Does not move. Preserves E and modal state, verifies the required head, and rejects an
+        unreadable native frame rather than inventing coordinates. Returns the complete metadata.
+        """
+        ...
+
     # ------------------------------------------------------------------ required
     def capabilities(self) -> PrinterCapabilities:
         """What is QUALIFIED on this machine, per head; never what is merely registered."""

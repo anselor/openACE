@@ -15,6 +15,7 @@ from openace.model.loaded import Evidence, FilamentIdentity, HeadLoad, LoadedReg
 from openace.model.maps import DefaultToolMap
 from openace.model.topology import Destination, Head, Topology, Unit
 from openace.protocol.v2 import V2Framing
+from openace.protocol import v2
 from openace.transport.serial_port import open_port
 from openace.transport.session import SerialSession
 from tests.emulator.ace2_device import Ace2Device
@@ -28,12 +29,14 @@ from tests.klipper.loader import load_extra
 def runtime_rig():
     made = {}
 
-    def build(sensor=True, motion_speed_scale=40.0):
+    def build(sensor=True, motion_speed_scale=40.0, firmware=None):
         runtime = load_extra("openace_runtime")
         reactor = FakeReactor()
         bridge = runtime.ReactorBridge(reactor, tick_s=0.01)
         clock = runtime.ReactorClock(reactor)
         device = Ace2Device(speed_scale=motion_speed_scale)
+        if firmware is not None:
+            device.FIRMWARE = firmware
         link = PtyLink(device)
         session = SerialSession("ace0", V2Framing(), lambda: open_port(link.path, "ace2"),
                                 bridge.marshal, tick_s=0.01)
@@ -43,12 +46,14 @@ def runtime_rig():
         session._now = clock.now
         driver._now = clock.now
         session._on_connection = driver.on_connection
-        topology = Topology({"h0": Head("h0", "extruder", "ace",
+        topology = Topology({"h0": Head("h0", "extruder",
                                         "filament_switch_sensor filament0" if sensor else None)},
                             {"ace0": Unit("ace0", "ace2", "usb_serial:SN1")})
-        topology.wire("h0", "ace0", [0, 1])
+        # 2026-09-24: a tool IS the route. Both slots reach h0 through the hub, so both get a tool --
+        # the old rig wired slot 1 without one, and it still took part in hub arbitration.
         default_map = DefaultToolMap(32)
         default_map.assign(0, Destination("h0", "ace0", 0), topology)
+        default_map.assign(1, Destination("h0", "ace0", 1), topology)
         # Capture (D6): 23 mm in qualified 5 mm steps -> 5,5,5,5,3 on the wire after the edge stop.
         caps = PrinterCapabilities({"h0": HeadCapabilities(sensor, True, True, 0.4, capture_mm=23,
                                                            capture_step_mm=5)})
@@ -94,7 +99,7 @@ def runtime_rig():
 
         def start(fields):
             out = original(fields)
-            if device.slots[0].state == "feeding":
+            if any(slot.state == "feeding" for slot in device.slots):
                 state["reactor"].register_timer(
                     lambda et: (printer.set_sensor("h0", True), state["reactor"].NEVER)[1],
                     state["reactor"].monotonic() + 0.05)
@@ -117,6 +122,42 @@ def test_a_selection_feeds_to_the_sensor_and_records_both_kinds_of_evidence(runt
     assert ("finish_load", "h0") in [(c[0], c[1]) for c in rig["printer"].calls]
     assert rig["driver"].snapshot().slots[0].motion == "assisting"  # loaded ACE2 keeps buffer assist
     assert rig["coordinator"].buffer_owners["h0"]["state"] == "enabled"
+
+
+def test_new_firmware_keeps_finite_travel_and_loads_through_feed_probe(runtime_rig):
+    rig = runtime_rig(firmware="V1.1.32-style")
+    coordinator, driver = rig["coordinator"], rig["driver"]
+    coordinator.config.adaptive_probe_mode = "assist"
+    assert driver.capabilities().measures_travel is True
+    assert driver.capabilities().assist_probe_travel is False
+    assert not coordinator.config.path_clear_mm
+    outcome = coordinator.select_tool(0)
+    assert outcome.ok, outcome
+    assert rig["loaded"].get("h0").destination == Destination("h0", "ace0", 0)
+    # The completed load starts regulated buffer assist; the probe itself used finite feed.
+    modes = [move[2] for move in rig["device"].moves]
+    assert v2.FEED_MODE_FEED in modes and modes[-1] == v2.FEED_MODE_ASSIST
+
+
+def test_new_firmware_swaps_from_a_loaded_head_with_finite_discovery(runtime_rig):
+    rig = runtime_rig(firmware="V1.1.32-style")
+    coordinator, driver, device, printer = (rig["coordinator"], rig["driver"],
+                                             rig["device"], rig["printer"])
+    coordinator.config.adaptive_probe_mode = "assist"
+    coordinator.identities["ace0:1"] = FilamentIdentity("PLA", "#00AAFF", 210, 60)
+    device.insert(1)
+    assert coordinator.select_tool(0).ok
+    original_retract = printer.retract
+    def retract(head, mm, op_id):
+        rig["reactor"].register_timer(
+            lambda et: (printer.set_sensor("h0", False), rig["reactor"].NEVER)[1],
+            rig["reactor"].monotonic() + 0.02)
+        return original_retract(head, mm, op_id)
+    printer.retract = retract
+    outcome = coordinator.select_tool(1)
+    assert outcome.ok, outcome
+    assert rig["loaded"].get("h0").destination == Destination("h0", "ace0", 1)
+    assert driver.capabilities().measures_travel and not driver.capabilities().assist_probe_travel
 
 
 def test_a_feed_that_never_reaches_the_sensor_fails_and_leaves_the_head_unknown(runtime_rig):
@@ -185,6 +226,9 @@ def test_the_unit_poller_follows_the_cadence_the_driver_asks_for(runtime_rig):
         def next_poll_interval(self):
             return self.interval
 
+        def set_activity_listener(self, listener):
+            pass
+
     driver = Driver()
     poller = runtime.UnitPoller(reactor, driver)
     poller.start()
@@ -228,6 +272,9 @@ def test_unit_poller_stop_unregisters_its_timer_so_reopen_does_not_leak():
         def next_poll_interval(self):
             return 2.0
 
+        def set_activity_listener(self, listener):
+            pass
+
     for _ in range(3):
         poller = runtime.UnitPoller(reactor, _StubDriver())
         poller.start()
@@ -236,3 +283,56 @@ def test_unit_poller_stop_unregisters_its_timer_so_reopen_does_not_leak():
         poller.stop()
         assert calls == [("unregister", armed_timer_id)]     # unregistered, never just parked
         assert poller.timer is None                # so the next open() registers a fresh one, not this one
+
+
+def _fault_on_driver(rig, op_id, timeout=5.0):
+    """Drive the real driver directly and pump until its MOTION_FAULT for `op_id` arrives."""
+    from openace.interfaces.types import EventKind
+    events = []
+    rig["driver"].subscribe(lambda ev: events.append(ev)
+                            if ev.kind == EventKind.MOTION_FAULT and ev.op_id == op_id else None)
+    pump = rig["coordinator"].config.pump
+    deadline = time.time() + timeout
+    return events, pump, deadline
+
+
+def test_a_possibly_executed_fault_refuses_selection_until_recovery_confirms_a_stop(runtime_rig):
+    """Track 1, I1/I2 (U5, coordinator half): an unacknowledged move leaves a driver obligation that
+    the coordinator's admission sees; OPENACE_RECOVER's confirmed stop is what clears it."""
+    from openace.interfaces.types import FailureClass
+    rig = runtime_rig()
+    driver, device, coordinator = rig["driver"], rig["device"], rig["coordinator"]
+    events, pump, deadline = _fault_on_driver(rig, "probe:feed")
+    driver.config.request_timeout_s = 0.3
+    device.silent_moves = 1                        # written and run, never acknowledged
+    assert driver.feed(0, 20, 5.0, "probe:feed").ok
+    while not events and time.time() < deadline:
+        pump()
+    assert events and events[0].data["failure_class"] == FailureClass.POSSIBLY_EXECUTED
+    driver.config.request_timeout_s = 3.0
+    rig["printer"].set_sensor("h0", False)         # the rig trips the sensor on any feed; undo it
+    assert driver.stop_obligations() == (0,)
+    assert "unresolved stop" in coordinator._unit_stop_refusal("ace0")
+    moves = len(device.moves)
+    outcome = coordinator.select_tool(0)
+    assert not outcome.ok and outcome.stage == "preflight", outcome
+    assert len(device.moves) == moves              # no motion was admitted
+    report = coordinator.recover()
+    assert "confirmed all slots stopped on ace0" in report.applied, report
+    assert driver.stop_obligations() == ()
+    assert coordinator._unit_stop_refusal("ace0") == ""
+    assert coordinator.select_tool(0).ok
+
+
+def test_an_explicit_unit_rejection_does_not_block_selection(runtime_rig):
+    from openace.interfaces.types import FailureClass
+    rig = runtime_rig()
+    driver, coordinator = rig["driver"], rig["coordinator"]
+    events, pump, deadline = _fault_on_driver(rig, "probe:feed")
+    driver._present[1] = True                      # the device has no filament in slot 1: it refuses
+    assert driver.feed(1, 20, 5.0, "probe:feed").ok
+    while not events and time.time() < deadline:
+        pump()
+    assert events and events[0].data["failure_class"] == FailureClass.NOT_SUBMITTED
+    assert driver.stop_obligations() == ()
+    assert coordinator._unit_stop_refusal("ace0") == ""

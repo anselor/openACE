@@ -11,11 +11,13 @@ def afc_view(row):
 
 
 def build():
-    t = Topology({"h0": Head("h0", "extruder", "ace"), "h1": Head("h1", "extruder1", "ace"),
-                  "h2": Head("h2", "extruder2", "direct")},
+    t = Topology({"h0": Head("h0", "extruder"), "h1": Head("h1", "extruder1"),
+                  "h2": Head("h2", "extruder2")},
                  {"ace0": Unit("ace0", "ace2", "usb_serial:X")})
-    t.wire("h0", "ace0", [0]); t.wire("h1", "ace0", [3])
-    m = DefaultToolMap(); m.regenerate(t, "head_major")   # T0=h0<-ace0:0, T1=h1<-ace0:3, T2=h2
+    m = DefaultToolMap()
+    m.assign(0, Destination("h0", "ace0", 0), t)
+    m.assign(1, Destination("h1", "ace0", 3), t)
+    m.assign(2, Destination("h2"), t)
     ids = {"ace0:0": FilamentIdentity("PLA", "#FF6600", 220, 60, spool_id=12, weight=850),
            "h2": FilamentIdentity("ABS", "#101010", 250, 100)}
     return t, m, ids
@@ -52,24 +54,32 @@ def test_identity_key():
 
 
 def test_grouping_and_state_keys_added_for_orca(build_=build):
-    """2026-09-22 (Orca interop): unit/slot/head/map/extruder/name for grouping; `loaded` only for a
-    VERIFIED load of this destination, `load_evidence` for a remembered one; `present` from the ACE."""
+    """2026-09-24: the row is AFC's keys plus only what a filament list needs -- where the lane comes
+    from (`unit` to group by, `unit_name` to show, `slot`), its display `name`, and `loaded` for a
+    VERIFIED load of this source. Head ids, sensors and evidence live in printer.openace."""
     t, m, ids = build_()
     d0 = Destination("h0", "ace0", 0)
     lanes = project_lane_data(m, t, ids, unit_names={"ace0": "Left ACE"},
-                              presence={"ace0:0": True, "ace0:3": False},
                               loads={"h0": HeadLoad.loaded(d0, ids["ace0:0"], Evidence.PERSISTED)})
     row = lanes["openace_tool_0"]
-    assert (row["map"], row["unit"], row["unit_name"], row["slot"], row["head"], row["extruder"], row["name"]) == \
-        ("T0", "ace0", "Left ACE", 0, "h0", "extruder", "")
-    assert row["present"] is True and row["loaded"] is False and row["load_evidence"] == "persisted"
+    assert (row["lane"], row["unit"], row["unit_name"], row["slot"], row["name"]) == \
+        ("0", "ace0", "Left ACE", 0, "")
+    assert row["loaded"] is False                                   # remembered, not verified
+    for gone in ("map", "head", "extruder", "present", "load_evidence"):
+        assert gone not in row
     verified = project_lane_data(m, t, ids, loads={"h0": HeadLoad.loaded(d0, ids["ace0:0"], Evidence.BOTH)})
-    assert verified["openace_tool_0"]["loaded"] is True and verified["openace_tool_0"]["load_evidence"] == "both"
+    assert verified["openace_tool_0"]["loaded"] is True
     direct = lanes["openace_tool_2"]
     assert direct["unit"] is None and direct["unit_name"] is None and direct["slot"] is None
-    assert direct["present"] is None and direct["extruder"] == "extruder2" and direct["map"] == "T2"
-    assert lanes["openace_tool_1"]["present"] is False and lanes["openace_tool_1"]["unit_name"] == "Left ACE"
-    # the three-argument call still yields every AFC key with the old values, plus the new keys as None/derived
+    assert direct["extruder_index"] == 2 and direct["lane"] == "2"
     plain = project_lane_data(m, t, ids)["openace_tool_0"]
-    assert afc_view(plain) == afc_view(row) and plain["present"] is None and plain["loaded"] is False
-    assert plain["unit_name"] == "ace0" and plain["load_evidence"] is None
+    assert afc_view(plain) == afc_view(row) and plain["loaded"] is False and plain["unit_name"] == "ace0"
+
+
+def test_the_name_is_built_from_its_parts_in_one_order():
+    """Operator, 2026-09-24: <maker> <line> <material> <colour>, e.g. "Sunlu Basic PLA Green"."""
+    from openace.model.loaded import FilamentIdentity
+    assert FilamentIdentity("PLA", vendor="Sunlu", line="Basic", color_name="Green").display_name() \
+        == "Sunlu Basic PLA Green"
+    assert FilamentIdentity("PETG", vendor="Sunlu", color_name="Black").display_name() == "Sunlu PETG Black"
+    assert FilamentIdentity("PLA", name="Pink_PLA").display_name() == "Pink_PLA"     # free-form still works

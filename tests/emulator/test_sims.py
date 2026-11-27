@@ -1,10 +1,11 @@
+from openace.interfaces.types import ASSIST_BOUNDED, AssistCaps
 from openace.interfaces.types import EventKind, UnitCapabilities, PrinterCapabilities, HeadCapabilities
 from openace.model.loaded import FilamentIdentity
 from tests.emulator.clock import FakeClock
 from tests.emulator.unit_sim import UnitSim
 from tests.emulator.printer_sim import PrinterSim
 
-CAPS = UnitCapabilities(True, True, True, 3000, 120.0, False, False, True)
+CAPS = UnitCapabilities(True, True, 3000, 120.0, False, False, assist=AssistCaps(kind=ASSIST_BOUNDED, bounded=True))
 PCAPS = PrinterCapabilities({"h0": HeadCapabilities(True, True, True, 0.4)})
 
 

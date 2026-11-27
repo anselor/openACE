@@ -119,9 +119,14 @@ def test_retract_refuses_a_missing_mm_and_a_cold_hotend(harness):
 def test_purge_commands_load_mm_then_the_purge_volume_in_mm_inside_the_bracket(harness):
     before = caller_state(harness)
     harness.run("_OPENACE_ZRU_PURGE PURGE=48.1")                     # 48.1 mm^3 / 2.405 = 20.00 mm
-    assert harness.lines == ["_OPENACE_ZRU_PURGE PURGE=48.1"] + \
-        bracket("purge", "G1 E100 F400", "G1 E20.00 F300")
+    assert harness.lines == ["_OPENACE_ZRU_PURGE PURGE=48.1",
+        "SET_GCODE_VARIABLE MACRO=_OPENACE_ZRU_PURGE VARIABLE=openace_extruded_mm VALUE=0"] + \
+        bracket("purge", "G1 E100 F400",
+                "SET_GCODE_VARIABLE MACRO=_OPENACE_ZRU_PURGE VARIABLE=openace_extruded_mm VALUE=100",
+                "G1 E20.00 F300",
+                "SET_GCODE_VARIABLE MACRO=_OPENACE_ZRU_PURGE VARIABLE=openace_extruded_mm VALUE=120.0000")
     assert harness.e_moves() == [100.0, 20.0]
+    assert harness.macros["_OPENACE_ZRU_PURGE"]["variables"]["openace_extruded_mm"] == 120.0
     assert all(m["absolute_extrude"] is False and m["extrude_factor"] == 1.0 for m in harness.moves)
     assert harness.state() == before
 
@@ -130,6 +135,7 @@ def test_a_first_load_purges_nothing_but_still_pushes_load_mm(harness):
     harness.run("_OPENACE_ZRU_PURGE PURGE=0")
     assert harness.e_moves() == [100.0]
     assert not any("F300" in line for line in harness.lines)
+    assert harness.macros["_OPENACE_ZRU_PURGE"]["variables"]["openace_extruded_mm"] == 100
 
 
 @pytest.mark.parametrize("purge,fragment", [("-1", "not a finite, non-negative volume"),
@@ -150,10 +156,32 @@ def test_purge_refuses_a_cold_hotend_and_a_missing_purge(harness):
 # ================================================================== _OPENACE_ZRU_PARK
 
 
-def test_park_refuses_when_x_or_y_is_not_homed_and_never_homes(harness):
+def test_park_refuses_to_home_without_wondermaker_plus(harness):
     harness.printer["toolhead"]["homed_axes"] = "x"
     refuses(harness, "_OPENACE_ZRU_PARK", "x and y are not homed")
     assert not any(line.startswith("G28") for line in harness.lines)
+
+
+def test_park_homes_the_wondermaker_way_with_the_mounted_head(harness):
+    """Operator, 2026-09-27: homing works with any head. With Wondermaker+ installed, an unhomed park
+    sets real Z at the bottom (only if its reference is not valid) and homes Y then X -- never a plain
+    G28, whose Z_HOMING picks up the probe tool and swaps heads."""
+    harness.printer["toolhead"]["homed_axes"] = ""
+    harness.printer["wmp_recovery"] = {"z_reference_valid": False, "homing": False}
+    harness.lines.clear()
+    harness.run("_OPENACE_ZRU_PARK")
+    homing = [l for l in harness.lines if l.startswith(("_WMP_HOME_Z_BOTTOM", "G28"))]
+    assert homing == ["_WMP_HOME_Z_BOTTOM", "G28 Y", "G28 X"]
+    assert "G28" not in harness.lines                      # no bare G28 (it would change heads)
+
+
+def test_park_skips_what_is_already_homed(harness):
+    harness.printer["toolhead"]["homed_axes"] = "x"
+    harness.printer["wmp_recovery"] = {"z_reference_valid": True, "homing": False}
+    harness.lines.clear()
+    harness.run("_OPENACE_ZRU_PARK")
+    homing = [l for l in harness.lines if l.startswith(("_WMP_HOME_Z_BOTTOM", "G28"))]
+    assert homing == ["G28 Y"]
 
 
 def test_park_needs_only_x_and_y_homed(harness):
@@ -373,3 +401,12 @@ def test_escaped_delimiters_still_reject_material_after_config_read(harness, mat
     with pytest.raises(MacroError, match="cannot be quoted safely"):
         harness._run_macro("_OPENACE_ZRU_UNLOAD_PREP", {"MATERIAL": material}, "")
     assert harness.moves == []
+
+
+def test_park_never_homes_inside_a_print(harness):
+    """Codex, 2026-09-27: WM+ bottom-Z shuts down when refused mid-print, and an XY home would move the
+    print's reference. Refuse with a normal error instead."""
+    harness.printer["toolhead"]["homed_axes"] = ""
+    harness.printer["wmp_recovery"] = {"z_reference_valid": True, "homing": False}
+    harness.printer["print_stats"] = {"state": "printing"}
+    refuses(harness, "_OPENACE_ZRU_PARK", "not homed during a print")

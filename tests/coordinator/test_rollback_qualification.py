@@ -1,3 +1,4 @@
+from openace.interfaces.types import ASSIST_BUFFER, AssistCaps
 """Supervised mode3 qualification: commands never qualify their own hardware tokens."""
 from dataclasses import replace
 from types import SimpleNamespace
@@ -10,9 +11,7 @@ from tests.coordinator.test_qualify import reverse_ready, stage, held
 
 def ready(rig, limit=133):
     u, c = rig['unit'], rig['coord']
-    u._caps = replace(u.capabilities(), rollback_assist=True)
-    u.requires_buffer_assist = True
-    u.config = SimpleNamespace(assist_mode='buffer')
+    u.declare(assist=AssistCaps(kind=ASSIST_BUFFER, rollback=True, required_while_loading=True))
     reverse_ready(rig, limit)
 
 
@@ -41,7 +40,7 @@ def test_rollback_trial_first_one_then_five_stops_after_each_bounded_pull(rig):
 def test_reverse_start_requires_independent_stop_qualification_held_strand(rig, missing):
     ready(rig)
     if missing == 'capability':
-        rig['unit']._caps = replace(rig['unit'].capabilities(), rollback_assist=False)
+        rig['unit']._caps = replace(rig['unit'].capabilities(), assist=replace(rig['unit'].capabilities().assist, rollback=False))
     if missing == 'inlet':
         rig['printer'].set_sensor('h0', False)
     result = stage(rig, 'rollback_begin', confirm=missing != 'confirmation')
@@ -132,6 +131,6 @@ def test_reverse_extruder_failure_keeps_uncertain_attempt_and_motion_hold(rig):
         stage(rig, 'rollback_pull', mm=1, confirm=True)
     trial = rig['coord'].current_trial()
     assert trial.state == 'stopped' and trial.uncertain
-    assert rig['coord']._motion_uncertain
+    assert rig['coord'].operation_manager.motion_hold_reasons()
     assert not rig['coord'].buffer_owners
     assert held(rig)

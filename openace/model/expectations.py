@@ -18,6 +18,12 @@ class ToolExpectation:
     bed: Optional[int] = None
 
 
+def selection_temperature(identity, expectation):
+    """The selection's declared working heat: slicer expectation, then configured identity."""
+    return float(expectation.temp) if expectation and expectation.temp else float(
+        identity.nozzle_temp if identity else 0.0)
+
+
 @dataclass(frozen=True)
 class ValidationResult:
     ok: bool

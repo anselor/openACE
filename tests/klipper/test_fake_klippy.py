@@ -34,7 +34,6 @@ max_virtual_tools: 8
 
 [openace_head h0]
 extruder: extruder
-feed: ace
 """
 
 

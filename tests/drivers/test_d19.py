@@ -5,7 +5,9 @@ from tests.drivers.test_ace2_driver import rig  # noqa: F401
 
 
 def test_expired_stop_stays_obligation_until_fresh_confirmed_stop(rig):
-    r = rig(config=Ace2Config(request_timeout_s=.1, max_feed_s=.1))
+    # Keep identification's serial round trips out of scheduler-jitter territory; the resulting 1.5 s
+    # stop deadline remains inside this test's two-second wait.
+    r = rig(config=Ace2Config(request_timeout_s=.5, max_feed_s=.1))
     assert r.open().ok
     # Unknown start timing prevents follow-up confirmation despite idle wire samples.
     r.driver._last_start[2] = 123456
@@ -27,11 +29,11 @@ def test_completed_followup_retains_delivery_handle_after_pending_cleanup(rig):
     assert r.driver.stop(0, 'shutdown').ok
     assert r.run(lambda: r.kinds(EventKind.MOTION_STOPPED))
     assert not r.driver.stop_request_ids
-    detail = r.driver.stop_delivery_diagnostics(0, 'shutdown')
+    detail = r.driver.stop_status(0, 'shutdown').detail
     assert detail['followup_handle'] is not None
     assert detail['followup_delivery'] == 'written'
     assert 'confirmed' in detail['state']
-    assert 'followup_handle' not in r.driver.stop_delivery_diagnostics(0, 'old-shutdown')
+    assert 'followup_handle' not in r.driver.stop_status(0, 'old-shutdown').detail
 
 
 def test_superseded_stop_ack_cannot_clear_new_stop_obligation(rig):
@@ -53,9 +55,9 @@ def test_followup_diagnostics_distinguish_ack_and_missing_start_time(rig):
     assert r.open().ok
     r.driver._last_start[0] = 123456  # no known write boundary, cannot safely confirm
     assert r.driver.stop(0, 'diagnose').ok
-    assert r.driver.stop_delivery_diagnostics(0, 'diagnose')['waiting_for'] == 'immediate stop acknowledgement'
+    assert r.driver.stop_status(0, 'diagnose').detail['waiting_for'] == 'immediate stop acknowledgement'
     assert r.run(lambda: r.driver._stops[0].stop_barrier >= 0)
-    detail = r.driver.stop_delivery_diagnostics(0, 'diagnose')
+    detail = r.driver.stop_status(0, 'diagnose').detail
     assert detail['waiting_for'] == 'start write completion evidence'
     assert detail['followup_due_at'] is None
     assert r.driver.stop_obligations() == (0,)

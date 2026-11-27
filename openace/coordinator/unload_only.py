@@ -12,6 +12,7 @@ from ..interfaces.types import EventKind
 from ..model.loaded import Evidence, HeadLoad
 from ..model.topology import Destination
 from .reservations import unit_keys
+from .operations import Abort, Commit
 
 
 class UnloadOnlyMixin:
@@ -21,7 +22,7 @@ class UnloadOnlyMixin:
     def unload_head(self, head: str, to_unit: bool = False):
         from .select import Outcome
         op = self._op("unload")
-        self.abort_requested = ""
+        self.operation_manager.request_abort("", ())
         paused = getattr(self, "paused", None)
         if paused:
             return Outcome(False, "paused", "openACE is paused after a failed %s (%s); run OPENACE_RECOVER CLEAR_PAUSE=1 "
@@ -34,6 +35,9 @@ class UnloadOnlyMixin:
         load = self.loaded.get(head)
         if load.state == "empty" and load.verified_empty:
             return Outcome(True, "done", "head %s is already empty" % head, op)
+        if load.state == "loaded" and load.destination is not None and load.destination.is_direct:
+            return Outcome(False, "preflight", "head %s holds filament that was loaded by hand, which openACE cannot "
+                           "unload; pull it out, then run OPENACE_RECOVER HEAD=%s" % (head, head), op)
         if load.state != "loaded" or not load.verified or load.destination is None or load.destination.is_direct:
             return Outcome(False, "preflight", "head %s loaded state is not a verified ACE load; run OPENACE_RECOVER HEAD=%s"
                            % (head, head), op)
@@ -59,15 +63,15 @@ class UnloadOnlyMixin:
         self._selection_adaptive_sources = []
         self._selection_adaptive_deadline = None
         keys = ["head:%s" % head, "printer:motion"] + unit_keys(old.unit, old.slot, self.units[old.unit].capabilities())
-        if not self.reservations.acquire(keys, op):
-            busy = [k for k in keys if self.reservations.holder(k) not in (None, op)]
+        operation = self.operation_manager.open(op, head, "unload", keys)
+        if operation is None:
+            busy = [k for k in keys if self.operation_manager.holder(k) not in (None, op)]
             return Outcome(False, "reserve", "resources busy: %s" % busy, op)
         problems = self._preflight(old, caps, needs_change=False, unloading=True, load_temp=unload_temp, purge_mm3=0.0)
         if problems:
-            self.reservations.release(op)
+            operation.finish(Abort("; ".join(problems)))
             return Outcome(False, "preflight", "; ".join(problems), op)
-        self._begin_op(op, head)
-        self._begin_printer_operation()
+        operation.begin_printer(self._printer_operation_horizon())
         self.last_note = ""
         try:
             r = self.printer.set_temp(head, unload_temp, op + ":heat")
@@ -75,14 +79,18 @@ class UnloadOnlyMixin:
                 return self._fail("heat", "set_temp rejected: %s" % r.reason, op, head)
             snap = self.printer.snapshot()
             if snap.active_head != head:
-                if not self._printer_event(EventKind.HEAD_SELECTED, op + ":select", self.config.select_timeout_s,
-                                           lambda sub: self.printer.select_head(head, sub),
-                                           verify=lambda: self.printer.snapshot().active_head == head, op=op):
+                if not self.motion_executor.printer_event(
+                        EventKind.HEAD_SELECTED, op + ":select", self.config.select_timeout_s,
+                        lambda sub: self.printer.select_head(head, sub),
+                        verify=lambda: self.printer.snapshot().active_head == head,
+                        operation_id=op).ok:
                     return self._fail("select_head", "head %s selection failed" % head, op, head)
             elif not snap.mounted.get(head, False):
-                if not self._printer_event(EventKind.HEAD_SELECTED, op + ":mount", self.config.select_timeout_s,
-                                           lambda sub: self.printer.select_head(head, sub),
-                                           verify=lambda: self.printer.snapshot().mounted.get(head, False), op=op):
+                if not self.motion_executor.printer_event(
+                        EventKind.HEAD_SELECTED, op + ":mount", self.config.select_timeout_s,
+                        lambda sub: self.printer.select_head(head, sub),
+                        verify=lambda: self.printer.snapshot().mounted.get(head, False),
+                        operation_id=op).ok:
                     return self._fail("select", "head %s is the active extruder but is not mounted and could "
                                       "not be: %s" % (head, self._mount_evidence(head)), op, head)
             # Same rule as a swap: the disk says unknown before any filament moves.
@@ -91,24 +99,28 @@ class UnloadOnlyMixin:
                                  "fix persistence (save_variables) and retry", op, head)
                 self.loaded.set(head, load)         # nothing moved: the verified record still holds
                 return out
-            if not self._action("park", head, op, lambda sub: self.printer.park(head, sub)):
-                why = self.last_action_reason
+            park = self._action("park", head, op, lambda sub: self.printer.park(head, sub))
+            if not park.ok:
+                why = park.reason
                 return self._fail("park", "park did not complete%s" % (": %s" % why if why else ""), op, head)
             quiet_problem = self._quiet_sensor(head, op)
             if quiet_problem:
                 return self._fail("quiet", quiet_problem, op, head)
             self._selection_adaptive_deadline = self.clock.now() + self.config.adaptive_timeout_s
-            if not self._heater_ready(head, unload_temp, op + ":unload_heat"):
+            if not self.motion_executor.heater_ready(
+                    head, unload_temp, op + ":unload_heat", self.config.heat_timeout_s,
+                    self.config.ready_band_c).ok:
                 return self._fail("unload", "head %s did not reach unload temperature %.0f" % (head, unload_temp), op, head)
             why = self._automatic_unload(recipe, op)
             retry_reasons = []
-            while why and self._unload_retryable(why) and len(retry_reasons) < self.config.unload_retries \
-                    and not self._aborting(op) and (self._unload_needs_reseat(old) or recipe.get("adaptive")):
-                retry_reasons.append(why)
+            while why and self._unload_retryable(why, old.unit) and len(retry_reasons) < self.config.unload_retries \
+                    and not self._aborting(op) and not self._closed(op) \
+                    and (self._unload_needs_reseat(old) or recipe.get("adaptive")):
+                retry_reasons.append(str(why))
                 if self._unload_needs_reseat(old):
                     reseat = self._reseat_for_unload(old, load, unload_temp, op)
                     if reseat:
-                        why = "%s; re-seat failed: %s" % (why, reseat)
+                        why = why.amended("%s; re-seat failed: %s" % (why, reseat))
                         break
                     why = self._automatic_unload(recipe, op, retry=True)
                 else:
@@ -116,6 +128,7 @@ class UnloadOnlyMixin:
             if retry_reasons:
                 self.unload_status["retries"] = retry_reasons
             if why:
+                why = str(why)                     # status and pause carry plain JSON text
                 self.unload_status["state"] = "failed"
                 self.unload_status["reason"] = why
                 self._pause(None, old, "unload", why)
@@ -129,16 +142,18 @@ class UnloadOnlyMixin:
                     # The head is empty, but the unit has an unresolved stop: report it as a failure
                     # so reservations stay held until OPENACE_RECOVER confirms.
                     return self._fail("retract_to_unit", note or "ACE stop unconfirmed after the retract to the unit", op, head)
-            restore = self._restore_quieted(op)          # the runout sensor quieted for the unload
+            restore = self.operation_manager.restore_quieted(op)
             if restore:
                 note = (note + "; " + restore) if note else restore
             self.printer.set_temp(head, 0.0, op + ":cool")
-            self._end_op(op)
-            self.reservations.release(op)
-            self._end_printer_operation()
+            operation.finish(Commit(note))
             return Outcome(True, "done", note, op)
-        except Exception:
-            self.abort(op, "internal error during unload", head)
+        except Exception as original:
+            critical = self.operation_manager.cleanup_exception(
+                op, original, lambda: self.abort(op, "internal error during unload", head), "unload",
+                completed_cleanup=lambda: self._cleanup_unhanded_assist(op))
+            if critical is not None:
+                raise critical from original
             raise
 
     def _retract_to_unit(self, old: Destination, op: str) -> str:
@@ -151,7 +166,7 @@ class UnloadOnlyMixin:
         for step in range(self.TO_UNIT_MAX_STEPS):
             snap = unit.snapshot()
             slot = snap.slots[old.slot] if old.slot < len(snap.slots) else None
-            if slot is not None and (slot.present is False or getattr(slot, "filament_state", None) == 0):
+            if slot is not None and slot.present is False:
                 return "filament left the ACE (slot %s:%d reports empty) after %d mm" % (old.unit, old.slot, total)
             back = self._adaptive_backoff(old, op, 1000 + step, self.TO_UNIT_STEP_MM, rollback=True,
                                           require_clear=False, command_limit=1)

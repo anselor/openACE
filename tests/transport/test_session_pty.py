@@ -302,21 +302,24 @@ def test_ids_are_never_reused_within_a_session(link_factory):
         session.close()
 
 
-def test_the_id_space_fails_closed_but_keeps_a_reserve_for_stops(link_factory):
-    """R16-amended: near exhaustion, ordinary work is refused by name and aborts remain possible."""
-    from openace.transport.session import MAX_ID, STOP_RESERVE
+def test_temporary_id_pool_saturation_keeps_a_reserve_for_stops(link_factory):
+    """Only unavailable IDs cause admission failure; numeric rollover does not."""
+    from openace.transport.session import IdAllocator
     marshal = Marshal()
-    link = link_factory("ace2")
-    session, _ = make_session(link, "ace2", marshal)
+    session, _ = make_session(link_factory("ace2"), "ace2", marshal)
     connect(session, marshal)
     try:
-        assert not session.id_space_exhausted
-        session.ids._next = MAX_ID - STOP_RESERVE
+        session.ids = IdAllocator("ace0", max_id=5, stop_reserve=2)
+        for _ in range(3):
+            assert session.ids.allocate(owner=object()) is not None
         assert session.id_space_exhausted and session.ids_remaining() == 0
         refused = session.send("get_status", {}, 2.0)
         assert refused.error == ERR_NO_ID
-        stop = session.send("stop_feed_filament", {"index": 0}, 2.0, priority=True)
-        assert stop.ok, stop.error                       # the reserve is what keeps an abort possible
+        results = []
+        stop = session.send("stop_feed_filament", {"index": 0}, 2.0, results.append, priority=True)
+        assert stop.ok, stop.error
+        assert marshal.wait(lambda: results)
+        assert results[0].ok
     finally:
         session.close()
 
@@ -363,8 +366,8 @@ def test_a_reply_from_before_a_renewal_is_dropped_after_the_new_identification(l
         assert marshal.wait(lambda: fresh) and fresh[0].ok
         # Only NOW does the device's delayed answer to the pre-renewal request arrive.
         os.write(link._master, encode_v2_response(stale.request_id, Cmd.GET_STATUS, b""))
-        assert marshal.wait(lambda: unsolicited)
-        assert unsolicited[0].id == stale.request_id                    # seen, and matched to nothing
+        assert marshal.wait(lambda: session.ids.status()["late_replies"] > 0)
+        assert unsolicited == []  # a retired response is not fresh unsolicited telemetry
         assert session.outstanding() == 0
         assert len(fresh) == 1                                          # it completed nothing
     finally:
@@ -390,9 +393,9 @@ def test_a_reply_that_lands_after_the_deadline_completes_nothing(link_factory):
         link.device.on_bytes(b"")                            # no-op; the late frame is injected directly
         import os
         os.write(link._master, encode_v2_response(request.request_id, Cmd.GET_STATUS, b""))
-        assert marshal.wait(lambda: unsolicited)
+        assert marshal.wait(lambda: session.ids.status()["late_replies"] > 0)
+        assert unsolicited == []
         assert len(results) == 1                             # still exactly one outcome for that request
-        assert unsolicited[0].id == request.request_id
     finally:
         session.close()
 
@@ -550,32 +553,30 @@ def test_v1_crc_collision_retries_exhaust_and_report_encode_failed(link_factory)
         session.close()
 
 
-def test_a_crc_collision_retry_at_the_id_boundary_reports_no_id_left(link_factory):
-    """The retry allocates a fresh id under the same policy as any other allocation: if the id space
-    is exhausted at exactly that moment, the retry reports id_space_exhausted rather than looping or
-    silently reusing the collided id (R16-amended, R48)."""
+def test_crc_collision_at_numeric_boundary_retries_after_rollover(link_factory):
+    """A CRC collision keeps its handle/deadline and uses a distinct ID across wrap."""
     from openace.protocol.v1 import CrcCollision
     from openace.transport.session import MAX_ID, STOP_RESERVE
-
     marshal = Marshal()
-    link = link_factory("ace")
-    session, _ = make_session(link, "ace", marshal)
+    session, _ = make_session(link_factory("ace"), "ace", marshal)
     connect(session, marshal)
     try:
-        session.ids._next = MAX_ID - STOP_RESERVE - 1        # exactly one ordinary id left
+        session.ids._next = MAX_ID - STOP_RESERVE - 1
         calls = []
-
+        encode = session.framing.encode
         def collide_once(request):
             calls.append(request.id)
-            raise CrcCollision("forced collision for the test")
-
+            if len(calls) == 1:
+                raise CrcCollision("forced first collision")
+            return encode(request)
         session.framing.encode = collide_once
         results = []
         accepted = session.send("get_status", {}, 2.0, results.append)
-        assert accepted.ok                                   # the initial allocation still succeeded
+        assert accepted.ok
         assert marshal.wait(lambda: results)
-        assert results[0].error == ERR_NO_ID
-        assert len(calls) == 1                               # no second attempt: there was no id for it
+        assert results[0].ok
+        assert results[0].handle == accepted.handle
+        assert calls[1] < calls[0] and len(set(calls)) == len(calls)
         assert session.outstanding() == 0
     finally:
         session.close()
@@ -711,9 +712,13 @@ def test_a_cancelled_request_is_removed_from_the_queue_not_tombstoned(link_facto
     connect(session, marshal)
     try:
         link.faults.drop_next = 999                      # nothing is answered, so nothing drains
-        for i in range(100):
-            assert session.send("get_status", {}, 30.0, op_id="op-%d" % i).ok
-            assert session.cancel_operation("op-%d" % i) == 1
+        # Pin this queue-removal test to uncommitted work. The writer may
+        # legitimately win after send() returns; committed requests cannot be
+        # cancelled, and that race is covered separately.
+        with session._lock:
+            for i in range(100):
+                assert session.send("get_status", {}, 30.0, op_id="op-%d" % i).ok
+                assert session.cancel_operation("op-%d" % i) == 1
         marshal.drain()
         assert session.queued() == 0 and session.outstanding() == 0
         assert session.send("get_status", {}, 5.0).ok    # admission was never exhausted by corpses
@@ -1073,6 +1078,25 @@ class WallClockReactor:
         return time.monotonic()
 
 
+class _TransportStopDriver:
+    """A unit whose one stop's delivery is exactly what the transport says about its handle: the
+    mapping `StopGuardMixin._stop_delivery` makes, without a device behind it."""
+
+    def __init__(self, session, handle):
+        self.session, self.handle = session, handle
+
+    def service_stops(self):
+        pass
+
+    def stop_status(self, slot, op_id):
+        from openace.interfaces.types import (StopStatus, STOP_DELIVERY_UNKNOWN, STOP_FAILED, STOP_QUEUED,
+                                              STOP_WRITTEN)
+        state = self.session.delivery_state(self.handle)
+        delivery = {"written": STOP_WRITTEN, "failed": STOP_FAILED, "pending": STOP_QUEUED}.get(
+            state, STOP_DELIVERY_UNKNOWN)
+        return StopStatus("ace0", self.session.session, slot, op_id, delivery)
+
+
 class _ShutdownHost:
     """The collaborators `_await_shutdown_delivery` reads, and nothing else.
 
@@ -1113,7 +1137,7 @@ def test_the_bounded_shutdown_wait_returns_on_a_real_clock_with_a_blocked_writer
         session._worker.port.write = lambda data: gate.wait(30.0)
         accepted = session.send("stop_feed_filament", {"index": 0}, 10.0, priority=True)
         assert accepted.handle
-        driver = types.SimpleNamespace(stop_request_ids={"ace0:shutdown_stop:0": accepted.handle})
+        driver = _TransportStopDriver(session, accepted.handle)
         reactor = WallClockReactor()
         host = _ShutdownHost(reactor, 0.4, "ace0", driver)
         issued = [("ace0", 0, session, OpResult(True, "ace0:shutdown_stop:0"))]
@@ -1150,7 +1174,7 @@ def test_a_write_that_fails_is_reported_failed_by_the_bounded_shutdown_wait(link
             time.sleep(0.02)
         assert session.delivery_state(accepted.handle) == "failed"
 
-        driver = types.SimpleNamespace(stop_request_ids={"ace0:shutdown_stop:0": accepted.handle})
+        driver = _TransportStopDriver(session, accepted.handle)
         host = _ShutdownHost(WallClockReactor(), 0.4, "ace0", driver)
         extra.OpenACE._await_shutdown_delivery(
             host, [("ace0", 0, session, OpResult(True, "ace0:shutdown_stop:0"))], "klippy:shutdown")
@@ -1180,7 +1204,7 @@ def test_a_failed_write_still_reports_failed_with_a_zero_shutdown_deadline(link_
             time.sleep(0.02)
         assert session.delivery_state(accepted.handle) == "failed"
 
-        driver = types.SimpleNamespace(stop_request_ids={"ace0:shutdown_stop:0": accepted.handle})
+        driver = _TransportStopDriver(session, accepted.handle)
         host = _ShutdownHost(WallClockReactor(), 0.0, "ace0", driver)   # no time for a single pass
         extra.OpenACE._await_shutdown_delivery(
             host, [("ace0", 0, session, OpResult(True, "ace0:shutdown_stop:0"))], "klippy:shutdown")

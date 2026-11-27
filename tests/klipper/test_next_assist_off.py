@@ -43,7 +43,7 @@ def test_assist_off_refuses_binding_operation_without_touching_it(rig):
 
 def test_assist_off_coordinator_failure_clears_binding_operation(rig):
     r = rig()
-    r.obj.coordinator.stop_pending['ace0'] = True
+    r.obj.coordinator._mark_stop_pending('ace0')
     with pytest.raises(FakeCommandError, match='OPENACE_RECOVER'):
         r.run('OPENACE_ASSIST_OFF HEAD=h0')
     assert r.obj.operation is None

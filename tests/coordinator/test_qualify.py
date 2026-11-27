@@ -1,3 +1,4 @@
+from openace.interfaces.types import ASSIST_BUFFER, AssistCaps
 """Capture qualification (plan 2026-09-18): every row of the one transition table, the guard split,
 C1 revalidation, C4 accounting, C2 sensor quiet, TRIAL binding, recovery's one outcome and every
 listed exit -- on the simulators, without a restart.
@@ -31,7 +32,7 @@ def status(rig):
 
 
 def held(rig, op="qualify#1"):
-    return rig["coord"].reservations.held_by(op)
+    return rig["coord"].operation_manager.reservations.held_by(op)
 
 
 def recover_closes(rig):
@@ -98,7 +99,7 @@ def test_begin_freezes_the_trial_and_stages_it_with_an_edge_feed_and_the_sensor_
     assert unit.calls[-1] == ("stop", 0, "qualify#1:begin:1:edge:0:stop")
     assert printer.snapshot().sensors["h0"] is True
     assert rig["loaded"].get("h0").state == "unknown"                # unknown from begin until resolve
-    assert coord._head_for_op == {} and coord.stop_pending.get("ace0") is None
+    assert coord.operation_manager.heads_status() == {} and not coord.stop_pending.get("ace0")
     assert not any(c[0] in ("finish_load", "extrude") for c in printer.calls)
 
 
@@ -109,15 +110,18 @@ def test_begin_does_not_wait_for_the_heater(rig):
     assert rig["printer"].snapshot().temps["h0"][1] == 210.0 and rig["printer"].snapshot().temps["h0"][0] < 100
 
 
-def test_begin_derives_the_head_from_the_wiring_and_refuses_an_unwired_slot(rig):
+def test_begin_derives_the_head_from_the_tools_and_refuses_an_unrouted_slot(rig):
     out = begin(rig, "ace0", 3)
     assert out.ok and status(rig)["head"] == "h1"
     assert held(rig) == ["head:h1", "printer:motion", "unit:ace0"]
     stage(rig, "abort")
     recover_closes(rig)
-    rig["topo"].unwire("h1")
+    # 2026-09-24: a tool IS the route, so removing h1's tools is what leaves ace0:3 with no known head.
+    for tool, d in list(rig["default"].assigned().items()):
+        if d.head == "h1":
+            rig["default"].unassign(tool, rig["topo"])
     out = begin(rig, "ace0", 3)
-    assert not out.ok and "ace0:3 is not wired to any head" in out.reason
+    assert not out.ok and "no tool uses ace0:3" in out.reason
     out = begin(rig, "nope", 0)
     assert not out.ok and "no unit 'nope'" in out.reason
 
@@ -145,7 +149,7 @@ def test_begin_refuses_by_name_before_anything_moves(rig, monkeypatch, broken, f
     elif broken == "no_spool":
         unit.remove(0)
     elif broken == "stop_pending":
-        coord.stop_pending["ace0"] = True
+        coord._mark_stop_pending("ace0")
     elif broken == "disconnected":
         unit.disconnect()
     elif broken == "capture_mm":
@@ -165,12 +169,16 @@ def test_begin_refuses_by_name_before_anything_moves(rig, monkeypatch, broken, f
     elif broken == "no_settle":
         monkeypatch.delattr(type(printer), "settle_motion")             # the sim class has it; this one loses it
     elif broken == "op_in_flight":
-        coord._head_for_op["select-9"] = "h1"
+        coord.operation_manager.ensure("select-9", "h1")
     printer.calls.clear()
     out = begin(rig)
     assert not out.ok and fragment in out.reason, out.reason
     assert out.trial is None and status(rig)["trial"] is None
-    assert printer.calls == [] and unit.moves == [] and coord.reservations.all() == {}
+    assert printer.calls == [] and unit.moves == []
+    if broken == "stop_pending":
+        assert coord.operation_manager.reservations.holder("unit:ace0") == "stop:ace0"
+    else:
+        assert coord.operation_manager.reservations.all() == {}
     assert printer.sensor_calls == []
 
 
@@ -310,9 +318,12 @@ def test_pair_is_accepted_from_positioned_only(rig):
 def c1_case(rig, what):
     printer, topo = rig["printer"], rig["topo"]
     if what == "rewired":
-        topo.unwire("h0")
-        topo.wire("h1", "ace0", [0, 1, 2, 3])
-        return "ace0:0 is no longer wired to head h0 (now h1)"
+        # Every slot re-routed to h1: h0's tools now name h1 instead. A tool IS the route.
+        default = rig["default"]
+        for tool, d in list(default.assigned().items()):
+            if d.unit == "ace0":
+                default.assign(tool, Destination("h1", "ace0", d.slot), topo)
+        return "ace0:0 no longer feeds head h0 (its tools now route it to h1)"
     if what == "identity":
         rig["identities"]["ace0:0"] = FilamentIdentity("PETG", "#00FF00", 240, 80)
         return "the filament identity of ace0:0 changed since begin (now 'PETG' at 240, frozen 'PLA' at 210)"
@@ -416,18 +427,12 @@ def test_a_unit_reconnect_since_begin_refuses_motion_stages_but_not_stop_or_abor
     assert stage(rig, "abort").ok and status(rig)["stage"] == "aborted"
 
 
-def test_a_unit_identity_change_since_begin_refuses_motion_stages(rig, monkeypatch):
-    class Identity:
-        def __init__(self, key):
-            self._key = key
-
-        def key(self):
-            return self._key
+def test_a_unit_identity_change_since_begin_refuses_motion_stages(rig):
     unit = rig["unit"]
-    unit.identity = Identity("uid:aaa")
+    unit.set_device_key("uid:aaa")
     positioned(rig)
     assert status(rig)["stage"] == "positioned"
-    unit.identity = Identity("uid:bbb")
+    unit.set_device_key("uid:bbb")
     out = stage(rig, "advance", mm=5)
     assert not out.ok and "unit ace0's identity changed since begin (uid:bbb, frozen uid:aaa)" in out.reason
 
@@ -502,7 +507,7 @@ def test_stop_is_idempotent_from_stopped_and_erases_no_obligation(rig, monkeypat
     monkeypatch.setattr(unit, "stop", lambda slot, op: OpResult(False, op, "busy"))
     out = stage(rig, "stop")
     assert not out.ok and out.state == "stopped" and "could not confirm ace0 stopped" in out.reason
-    assert coord.stop_pending["ace0"] is True and coord._unresolved["qualify#1:stop:3"] == {"ace0"}
+    assert coord.stop_pending["ace0"] is True and coord.operation_manager.unresolved_status()["qualify#1:stop:3"] == {"ace0"}
     monkeypatch.setattr(unit, "stop", real_stop)
     out = stage(rig, "stop")                                          # confirmed now, but the old one stays
     assert not out.ok and "an earlier stop on ace0 is still unconfirmed" in out.reason
@@ -514,12 +519,12 @@ def test_stop_is_idempotent_from_stopped_and_erases_no_obligation(rig, monkeypat
 def test_stop_and_abort_work_with_the_unit_disconnected_or_a_stop_pending_or_motion_uncertain(rig):
     coord, unit = rig["coord"], rig["unit"]
     positioned(rig)
-    coord.stop_pending["ace0"] = True
-    coord._motion_uncertain["qualify#1:advance:2"] = "the motion barrier failed"
+    coord._mark_stop_pending("ace0")
+    coord.operation_manager.hold_motion("qualify#1:advance:2", '', "the motion barrier failed")
     unit.disconnect()
     out = stage(rig, "stop")
     assert out.state == "stopped" and "unit ace0 is disconnected, so its stop is unconfirmed" in out.reason
-    assert coord._motion_uncertain["qualify#1:advance:2"] == "the motion barrier failed"
+    assert coord.operation_manager.motion_hold_reasons()["qualify#1:advance:2"] == "the motion barrier failed"
     out = stage(rig, "abort")
     assert out.state == "aborted" and held(rig) == TRIAL_KEYS
     assert rig["loaded"].get("h0").state == "unknown"
@@ -624,7 +629,7 @@ def test_an_extruder_failure_with_an_unknown_barrier_holds_the_printer_until_rec
     assert st["attempted"][-1] == {"id": "qualify#1:pair:3:ext", "motor": "ext", "mm": 3, "outcome": "uncertain",
                                    "kind": "step"}
     assert st["extruder_mm"] == 3 and st["ace_positioning_mm"] == 8
-    assert coord._motion_uncertain == {"qualify#1:pair:3": "the motion barrier failed (MCU shutdown)"}
+    assert coord.operation_manager.motion_hold_reasons() == {"qualify#1:pair:3": "the motion barrier failed (MCU shutdown)"}
     assert held(rig) == TRIAL_KEYS
     out = stage(rig, "cleanup", confirm=True)
     assert not out.ok and "uncertain attempt" in out.reason
@@ -637,7 +642,7 @@ def test_an_extruder_failure_with_an_unknown_barrier_holds_the_printer_until_rec
     report = coord.recover()
     assert any("confirmed the toolhead is idle after qualify#1:pair:3" in a for a in report.applied)
     assert any("closed qualification trial 1" in a for a in report.applied)
-    assert held(rig) == [] and coord._motion_uncertain == {} and status(rig)["stage"] == "closed"
+    assert held(rig) == [] and coord.operation_manager.motion_hold_reasons() == {} and status(rig)["stage"] == "closed"
 
 
 # ================================================================== cleanup
@@ -747,10 +752,10 @@ def test_resolve_clear_with_a_clear_fresh_read_records_empty_on_the_operators_wo
     assert out.ok and out.state == "closed" and out.op_id == "qualify#1:resolve:6"
     load = rig["loaded"].get("h0")
     assert load.state == "empty" and load.evidence == Evidence.USER_CONFIRMED and load.verified_empty
-    assert held(rig) == [] and coord.reservations.all() == {}
+    assert held(rig) == [] and coord.operation_manager.reservations.all() == {}
     st = status(rig)
     assert st["trial"] == 1 and not st["open"] and st["stage"] == "closed"
-    assert coord.current_trial() is None and coord._head_for_op == {}
+    assert coord.current_trial() is None and coord.operation_manager.heads_status() == {}
     assert len(rig["unit"].moves) == 4 and "evidence user_confirmed" in out.reason
 
 
@@ -798,11 +803,11 @@ def test_resolve_needs_confirm_a_result_and_the_cleaned_state(rig):
 def test_resolve_is_refused_while_a_stop_or_the_printers_motion_is_unresolved(rig):
     coord = rig["coord"]
     cleaned(rig)
-    coord.stop_pending["ace0"] = True
+    coord._mark_stop_pending("ace0")
     out = stage(rig, "resolve", confirm=True, result="clear")
     assert not out.ok and "unit ace0 has an unresolved stop" in out.reason and "resolve never releases one" in out.reason
-    coord.stop_pending["ace0"] = False
-    coord._motion_uncertain["qualify#1:cleanup:5"] = "barrier"
+    coord.operation_manager.clear_unit("ace0")
+    coord.operation_manager.hold_motion("qualify#1:cleanup:5", '', "barrier")
     out = stage(rig, "resolve", confirm=True, result="clear")
     assert not out.ok and "motion state is uncertain after qualify#1:cleanup:5" in out.reason
     assert status(rig)["stage"] == "cleaned" and rig["loaded"].get("h0").state == "unknown"
@@ -841,7 +846,7 @@ def test_exit_paired_stop_cleanup_resolve(rig):
     assert stage(rig, "stop").ok
     assert stage(rig, "cleanup", confirm=True).ok
     assert stage(rig, "resolve", confirm=True, result="clear").ok
-    assert rig["loaded"].get("h0").verified_empty and coord.reservations.all() == {}
+    assert rig["loaded"].get("h0").verified_empty and coord.operation_manager.reservations.all() == {}
     assert coord.recover("h0").ok
     assert coord.select_tool(0).ok                                    # the head is usable again
 
@@ -880,7 +885,7 @@ def test_exit_stopped_uncertain_recover_closes_with_obligations_first(rig, monke
     assert any(a.startswith("closed qualification trial 1 (it was stopped with an uncertain attempt)")
                for a in report.applied)
     assert order[:4] == ["recover:stop:ace0:%d" % s for s in range(4)]     # the stops came before the close
-    assert held(rig) == [] and coord.stop_pending["ace0"] is False and coord._unresolved == {}
+    assert held(rig) == [] and coord.stop_pending["ace0"] is False and coord.operation_manager.unresolved_status() == {}
     assert status(rig)["stage"] == "closed" and rig["loaded"].get("h0").state == "unknown"
     assert coord.current_trial() is None
     # No continuation: cleanup on the closed trial is refused.
@@ -918,7 +923,7 @@ def test_exit_cleanup_fails_stopped_abort_recover(rig):
     assert stage(rig, "abort").ok
     report = coord.recover()
     assert any("closed qualification trial 1 (it was aborted)" in a for a in report.applied)
-    assert held(rig) == [] and coord.reservations.all() == {}
+    assert held(rig) == [] and coord.operation_manager.reservations.all() == {}
 
 
 def test_exit_restart_a_new_coordinator_has_no_trial_and_recover_asks_about_the_persisted_unknown(rig):
@@ -932,7 +937,7 @@ def test_exit_restart_a_new_coordinator_has_no_trial_and_recover_asks_about_the_
     fresh["loaded"].set("h0", rig["loaded"].get("h0"))                # the persisted document, reloaded
     assert fresh["loaded"].get("h0").state == "unknown"
     assert fresh["coord"].qualification_status()["stage"] == "none" and fresh["coord"].current_trial() is None
-    assert fresh["coord"].reservations.all() == {}
+    assert fresh["coord"].operation_manager.reservations.all() == {}
     report = fresh["coord"].recover("h0")
     assert fresh["loaded"].get("h0").verified_empty and report.ok         # the fresh sensor read clear
     out = fresh["coord"].qualify("stop", trial=1)
@@ -951,11 +956,14 @@ def test_busy_resources_report_the_trial_on_its_head_and_unit(rig):
     assert busy["heads"] == {"h0": "is held by qualification trial 1 (finish it with OPENACE_QUALIFY, or close "
                                    "it with OPENACE_RECOVER)"}
     assert busy["units"] == {"ace0": busy["heads"]["h0"]}
-    from openace.model.guards import check_wiring_change
+    import copy
+    from openace.model.guards import check_route_change
     topo = rig["topo"]
-    violations = check_wiring_change(topo, rig["default"], rig["loaded"], False, list(busy["heads"].items()))
+    after = copy.deepcopy(topo)
+    after.rebuild_routes(d for d in topo.destinations() if d.head != "h0")
+    violations = check_route_change(topo, after, rig["loaded"], False, list(busy["heads"].items()))
     assert violations == ["head h0 is held by qualification trial 1 (finish it with OPENACE_QUALIFY, or close it "
-                          "with OPENACE_RECOVER); wiring changes are rejected until it is released"]
+                          "with OPENACE_RECOVER); route changes are rejected until it is released"]
     assert stage(rig, "abort").ok and coord.busy_resources()["heads"] == {"h0": busy["heads"]["h0"]}
     assert coord.recover().ok is False and coord.busy_resources() == {"heads": {}, "units": {}}
 
@@ -981,7 +989,7 @@ def test_an_external_abort_reaches_a_running_stage_and_the_trial_stays_held(rig,
     monkeypatch.setattr(unit, "feed", feed)
     out = stage(rig, "advance", mm=5)
     assert not out.ok and out.state == "stopped" and "uncertain" in out.reason
-    assert coord.abort_requested == "" and coord.has_aborting_operations() is False
+    assert coord.operation_manager.abort_reason() == "" and coord.has_aborting_operations() is False
     assert held(rig) == TRIAL_KEYS and status(rig)["attempted"][-1]["outcome"] == "uncertain"
 
 
@@ -1125,7 +1133,7 @@ def test_a_definite_rejection_drops_the_provisional_attempt_and_an_abort_before_
     out = stage(rig, "cleanup", confirm=True)
     assert not out.ok and "was not issued: aborted" in out.reason and out.state == "stopped"
     assert [a["id"] for a in status(rig)["attempted"]] == ["qualify#1:begin:1:edge:0", "qualify#1:advance:2:ace"]
-    assert coord.abort_requested == ""
+    assert coord.operation_manager.abort_reason() == ""
 
 
 def test_the_edge_feed_and_the_cleanup_retract_are_provisional_as_well(rig, monkeypatch):
@@ -1192,7 +1200,7 @@ def test_a_failing_barrier_refuses_the_move_and_keeps_the_trial_motion_uncertain
     assert not out.ok and out.state == "stopped"
     assert "the printer's motion barrier did not complete (the motion barrier is still failing" in out.reason
     assert len(unit.moves) == moves
-    assert coord._motion_uncertain == {"qualify#1:advance:3": "the motion barrier is still failing (MCU 'mcu' shutdown)"}
+    assert coord.operation_manager.motion_hold_reasons() == {"qualify#1:advance:3": "the motion barrier is still failing (MCU 'mcu' shutdown)"}
     assert status(rig)["ace_positioning_mm"] == 5 and not status(rig)["attempted"][-1]["outcome"] == "uncertain"
     out = stage(rig, "cleanup", confirm=True)
     assert not out.ok and "motion state is uncertain after qualify#1:advance:3" in out.reason
@@ -1246,7 +1254,7 @@ def test_an_abort_or_a_unit_reconnect_that_lands_while_the_barrier_runs_is_seen_
     moves = len(unit.moves)
     out = stage(rig, "advance", mm=5)
     assert not out.ok and out.state == "stopped" and "aborted while the motion barrier ran" in out.reason
-    assert len(unit.moves) == moves and coord.abort_requested == ""
+    assert len(unit.moves) == moves and coord.operation_manager.abort_reason() == ""
     assert status(rig)["ace_positioning_mm"] == 5                  # nothing recorded for the refused step
     printer.settle_motion = lambda: (unit.disconnect(), unit.reconnect(), real_settle())[2]
     out = stage(rig, "cleanup", confirm=True)
@@ -1263,19 +1271,19 @@ def test_barrier_uncertainty_is_keyed_under_the_trial_and_resolved_before_its_re
     out = stage(rig, "advance", mm=5)
     assert not out.ok
     trial = coord.current_trial()
-    (key, why), = coord._motion_uncertain.items()
+    (key, why), = coord.operation_manager.motion_hold_reasons().items()
     assert key == "qualify#1:advance:3" and key.startswith(trial.op + ":") and trial.owns(key)
-    assert coord._motion_sub[key] == "qualify#1:advance:3:settle"
+    assert coord.operation_manager.motion_submission_status()[key] == "qualify#1:advance:3:settle"
     assert stage(rig, "abort").ok
     order = []
     printer.verify_motion_stopped = lambda: (order.append("barrier"), (True, ""))[1]
-    real_release = coord.reservations.release
-    coord.reservations.release = lambda op: (order.append("release %s" % op), real_release(op))[1]
+    real_release = coord.operation_manager.reservations.release
+    coord.operation_manager.reservations.release = lambda op: (order.append("release %s" % op), real_release(op))[1]
     report = coord.recover()
     assert order[0] == "barrier" and "release qualify#1" in order
     assert order.index("barrier") < order.index("release qualify#1")
     assert any("confirmed the toolhead is idle after qualify#1:advance:3" in a for a in report.applied)
-    assert coord._motion_uncertain == {} and held(rig) == []
+    assert coord.operation_manager.motion_hold_reasons() == {} and held(rig) == []
 
 
 def test_a_settle_motion_that_disappears_mid_trial_refuses_the_next_move_with_the_toolhead_uncertain(rig, monkeypatch):
@@ -1288,7 +1296,7 @@ def test_a_settle_motion_that_disappears_mid_trial_refuses_the_next_move_with_th
     assert not out.ok and out.state == "stopped"
     assert "PrinterSim printer adapter cannot establish that motion settled (no settle_motion)" in out.reason
     assert len(unit.moves) == moves and status(rig)["ace_positioning_mm"] == 5
-    assert coord._motion_uncertain == {"qualify#1:advance:3": "the PrinterSim printer adapter cannot establish "
+    assert coord.operation_manager.motion_hold_reasons() == {"qualify#1:advance:3": "the PrinterSim printer adapter cannot establish "
                                                               "that motion settled (no settle_motion)"}
     out = stage(rig, "cleanup", confirm=True)
     assert not out.ok and "motion state is uncertain after qualify#1:advance:3" in out.reason
@@ -1309,7 +1317,7 @@ def test_an_abort_set_during_settle_is_refused_before_the_primitive_with_no_atte
     assert not out.ok and out.state == "stopped" and "aborted while the motion barrier ran" in out.reason
     assert status(rig)["attempted"] == before                          # no provisional entry was ever made
     assert not any(m[3].startswith("qualify#1:pair") for m in unit.moves) and printer.extrudes == []
-    assert coord.abort_requested == "" and coord._motion_uncertain == {}
+    assert coord.operation_manager.abort_reason() == "" and coord.operation_manager.motion_hold_reasons() == {}
 
 
 # ================================================================== fix round 3: extruder uncertainty holds the printer
@@ -1336,15 +1344,15 @@ def test_an_extruder_half_step_without_action_done_holds_printer_motion_until_th
         assert not out.ok
     trial = coord.current_trial()
     assert trial.state == "stopped" and trial.uncertain and trial.extruder_mm == 3
-    assert list(coord._motion_uncertain) == ["qualify#1:pair:3"] and coord._motion_sub["qualify#1:pair:3"] == "qualify#1:pair:3:ext"
+    assert list(coord.operation_manager.motion_hold_reasons()) == ["qualify#1:pair:3"] and coord.operation_manager.motion_submission_status()["qualify#1:pair:3"] == "qualify#1:pair:3:ext"
     assert stage(rig, "abort").ok
     printer.verify_motion_stopped = lambda: (False, "still moving")
     report = coord.recover()
     assert any("still moving" in q for q in report.questions) and any("trial 1 (aborted) stays held" in q for q in report.questions)
-    assert coord.reservations.holder("printer:motion") == "qualify#1" and coord.current_trial() is not None
+    assert coord.operation_manager.reservations.holder("printer:motion") == "qualify#1" and coord.current_trial() is not None
     printer.verify_motion_stopped = lambda: (True, "")
     recover_closes(rig)
-    assert coord.reservations.all() == {} and coord._motion_uncertain == {}
+    assert coord.operation_manager.reservations.all() == {} and coord.operation_manager.motion_hold_reasons() == {}
 
 
 def test_a_cleanup_retract_that_raises_or_times_out_holds_printer_motion_too(rig, monkeypatch):
@@ -1357,11 +1365,11 @@ def test_a_cleanup_retract_that_raises_or_times_out_holds_printer_motion_too(rig
     assert not out.ok and out.state == "stopped"
     assert status(rig)["attempted"][-1] == {"id": "qualify#1:cleanup:5:ext", "motor": "ext", "mm": 8,
                                             "outcome": "uncertain", "kind": "retract"}
-    assert coord._motion_uncertain == {"qualify#1:cleanup:5": "retract of 8 mm ended without motion evidence (timeout)"}
+    assert coord.operation_manager.motion_hold_reasons() == {"qualify#1:cleanup:5": "retract of 8 mm ended without motion evidence (timeout)"}
     assert stage(rig, "abort").ok
     printer.verify_motion_stopped = lambda: (False, "still moving")
     coord.recover()
-    assert coord.reservations.holder("printer:motion") == "qualify#1"
+    assert coord.operation_manager.reservations.holder("printer:motion") == "qualify#1"
     printer.verify_motion_stopped = lambda: (True, "")
     recover_closes(rig)
 
@@ -1372,10 +1380,10 @@ def test_a_late_action_done_for_the_held_half_step_clears_the_hold_and_nothing_e
     printer.extrude_s = 5.0
     coord.config.action_timeout_s = 0.2
     assert not stage(rig, "pair", mm=3).ok
-    assert "qualify#1:pair:3" in coord._motion_uncertain
+    assert "qualify#1:pair:3" in coord.operation_manager.motion_hold_reasons()
     clock.advance(6.0)                                                 # the extruder's own ACTION_DONE arrives late
-    assert coord._motion_uncertain == {}                                # the barrier for THAT submission completed
-    assert coord.current_trial().uncertain and coord.reservations.holder("printer:motion") == "qualify#1"
+    assert coord.operation_manager.motion_hold_reasons() == {}                                # the barrier for THAT submission completed
+    assert coord.current_trial().uncertain and coord.operation_manager.reservations.holder("printer:motion") == "qualify#1"
     assert stage(rig, "abort").ok
     recover_closes(rig)
 
@@ -1387,7 +1395,7 @@ def test_an_action_failed_whose_barrier_completed_raises_no_hold_but_a_silent_on
     positioned(rig)
     printer.fail_next("extrude", reason="Move exceeds maximum extrusion", motion="stopped")
     out = stage(rig, "pair", mm=3)
-    assert not out.ok and coord._motion_uncertain == {} and coord.current_trial().uncertain
+    assert not out.ok and coord.operation_manager.motion_hold_reasons() == {} and coord.current_trial().uncertain
     assert stage(rig, "abort").ok
     recover_closes(rig)
     rig["loaded"].set("h0", HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
@@ -1395,7 +1403,7 @@ def test_an_action_failed_whose_barrier_completed_raises_no_hold_but_a_silent_on
     positioned(rig, trial=2)
     printer.fail_next("extrude", reason="Move exceeds maximum extrusion")     # no motion field: silence
     assert not stage(rig, "pair", trial=2, mm=3).ok
-    assert coord._motion_uncertain == {"qualify#2:pair:3": "extrude of 3 mm ended without motion evidence "
+    assert coord.operation_manager.motion_hold_reasons() == {"qualify#2:pair:3": "extrude of 3 mm ended without motion evidence "
                                                           "(Move exceeds maximum extrusion)"}
 
 
@@ -1408,8 +1416,8 @@ def test_correlated_stopped_evidence_on_a_failed_half_step_needs_no_barrier_at_r
     printer.fail_next("extrude", reason="Move exceeds maximum extrusion", motion="stopped")
     out = stage(rig, "pair", mm=3)
     assert not out.ok and out.state == "stopped"
-    assert "qualify#1:pair:3:ext" in coord._sub_stopped                 # the correlated evidence was kept
-    assert coord._motion_uncertain == {} and coord._motion_sub == {}
+    assert "qualify#1:pair:3:ext" in coord.operation_manager.stopped_submissions()                 # the correlated evidence was kept
+    assert coord.operation_manager.motion_hold_reasons() == {} and coord.operation_manager.motion_submission_status() == {}
     st = status(rig)
     assert st["attempted"][-1] == {"id": "qualify#1:pair:3:ext", "motor": "ext", "mm": 3, "outcome": "uncertain",
                                    "kind": "step"}
@@ -1418,7 +1426,7 @@ def test_correlated_stopped_evidence_on_a_failed_half_step_needs_no_barrier_at_r
     barriers = []
     printer.verify_motion_stopped = lambda: (barriers.append(True), (False, "would fail if asked"))[1]
     recover_closes(rig)
-    assert barriers == [] and coord.reservations.all() == {}
+    assert barriers == [] and coord.operation_manager.reservations.all() == {}
 
 
 def test_stopped_evidence_from_another_session_or_an_older_action_never_clears_or_prevents_the_hold(rig):
@@ -1428,7 +1436,7 @@ def test_stopped_evidence_from_another_session_or_an_older_action_never_clears_o
     printer.extrude_s = 1000
     coord.config.action_timeout_s = 0.2
     assert not stage(rig, "pair", mm=3).ok
-    assert coord._motion_sub["qualify#1:pair:3"] == "qualify#1:pair:3:ext"
+    assert coord.operation_manager.motion_submission_status()["qualify#1:pair:3"] == "qualify#1:pair:3:ext"
     # A "stopped" ACTION_FAILED for an OLDER submission of the same stage (the park is index 0 of begin,
     # but here the ACE half's stop is not a printer submission; use a fresh printer op id that is not the
     # held submission) and one from a PREVIOUS printer session for the held id: neither clears it.
@@ -1436,10 +1444,10 @@ def test_stopped_evidence_from_another_session_or_an_older_action_never_clears_o
                                  "qualify#1:pair:3:ext", {"op": "extrude", "motion": "stopped"}))
     coord.on_printer_event(Event(EventKind.ACTION_DONE, "printer", printer._session, 10 ** 6,
                                  "qualify#1:begin:1:park", {"op": "park", "motion": "stopped"}))
-    assert coord._motion_uncertain == {"qualify#1:pair:3": "extrude of 3 mm ended without motion evidence (timeout)"}
+    assert coord.operation_manager.motion_hold_reasons() == {"qualify#1:pair:3": "extrude of 3 mm ended without motion evidence (timeout)"}
     # The held submission's OWN completion, in the right session, clears it.
     clock.advance(1001.0)
-    assert coord._motion_uncertain == {}
+    assert coord.operation_manager.motion_hold_reasons() == {}
 
 
 # D15: supervised reverse pairs, never credit nominal tip shaping or repeat a partial pair.
@@ -1548,7 +1556,7 @@ def test_reverse_exception_keeps_attempt_and_printer_hold_until_barrier(rig):
     with pytest.raises(RuntimeError):
         stage(rig, 'unload_pair', trial=1, mm=1)
     assert status(rig)['attempted'][0]['outcome'] == 'uncertain'
-    assert rig['coord']._motion_uncertain
+    assert rig['coord'].operation_manager.motion_hold_reasons()
     rig['printer'].settle_result = (False, 'still moving')
     # Recovery uses verify_motion_stopped, not the entry settle test control.
     rig['printer'].verify_motion_stopped = lambda: (False, 'still moving')
@@ -1617,7 +1625,7 @@ def test_reverse_barrier_failure_before_first_move_holds_resources(rig):
     reverse_ready(rig)
     rig['printer'].settle_result = (False, 'shutdown or unfinished moves')
     assert not stage(rig, 'unload_pair', trial=1, mm=1).ok
-    assert rig['coord']._motion_uncertain and held(rig) == TRIAL_KEYS
+    assert rig['coord'].operation_manager.motion_hold_reasons() and held(rig) == TRIAL_KEYS
     assert not rig['unit'].moves and not rig['printer'].retracts
 
 
@@ -1642,28 +1650,26 @@ def test_reverse_stop_then_abort_does_not_reopen_via_stale_trial(rig):
 def test_reverse_begin_confirms_known_assist_off_before_borrowing_lease(rig):
     from types import SimpleNamespace
     c, u = rig['coord'], rig['unit']
-    u.requires_buffer_assist = True
-    u.config = SimpleNamespace(assist_mode='buffer')
+    u.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True))
     assert c.select_tool(0).ok
     owner = c.buffer_owners['h0']['id']
-    assert c.reservations.holder('unit:ace0') == owner
+    assert c.operation_manager.reservations.holder('unit:ace0') == owner
     reverse_ready(rig)
     assert 'h0' not in c.buffer_owners
-    assert c.reservations.holder('unit:ace0') == 'qualify#1'
+    assert c.operation_manager.reservations.holder('unit:ace0') == 'qualify#1'
 
 
 def test_reverse_begin_unconfirmed_assist_off_keeps_obligation(rig):
     from types import SimpleNamespace
     c, u, p = rig['coord'], rig['unit'], rig['printer']
-    u.requires_buffer_assist = True
-    u.config = SimpleNamespace(assist_mode='buffer')
+    u.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True))
     assert c.select_tool(0).ok
     rig['loaded'].mark_unknown('h0')
     p._temps['h0'] = [250, 250]
-    u.assist = lambda slot, enabled, op: OpResult(False, op, 'refused')
+    u.assist = lambda slot, enabled, op, **_kw: OpResult(False, op, 'refused')
     out = stage(rig, 'unload_begin', unit='ace0', slot=0, temp=250, limit=133, confirm=True)
     assert not out.ok
-    assert c.stop_pending.get('ace0') and c.reservations.holder('unit:ace0') is not None
+    assert c.stop_pending.get('ace0') and c.operation_manager.reservations.holder('unit:ace0') is not None
 
 
 @pytest.mark.parametrize('present', [None])

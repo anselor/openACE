@@ -28,7 +28,7 @@ import re
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
-from ..model.guards import check_wiring_change
+from ..model.guards import check_route_change
 from ..model.loaded import FilamentIdentity
 from ..model.maps import DefaultToolMap, MapError
 from ..model.topology import Destination, TopologyError
@@ -83,21 +83,28 @@ def normalize_color(text: str) -> Optional[str]:
 class Editor:
     def __init__(self, store: StateStore, busy_heads: Callable[[], List[str]], job_active: Callable[[], bool],
                  persist: Optional[Callable[[str, int], None]] = None,
-                 read_only_reason: Optional[str] = None) -> None:
+                 read_only_reason: Optional[str] = None,
+                 identity_edits_allowed: Optional[Callable[[], bool]] = None) -> None:
         self.store = store
         self._busy = busy_heads
         self._job = job_active
         self._persist = persist
         self.read_only_reason = read_only_reason
+        self._identity_edits_allowed = identity_edits_allowed or (lambda: False)
 
     # ----- helpers -----
     def _copies(self):
         return self.store.copies()
 
-    def _commit(self, topo, default_map, identities, unit_names, layout, msg: str) -> EditResult:
+    def _commit(self, topo, default_map, identities, unit_names, layout, msg: str,
+                identity_only=False) -> EditResult:
         if self.read_only_reason:
             return EditResult(False, self.read_only_reason)
-        violations = check_wiring_change(topo, default_map, self.store.loaded, self._job(), self._busy())
+        # Compare the routes BEFORE and AFTER, so the guard knows exactly which heads an edit changed: a
+        # remap on h2 must not be blocked by work on h0 (Codex, 2026-09-24).
+        violations = check_route_change(self.store.topology, topo, self.store.loaded,
+                                        self._job() and not (identity_only and self._identity_edits_allowed()),
+                                        self._busy())
         if violations:
             return EditResult(False, "; ".join(violations))
         revision = self.store.config_revision + 1
@@ -115,26 +122,6 @@ class Editor:
         return EditResult(True, msg)
 
     # ----- commands -----
-    def wire(self, head: str, unit: str, slots: List[int]) -> EditResult:
-        topo, dm, ids, names, layout = self._copies()
-        try:
-            topo.wire(head, unit, slots)
-        except TopologyError as e:
-            return EditResult(False, str(e))
-        return self._commit(topo, dm, ids, names, layout, "wired %s <- %s slots %s" % (head, unit, slots))
-
-    def unwire(self, head: str, unit: Optional[str] = None) -> EditResult:
-        topo, dm, ids, names, layout = self._copies()
-        try:
-            topo.unwire(head, unit)
-        except TopologyError as e:
-            return EditResult(False, str(e))
-        for tool, d in sorted(dm.assigned().items()):
-            if not topo.has_destination(d):
-                return EditResult(False, "T%d still maps to %s; unmap it first (OPENACE_UNMAP_TOOL)" % (tool, d))
-        return self._commit(topo, dm, ids, names, layout,
-                            "unwired %s%s" % (head, " from %s" % unit if unit else ""))
-
     def map_tool(self, tool: int, head: str, unit: Optional[str], slot: Optional[int]) -> EditResult:
         check_destination_args(unit, slot)
         topo, dm, ids, names, layout = self._copies()
@@ -147,34 +134,88 @@ class Editor:
 
     def unmap_tool(self, tool: int) -> EditResult:
         topo, dm, ids, names, layout = self._copies()
-        dm.unassign(tool)
+        try:
+            dm.unassign(tool, topo)                  # the routes are rebuilt from the tools that remain
+        except (MapError, TopologyError) as e:
+            return EditResult(False, str(e))
         return self._commit(topo, dm, ids, names, layout, "T%d unassigned" % tool)
 
-    def map_default(self, layout: str = "head_major") -> EditResult:
-        topo, dm, ids, names, _ = self._copies()
-        try:
-            dm.regenerate(topo, layout)
-        except MapError as e:
-            return EditResult(False, str(e))
-        return self._commit(topo, dm, ids, names, layout,
-                            "default map regenerated (%s): %d tools" % (layout, len(dm.assigned())))
+    def _source(self, head, unit, slot):
+        """(identity key, label for messages, error) for a filament SOURCE.
+
+        2026-09-24: identity belongs to the source, not to a route. An ACE slot is its unit and slot,
+        labelled whether or not a tool uses it yet, because a configuration screen will want to say what
+        is in a slot before assigning it anywhere. A hand-fed source is its head. When a HEAD is named
+        alongside a slot, it must agree with the head that slot's tools route it to -- never quietly win.
+        """
+        check_destination_args(unit, slot)
+        topo = self.store.topology
+        if unit is None:
+            if not head or head not in topo.heads:
+                return None, None, "HEAD=%r is not a configured head" % (head,)
+            return head, "%s (by hand)" % head, None
+        if head and head not in topo.heads:
+            # A HEAD beside an unrouted slot creates no relationship, but a typo must still be caught
+            # rather than silently succeeding (Codex, 2026-09-24).
+            return None, None, "HEAD=%r is not a configured head" % (head,)
+        if unit not in topo.units:
+            return None, None, "unit %s is not configured" % unit
+        if not 0 <= slot < topo.units[unit].slots:
+            return None, None, "slot %d out of range for unit %s" % (slot, unit)
+        routed_to = topo.head_for_slot(unit, slot)
+        if head and routed_to is not None and routed_to != head:
+            return None, None, ("%s:%d feeds %s, not %s; omit HEAD, or name the head its tools use"
+                                % (unit, slot, routed_to, head))
+        label = "%s:%d" % (unit, slot) + (" -> %s" % routed_to if routed_to else " (no tool uses it yet)")
+        return "%s:%d" % (unit, slot), label, None
+
+    def _source_busy(self, key):
+        """Why the source `key` may not be relabelled right now, or "".
+
+        An operation in progress depends on the identity of the source it is using -- its temperature
+        above all. The old guard blocked EVERY edit while any head was busy; the route guard that replaced
+        it (2026-09-24) blocks only route changes on changed heads, which is right for routing but left
+        identity edits unguarded. This restores the protection for exactly the sources that need it: the
+        ones whose head is busy. An unrouted slot reaches no head, so nothing can be using it."""
+        topo = self.store.topology
+        if ":" in key:
+            unit, slot = key.rsplit(":", 1)
+            head = topo.head_for_slot(unit, int(slot))
+        else:
+            head = key
+        if head is None:
+            return ""
+        for entry in self._busy():
+            busy_head, reason = entry if isinstance(entry, tuple) else (entry, "has a load/unload/swap in progress")
+            if busy_head == head:
+                return ("head %s %s; filament changes to its sources are rejected until it is released"
+                        % (head, reason))
+        return ""
 
     def set_filament(self, head: str, unit: Optional[str], slot: Optional[int], material: str, color: str,
                      temp: int, bed: int, name: str, spool_id: Optional[int], override: bool,
-                     rfid_present: bool) -> EditResult:
+                     rfid_present: bool, vendor: str = "", line: str = "", color_name: str = "") -> EditResult:
         check_destination_args(unit, slot)
-        d = Destination(head, unit, slot)
-        if not self.store.topology.has_destination(d):
-            return EditResult(False, "%s is not a wired destination" % d)
+        if name and (vendor or line or color_name):
+            return EditResult(False, "give NAME, or VENDOR/LINE/COLOR_NAME, not both: the name is built "
+                                     "from the parts as <maker> <line> <material> <colour>")
+        key, label, error = self._source(head, unit, slot)
+        if error:
+            return EditResult(False, error)
+        busy = self._source_busy(key)
+        if busy:
+            return EditResult(False, busy)
         if rfid_present and not override:
-            return EditResult(False, "%s has RFID data; add OVERRIDE=1 to replace it" % d)
+            return EditResult(False, "%s has RFID data; add OVERRIDE=1 to replace it" % label)
         norm = normalize_color(color)
         if norm is None:
             return EditResult(False, "COLOR must be RRGGBB or #RRGGBB, got %r" % color)
-        key = d.head if d.is_direct else "%s:%d" % (d.unit, d.slot)
         topo, dm, ids, names, layout = self._copies()
-        ids[key] = FilamentIdentity(material, norm, int(temp), int(bed), name or "", spool_id, None, "user")
-        return self._commit(topo, dm, ids, names, layout, "%s = %s %s %dC" % (d, material, norm, int(temp)))
+        ids[key] = FilamentIdentity(material, norm, int(temp), int(bed), name or "", spool_id, None, "user",
+                                    vendor or "", line or "", color_name or "")
+        shown = ids[key].display_name() or material
+        return self._commit(topo, dm, ids, names, layout, "%s = %s %s %dC" % (label, shown, norm, int(temp)),
+                            identity_only=True)
 
     def patch_filament(self, head: str, unit: Optional[str], slot: Optional[int], material: Optional[str] = None,
                        color: Optional[str] = None, override: bool = False, rfid_present: bool = False) -> EditResult:
@@ -183,13 +224,14 @@ class Editor:
         transactional commit as `set_filament`. A fresh destination gets the field with temperature 0
         (= unknown): nothing invents a heating policy, and selection still refuses without a temperature
         from OPENACE_SET_FILAMENT TEMP= or the slicer's expectations."""
-        check_destination_args(unit, slot)
-        d = Destination(head, unit, slot)
-        if not self.store.topology.has_destination(d):
-            return EditResult(False, "%s is not a wired destination" % d)
+        key, label, error = self._source(head, unit, slot)
+        if error:
+            return EditResult(False, error)
+        busy = self._source_busy(key)
+        if busy:
+            return EditResult(False, busy)
         if rfid_present and not override:
-            return EditResult(False, "%s has RFID data; add OVERRIDE=1 to replace it" % d)
-        key = d.head if d.is_direct else "%s:%d" % (d.unit, d.slot)
+            return EditResult(False, "%s has RFID data; add OVERRIDE=1 to replace it" % label)
         topo, dm, ids, names, layout = self._copies()
         current = ids.get(key, FilamentIdentity())
         norm = current.color
@@ -199,10 +241,11 @@ class Editor:
                 return EditResult(False, "COLOR must be RRGGBB or #RRGGBB, got %r" % color)
         ids[key] = FilamentIdentity(current.material if material is None else material, norm,
                                     current.nozzle_temp, current.bed_temp, current.name, current.spool_id,
-                                    current.weight, "user")
+                                    current.weight, "user", current.vendor, current.line, current.color_name)
         note = "" if ids[key].nozzle_temp else (" (no temperature yet: set OPENACE_SET_FILAMENT TEMP= or let the "
                                                  "slicer expectations supply it)")
-        return self._commit(topo, dm, ids, names, layout, "%s = %s %s%s" % (d, ids[key].material, norm, note))
+        return self._commit(topo, dm, ids, names, layout, "%s = %s %s%s" % (label, ids[key].material, norm, note),
+                            identity_only=True)
 
     def rename_unit(self, unit: str, name: str) -> EditResult:
         if unit not in self.store.topology.units:

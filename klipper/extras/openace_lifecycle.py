@@ -24,6 +24,7 @@ import re
 
 from openace.binding.gcode_params import ParamError, serialize_extended_params, strip_openace_tokens
 from openace.binding.start_parsers import ParseError, parse_openace_map, parse_orca_flush_header
+from openace.binding.messages import summarise_problems
 from openace.interfaces.faults import OpenACEFault, ROUTING_UNKNOWN, RETRY_AFTER_FIX
 from openace.model.maps import JobMap, MapError
 
@@ -125,7 +126,8 @@ class Lifecycle:
                 coordinator = self.host.coordinator
                 if coordinator is not None and getattr(coordinator, "buffer_owners", None) \
                         and not getattr(self.host, "_assist_off_for_pause", False) \
-                        and not getattr(self.host, "_resuming", False):
+                        and not getattr(self.host, "_resuming", False) \
+                        and not self.host.resume_transaction.running:
                     self.host._assist_off_for_pause = True
                     try:
                         coordinator.stop_buffers("print paused")
@@ -187,6 +189,7 @@ class Lifecycle:
         return eventtime + self.host.config.job_poll_interval
 
     def _mark_unestablished(self, print_state, detail=None):
+        self.host.resume_transaction.begin_unestablished_job()
         self.host._job_map = None
         self.host._staged = None
         self.host.job_active = True
@@ -283,6 +286,14 @@ class Lifecycle:
         self.host.job_active = False
         self.host._job_established = True
         self.host._pending_fault = None      # C4: a latch belongs to the job that was running
+        self.host.resume_transaction.clear()
+        self.host.native_suspension.cancel()
+        # A fault from the job that just ended must not keep being reported at the job that follows.
+        # Live 2026-09-23: a print that recovered from a pause and then COMPLETED still showed "the ACE
+        # stopped responding", which is exactly the kind of stale message that teaches an operator to
+        # stop reading them. Clearing on a clean end only: a reset for a FAILED start keeps the reason.
+        if reason in ("print complete", "print cancelled", "CANCEL_PRINT", "new start"):
+            self.host.last_error = None
         self.host.job = self._default_job()
         self.host.job["config_revision"] = self.host.store.config_revision
         self.host._interrupted_start = None            # a start interrupted in the job that just ended
@@ -328,7 +339,8 @@ class Lifecycle:
                           pairs=pairs, file=file, config_revision=self.host.store.config_revision)
 
     # ----------------------------------------------------------------- job-submission preflight (2026-09-22)
-    TOOL_SCAN_BYTES = 1024 * 1024
+    TOOL_SCAN_CHUNK = 1024 * 1024      # read granularity; the whole file is scanned
+    TOOL_SCAN_SECONDS = 3.0            # ... but never delay a print start by more than this
 
     def _job_file_path(self, filename):
         """The sliced file on disk, when it can be found without touching the SD state."""
@@ -341,32 +353,59 @@ class Lifecycle:
         return None
 
     def _scan_file_tools(self, path):
-        """The sliced tools the file references, by TEXT scan of its first TOOL_SCAN_BYTES: the
-        INITIAL_TOOL of its start line and every `T<n>` command. `(tools, complete)`; `complete` is
-        False when the file is longer than the scanned prefix, so later references may be missing.
-        Nothing here executes a macro or moves the SD position."""
-        tools = set()
-        try:
-            size = os.path.getsize(path)
-            with open(path, "rb") as fh:
-                text = fh.read(self.TOOL_SCAN_BYTES).decode("utf-8", "replace")
-        except OSError as exc:
-            logging.info("openace: job preflight: could not read %s: %s", path, exc)
-            return tools, False
-        for m in re.finditer(r"^\s*T(\d+)\b", text, re.M):
-            tools.add(int(m.group(1)))
-        # X3 (2026-09-23): the start macro's NAME and its initial-tool PARAMETER are the target's, not
-        # the general model's. Hardcoding `START_PRINT ... INITIAL_TOOL=` meant a printer whose start
-        # macro is named differently lost this coverage SILENTLY -- no error, just a weaker preflight.
-        # Both now come from the adapter, exactly as the boundary installer already sources them.
+        """Every sliced tool the file references: its start line's initial tool, and every `T<n>`.
+
+        The WHOLE file is scanned, not a prefix (operator, 2026-09-23: "it would be better if we could
+        pre-check that all tools and slots are loaded and ready before printing"). Slicers do not declare
+        their tools in a header -- the profile arrays near the top describe every CONFIGURED filament,
+        not the ones this plate uses -- so the T commands themselves are the only honest source, and they
+        are spread through the file.
+
+        Reading stops at a wall-clock budget rather than a byte count, because what matters is not
+        delaying a print start, and a fast disk should not be punished for a big file. `complete` says
+        whether the whole file was actually read; the preflight reports that rather than implying a
+        check it did not finish. Nothing here executes a macro or moves the SD position.
+        """
+        tools, complete = set(), False
         adapter = self.host.adapter
         macros = [str(n) for n in (getattr(adapter, "VENDOR_START_MACROS", ()) or ())]
         param = str(getattr(adapter, "INITIAL_TOOL_PARAM", "INITIAL_TOOL"))
-        for macro in macros:
-            pattern = r"^\s*%s\b[^\n]*?\b%s=(\d+)" % (re.escape(macro), re.escape(param))
-            for m in re.finditer(pattern, text, re.M | re.I):
-                tools.add(int(m.group(1)))
-        return tools, size <= self.TOOL_SCAN_BYTES
+        # X3 (2026-09-23): the start macro's NAME and its initial-tool PARAMETER are the target's, not
+        # the general model's. Hardcoding them meant a printer whose start macro is named differently
+        # lost this coverage SILENTLY -- no error, just a weaker preflight.
+        start_patterns = [re.compile(r"^\s*%s\b[^\n]*?\b%s=(\d+)" % (re.escape(m), re.escape(param)),
+                                     re.M | re.I) for m in macros]
+        tool_pattern = re.compile(r"^\s*T(\d+)\b", re.M)
+        deadline = self.host.reactor.monotonic() + self.TOOL_SCAN_SECONDS
+        try:
+            with open(path, "rb") as fh:
+                carry = ""
+                while True:
+                    chunk = fh.read(self.TOOL_SCAN_CHUNK)
+                    if not chunk:
+                        complete = True
+                        break
+                    text = carry + chunk.decode("utf-8", "replace")
+                    # Keep the last partial line so a command split across a chunk boundary is not lost.
+                    cut = text.rfind("\n") + 1
+                    carry, text = text[cut:], text[:cut] if cut else text
+                    for m in tool_pattern.finditer(text):
+                        tools.add(int(m.group(1)))
+                    for pattern in start_patterns:
+                        for m in pattern.finditer(text):
+                            tools.add(int(m.group(1)))
+                    if self.host.reactor.monotonic() > deadline:
+                        logging.info("openace: job preflight: stopped scanning %s after %.1fs; tools "
+                                     "referenced later in the file were not checked",
+                                     path, self.TOOL_SCAN_SECONDS)
+                        break
+                if carry:
+                    for m in tool_pattern.finditer(carry + "\n"):
+                        tools.add(int(m.group(1)))
+        except OSError as exc:
+            logging.info("openace: job preflight: could not read %s: %s", path, exc)
+            return tools, False
+        return tools, complete
 
     def _preflight_job(self, gcmd, staged, filename):
         """Refuse a print start whose mapped tools could not be selected, BEFORE the vendor start runs
@@ -377,6 +416,10 @@ class Lifecycle:
         coordinator = self.host.coordinator
         if coordinator is None or staged is None or staged.job_map is None:
             return
+        # Edits replace the store's immutable maps/identities. Submission must see
+        # a correction immediately, without a SELECT or RECOVER in between.
+        if self.host.routing is not None:
+            self.host.routing.refresh()
         tools = set(int(s) for s, _v in (staged.pairs or []))
         path = self._job_file_path(filename)
         complete = False
@@ -408,12 +451,13 @@ class Lifecycle:
             except Exception as exc:
                 problems.append("T%d -> %s: preflight raised %s" % (tool, d, exc))
         if problems:
-            raise gcmd.error("openace: the print cannot start; fix these first: %s" % "; ".join(problems))
+            raise gcmd.error(summarise_problems("the print cannot start", problems))
         note = ("tools %s checked" % ", ".join("T%d" % t for t in checked)) if checked else "no tools could be checked"
         if path is None:
             note += "; the file could not be read, so only the map's own tools were checked"
         elif not complete:
-            note += "; tools first used beyond the file's first %d KB were not checked" % (self.TOOL_SCAN_BYTES // 1024)
+            note += "; the file was too large to finish scanning in %.0fs, so tools first used " \
+                    "later in it were not checked" % self.TOOL_SCAN_SECONDS
         gcmd.respond_info("openace: start preflight: %s" % note)
 
     def _selected_file(self):
@@ -457,6 +501,7 @@ class Lifecycle:
         if self.host._job_closing is not None:
             raise self.host.gcode.error("openace: the previous job is still shutting down feed assist; "
                                         "retry in a moment")
+        adoption = self.host.resume_transaction.adoption_context() if not reset else None
         if reset:
             self._clear_job("new start")           # syncs routing itself (R27); see _clear_job
         else:
@@ -473,6 +518,7 @@ class Lifecycle:
         self.host._job_seen_busy = not reset
         self.host._job_activated_at = self.host.reactor.monotonic()
         self.host._job_generation += 1          # C2: lets a teardown notice it no longer owns the job
+        self.host.resume_transaction.adopt_job(adoption)
         self._purge_matrix_from_file()
 
     def _purge_matrix_from_file(self):
@@ -532,6 +578,7 @@ class Lifecycle:
     def _install_lifecycle_hooks(self):
         """Wrap every start command, M23, M24 and CANCEL_PRINT, then arm the continuous
         print-state poll. Called once from `_on_ready`."""
+        self._install_pause_entries()
         for name in self.host.adapter.VENDOR_START_COMMANDS:
             prev = self.host.gcode.register_command(name, None)
             if prev is None:
@@ -554,10 +601,22 @@ class Lifecycle:
                 # then run the vendor's RESUME. Anything that fails leaves the print paused with a
                 # message; nothing here ends the print.
                 host = self.host
-                if not host._prepare_resume(gcmd):
-                    return
-                return _prev(gcmd)
+                return host.resume_transaction.run(gcmd, _prev)
             self.host.gcode.register_command("RESUME", resume, desc="openACE-wrapped RESUME")
+        for name in self._native_aliases("resume"):
+            previous = self.host.gcode.register_command(name, None)
+            if previous is not None:
+                def release(gcmd, _prev=previous):
+                    # An old vendor handoff cannot recreate a cancelled job
+                    # from print_stats that has not caught up with cleanup.
+                    if self.host.resume_transaction.running:
+                        if self.host.resume_transaction.native_release_allowed(gcmd):
+                            return _prev(gcmd)
+                        return None
+                    self._reconcile_print_state()
+                    if self.host.resume_transaction.native_release_allowed(gcmd):
+                        return _prev(gcmd)
+                self.host.gcode.register_command(name, release, desc="openACE-guarded native resume")
         prev_cancel = self.host.gcode.register_command("CANCEL_PRINT", None)
         if prev_cancel is not None:
             def cancel(gcmd, _prev=prev_cancel):
@@ -670,9 +729,18 @@ class Lifecycle:
 
     def _make_m24_wrapper(self, prev):
         def handler(gcmd):
+            if self.host.resume_transaction.running:
+                if self.host.resume_transaction.native_release_allowed(gcmd):
+                    return prev(gcmd)
+                return None
             self.host._reconcile_print_state()
-            if self.host.job_active or self.host._job_depth > 0:
-                return prev(gcmd)                        # M24 on an active job is a resume
+            if (self.host._job_depth > 0 and not self.host.resume_transaction.running
+                    and self.host.resume_transaction.pending is None):
+                return prev(gcmd)                        # deliberate new-start dispatch
+            if self.host.job_active or self.host.resume_transaction.running:
+                if self.host.resume_transaction.native_release_allowed(gcmd):
+                    return prev(gcmd)
+                return None
             selected = self._selected_file()
             if selected is None:
                 return prev(gcmd)
@@ -697,6 +765,29 @@ class Lifecycle:
                 self.host._start_in_progress = False
                 self._note_start_state()
         return handler
+
+    def _native_aliases(self, command):
+        """Klipper's config declares the renamed handler; never guess vendor names."""
+        configfile = self.host.printer.lookup_object("configfile", None)
+        settings = configfile.get_status(self.host.reactor.monotonic()).get("settings", {}) if configfile else {}
+        alias = settings.get("gcode_macro " + command, {}).get("rename_existing")
+        if alias and str(alias).strip().upper() != command.upper():
+            return (str(alias).strip().upper(),)
+        return ()
+
+    def _install_pause_entries(self):
+        for name in ("PAUSE", "M25") + self._native_aliases("pause"):
+            previous = self.host.gcode.register_command(name, None)
+            if previous is None:
+                continue
+            def pause(gcmd, _prev=previous, _name=name):
+                if self.host.resume_transaction.pause_dispatch_current():
+                    return _prev(gcmd)
+                self._reconcile_print_state()
+                if not self.host.job_active:
+                    return _prev(gcmd)
+                return self.host.pause_print(gcmd, _name)
+            self.host.gcode.register_command(name, pause, desc="openACE-owned print pause")
 
     def _staged_for(self, gcmd, selected):
         """Turn an M23 stage into a job for THIS start, or fall back to an ordinary start.

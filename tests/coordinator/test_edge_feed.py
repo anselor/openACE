@@ -3,7 +3,6 @@ from dataclasses import replace
 
 import pytest
 
-from openace.coordinator.edge_feed import edge_feed
 from openace.interfaces.types import Event, EventKind, OpResult
 from openace.model.loaded import FilamentIdentity
 from openace.model.topology import Destination
@@ -13,8 +12,8 @@ D = Destination("h0", "ace0", 0)
 
 def run(rig, **hooks):
     c = rig["coord"]
-    c._track_slot("edge-test", "ace0", 0)
-    return edge_feed(c, D, "edge-test", **hooks)
+    c.operation_manager.track_slot("edge-test", "ace0", 0)
+    return c._edge_feed(D, "edge-test", **hooks)
 
 
 def first_short(rig, after=None):
@@ -48,14 +47,60 @@ def test_second_edge_uses_only_reserved_tail_with_unique_ids_and_one_stop_each(r
     assert lengths[1][1] < lengths[0][1]
     assert lengths[0][2] != lengths[1][2]
     assert len([c for c in rig["unit"].calls if c[0] == "stop"]) == 2
-    assert [a["outcome"] for a in result.attempts] == ["done", "done"]
+    assert [a.outcome for a in result.attempts] == ["done", "done"]
     assert len(events) == 4
+
+
+def test_edge_feed_status_is_replaced_at_start_and_grows_while_running(rig):
+    c, unit, clock = rig["coord"], rig["unit"], rig["clock"]
+    c.edge_feed_status = {"op_id": "previous", "attempts": [{"outcome": "old"}]}
+    original = unit.feed
+    seen = []
+
+    def feed(slot, mm, timeout, sub):
+        seen.append((c.edge_feed_status["op_id"],
+                     [dict(row) for row in c.edge_feed_status["attempts"]]))
+        if len(seen) == 1:
+            clock.schedule(clock.now() + .1,
+                           lambda: unit._emit(EventKind.MOTION_DONE, sub, {"slot": slot}))
+            return OpResult(True, sub)
+        unit.filament_reaches_head_at_mm[slot] = 50
+        return original(slot, mm, timeout, sub)
+
+    unit.feed = feed
+    result = run(rig)
+    assert result.ok, result.reason
+    assert seen[0] == ("edge-test", [])
+    assert seen[1][0] == "edge-test"
+    assert len(seen[1][1]) == 1 and seen[1][1][0]["outcome"] == "done"
+
+
+def test_attempt_status_keeps_null_telemetry_without_an_observation(rig):
+    rig["unit"].declare(measures_travel=False)
+    result = run(rig)
+    assert result.ok, result.reason
+    assert result.attempts[0].status()["telemetry"] is None
+
+
+def test_edge_stop_uses_live_stop_confirm_timeout(rig, monkeypatch):
+    c = rig["coord"]
+    c.config.stop_confirm_s = .37
+    original = c.motion_executor.stop
+    seen = []
+
+    def stop(unit, slot, token, **kwargs):
+        seen.append(kwargs.get("timeout_s"))
+        return original(unit, slot, token, **kwargs)
+
+    monkeypatch.setattr(c.motion_executor, "stop", stop)
+    assert run(rig).ok
+    assert seen and set(seen) == {.37}
 
 
 def test_first_arrival_needs_no_continuation(rig):
     result = run(rig)
     assert result.ok
-    assert [a["length_mm"] for a in result.attempts] == [1000]
+    assert [a.length_mm for a in result.attempts] == [1000]
 
 
 def test_zero_retry_preserves_one_full_bound(rig):
@@ -140,18 +185,23 @@ def test_motion_failure_never_retries_and_accounts_uncertainty(rig, failure):
     assert len(result.attempts) == 1
     assert not done
     assert bool(rejected) is (failure == "rejected")
-    assert result.attempts[0]["outcome"] == ("rejected" if failure == "rejected" else "uncertain")
+    assert result.attempts[0].outcome == ("rejected" if failure == "rejected" else "uncertain")
 
 
-def test_stop_confirmation_cannot_extend_absolute_deadline(rig):
+def test_the_feed_deadline_bounds_motion_but_not_a_stops_confirmation(rig):
+    """The absolute deadline stops the feed from commanding more motion; it does not cut short the
+    confirmation of a stop already sent. That wait is bounded by the one confirmed-stop policy
+    (two windows, plus the extension while the driver is still confirming). Live 2026-09-28: capping
+    it at the feed deadline abandoned an ACE2 stop the driver was correctly confirming, and paused
+    the print."""
     c, unit, clock = rig["coord"], rig["unit"], rig["clock"]
     c.config.feed_timeout_s = .3
     lengths = first_short(rig)
     unit.stop = lambda slot, sub: OpResult(True, sub)  # accepted; never confirms
     start = clock.now()
     assert not run(rig).ok
-    assert clock.now() - start <= .35
-    assert len(lengths) == 1
+    assert clock.now() - start <= .3 + 2 * c.config.stop_confirm_s + 0.1   # the stop policy's bound
+    assert len(lengths) == 1                                                  # no motion after it
     assert c.stop_pending["ace0"]
 
 
@@ -248,3 +298,29 @@ def test_source_motion_fault_after_stop_blocks_continuation(rig):
     rig["unit"].stop = failed_after_stop
     assert not run(rig).ok
     assert len(lengths) == 1
+
+
+def test_a_stop_the_driver_is_still_confirming_is_awaited_past_the_feed_deadline(rig):
+    """Live 2026-09-28: the ACE2 did not acknowledge an edge-feed stop in time; the driver sent its
+    duplicate stop and was confirming from idle (StopStatus CONFIRMING), then confirmed. The edge feed
+    must wait for that verdict through the shared confirmed-stop path, not give up at its own deadline
+    and leave an unresolved stop that pauses the print."""
+    from openace.interfaces.types import StopStatus, STOP_CONFIRMING, STOP_WRITTEN
+    c, unit, clock = rig["coord"], rig["unit"], rig["clock"]
+    c.config.feed_timeout_s = .3
+    lengths = first_short(rig)
+    stops = []
+
+    def stop(slot, sub):
+        stops.append(sub)
+        # the driver confirms this stop well after the feed deadline and after the first window
+        clock.schedule(clock.now() + c.config.stop_confirm_s + 1.0,
+                       lambda: unit._emit(EventKind.MOTION_STOPPED, sub, {"slot": slot}))
+        return OpResult(True, sub)
+    unit.stop = stop
+    unit.stop_status = lambda slot, op: StopStatus("ace0", unit.snapshot().session, slot, op,
+                                                   STOP_WRITTEN, STOP_CONFIRMING)
+    out = run(rig)
+    assert stops == [stops[0]] and stops[0].endswith(":stop")   # one stop, awaited, no retry
+    assert not c.stop_pending.get("ace0")                        # confirmed, nothing unresolved
+    assert len(lengths) == 1 and "deadline" in out.reason        # and no motion after the deadline

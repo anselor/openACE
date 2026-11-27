@@ -9,6 +9,7 @@ registers the native handlers is unknown until SSH, so nothing here claims a ver
 import pytest
 from tests.klipper.fake_klippy import FakeCommandError
 from tests.klipper.test_openace_load import boot
+from tests.klipper.tool_helpers import define_tools, heads_of
 
 U1_CFG = """
 [save_variables]
@@ -37,12 +38,10 @@ own_tool_commands: auto
 
 [openace_head h0]
 extruder: extruder
-feed: ace
 toolhead_sensor: filament_motion_sensor e0_filament
 
 [openace_head h1]
 extruder: extruder1
-feed: ace
 toolhead_sensor: filament_motion_sensor e1_filament
 
 [openace_unit ace0]
@@ -94,8 +93,8 @@ def test_forced_takeover_preserves_every_native_handler_and_alias(tmp_path):
     assert printer.u1_calls.get("T0") == [1]                 # the preserved native handler still works
     gcode.run("_OPENACE_VENDOR_T5")
     assert printer.lookup_object("gcode_macro T5").calls
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0)]})
     with pytest.raises(FakeCommandError, match="no ACE driver loaded"):
         gcode.run("T0")                                       # openACE answers T<n> now
 
@@ -120,8 +119,8 @@ def test_u1_heater_routing_is_unavailable_with_the_reason(tmp_path):
     assert "handler provenance unverified" in st["heater_routing_reason"]
     assert "vendor M104/M109 untouched" in st["heater_routing_reason"]
     gcode, heaters = printer.lookup_object("gcode"), printer.lookup_object("heaters")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0,1")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0), ("ace0", 1)]})
     # openACE's logical T1 is h0 slot 1 -> the `extruder` heater; the unrouted vendor command instead
     # treats T1 as the PHYSICAL index and heats `extruder1`. That difference is what status now spells out.
     assert obj.get_status(0.0)["default_tool_map"]["1"] == {"head": "h0", "unit": "ace0", "slot": 1}

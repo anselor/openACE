@@ -156,8 +156,13 @@ class FakeGCodeCommand:
     def get_int(self, name, default=_SENTINEL, minval=None, maxval=None):
         return self.get(name, default, parser=int, minval=minval, maxval=maxval)
 
-    def get_float(self, name, default=_SENTINEL, minval=None, maxval=None):
-        return self.get(name, default, parser=float, minval=minval, maxval=maxval)
+    def get_float(self, name, default=_SENTINEL, minval=None, maxval=None, above=None, below=None):
+        value = self.get(name, default, parser=float, minval=minval, maxval=maxval)
+        if above is not None and value <= above:
+            raise self.error("Error on '%s': %s must be above %s" % (self._commandline, name, above))
+        if below is not None and value >= below:
+            raise self.error("Error on '%s': %s must be below %s" % (self._commandline, name, below))
+        return value
 
     def get_command_parameters(self):
         return self._params
@@ -267,6 +272,25 @@ class FakeGCode:
         return FakeGCodeCommand(cmd, params, self, origline)
 
     def run(self, cmdline):
+        if not self.mutex_held:
+            with self.get_mutex():
+                return self._run_command(cmdline)
+        return self._run_command(cmdline)
+
+    def get_mutex(self):
+        gcode = self
+        class Mutex:
+            def test(self): return bool(gcode.mutex_held)
+            def __enter__(self):
+                assert not self.test(), 'attempt to wait on a held fake G-code mutex'
+                gcode.mutex_held += 1
+            def __exit__(self, *args):
+                gcode.mutex_held -= 1
+                if not gcode.mutex_held:
+                    gcode._drain_external()
+        return Mutex()
+
+    def _run_command(self, cmdline):
         gcmd = self._make_command(cmdline)
         handler = self._handlers.get(gcmd.get_command())
         if handler is None:
@@ -443,6 +467,9 @@ class FakeSaveVariables:
         if cp.has_section("Variables"):
             self.allVariables = {k: ast.literal_eval(v) for k, v in cp.items("Variables")}
 
+    def get_status(self, eventtime):
+        return {'variables': self.allVariables}
+
     def cmd_SAVE_VARIABLE(self, gcmd):
         varname = gcmd.get("VARIABLE")
         if varname.lower() != varname:
@@ -510,6 +537,19 @@ class FakeVirtualSD:
         self.file_path = None
         self.sdcard_dirname = sdcard_dirname
         self.cmd_from_sd = False
+        self.work_timer = None
+        self.must_pause_work = False
+
+    def is_active(self):
+        return self.work_timer is not None
+
+    def do_pause(self):
+        if self.work_timer is not None:
+            self.must_pause_work = True
+
+    def do_resume(self):
+        self.must_pause_work = False
+        self.work_timer = object()
 
     def is_cmd_from_sd(self):
         return self.cmd_from_sd
@@ -517,10 +557,14 @@ class FakeVirtualSD:
     def run_sd_line(self, gcode, line):
         """Upstream keeps this true for the entire run_script call, including nested macros."""
         self.cmd_from_sd = True
+        if self.work_timer is None:
+            self.work_timer = object()
         try:
             return gcode.run_script_from_command(line)
         finally:
             self.cmd_from_sd = False
+            if self.must_pause_work:
+                self.work_timer = None
 
     def select(self, path):
         # Mirrors upstream's `os.path.join(self.sdcard_dirname, filename)`: a bare relative name becomes
@@ -598,6 +642,9 @@ class FakeHeaters:
             self.heaters[name] = FakeHeater(name, owner=self)
         return self.heaters[name]
 
+    def lookup_heater(self, name):
+        return self.heaters[name]
+
     def advance_to(self, eventtime):
         """Ramp every heater forward to `eventtime`. Idempotent: time only moves one way."""
         elapsed = max(0.0, float(eventtime) - self._last)
@@ -607,6 +654,8 @@ class FakeHeaters:
         self._advance_temperatures(elapsed)
 
     def set_temperature(self, heater_name, temp, wait=False):
+        if isinstance(heater_name, FakeHeater):
+            heater_name = heater_name.name
         self.calls.append((heater_name, float(temp), bool(wait)))
         heater = self.heater(heater_name)
         heater.set_temp(temp)
@@ -744,6 +793,8 @@ class FakeGCodeMove:
         # Upstream `gcode_position`: the G-code frame the caller commands in. X/Y/Z follow G0/G1 (absolute
         # or relative per G90/G91); E is not modelled here (`moves` carries the commanded E).
         self.gcode_position = [0.0, 0.0, 0.0, 0.0]
+        self.base_position = [0.0, 0.0, 0.0, 0.0]
+        self.homing_position = [0.0, 0.0, 0.0, 0.0]
         gcode = printer.lookup_object("gcode")
         for cmd, func in (("G90", self.cmd_G90), ("G91", self.cmd_G91), ("M82", self.cmd_M82),
                           ("M83", self.cmd_M83), ("M220", self.cmd_M220), ("M221", self.cmd_M221),
@@ -755,7 +806,8 @@ class FakeGCodeMove:
     def get_status(self, eventtime=None):
         return {"speed_factor": self.speed_factor * 60.0, "extrude_factor": self.extrude_factor,
                 "absolute_coordinates": self.absolute_coord, "absolute_extrude": self.absolute_extrude,
-                "gcode_position": tuple(self.gcode_position)}
+                "gcode_position": tuple(self.gcode_position),
+                "position": tuple(self.gcode_position[i] + self.base_position[i] for i in range(4))}
 
     def _note(self, gcmd):
         self.log.append(gcmd.get_commandline())
@@ -806,7 +858,11 @@ class FakeGCodeMove:
         name = gcmd.get('NAME', 'default')
         self.saved_states[name] = {"absolute_coord": self.absolute_coord,
                                    "absolute_extrude": self.absolute_extrude,
-                                   "speed_factor": self.speed_factor, "extrude_factor": self.extrude_factor}
+                                   "speed_factor": self.speed_factor, "extrude_factor": self.extrude_factor,
+                                   "base_position": list(self.base_position),
+                                   "homing_position": list(self.homing_position),
+                                   "last_position": tuple(self.gcode_position[i] + self.base_position[i]
+                                                          for i in range(4))}
 
     def cmd_RESTORE_GCODE_STATE(self, gcmd):
         self._note(gcmd)
@@ -818,7 +874,10 @@ class FakeGCodeMove:
         self.absolute_extrude = state["absolute_extrude"]
         self.speed_factor = state["speed_factor"]
         self.extrude_factor = state["extrude_factor"]
-        gcmd.get_int('MOVE', 0)
+        self.base_position = list(state.get("base_position", self.base_position))
+        self.homing_position = list(state.get("homing_position", self.homing_position))
+        if gcmd.get_int('MOVE', 0):
+            self.gcode_position[:3] = [state["last_position"][i] - self.base_position[i] for i in range(3)]
 
 
 class FakeExtruder:
@@ -839,6 +898,13 @@ class FakeExtruder:
 
     def get_heater(self):
         return self.printer.lookup_object("heaters").heater(self.name)
+
+    def get_status(self, eventtime):
+        status = dict(self.get_heater().get_status(eventtime))
+        settings = self.printer.lookup_object("configfile").get_status(eventtime)["settings"]
+        minimum = float(settings.get(self.name, {}).get("min_extrude_temp", 170))
+        status["can_extrude"] = status["temperature"] >= minimum
+        return status
 
     def cmd_M104(self, gcmd, wait=False):
         temp = gcmd.get_float('S', 0.)
@@ -863,6 +929,13 @@ class FakeToolhead:
         self.waits = 0
         self.printer = printer
         self._extruder_name = extruder_name
+        self.homed_axes = "xyz"
+        self.axis_minimum = (-20., 0., 0.)
+        self.axis_maximum = (300., 300., 400.)
+
+    def get_status(self, eventtime):
+        return {"homed_axes": self.homed_axes, "extruder": self._extruder_name,
+                "axis_minimum": self.axis_minimum, "axis_maximum": self.axis_maximum}
 
     def get_extruder(self):
         return self.printer.lookup_object(self._extruder_name)

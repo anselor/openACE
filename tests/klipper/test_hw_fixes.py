@@ -21,6 +21,7 @@ import dataclasses
 
 import pytest
 
+from openace.interfaces.printer import PrinterHead, PrinterHeads
 from openace.model.loaded import Evidence, HeadLoad
 from openace.model.topology import Destination
 from tests.klipper.fake_klippy import FakeCommandError
@@ -33,6 +34,9 @@ def _set_sensor(r, head, name):
     """Re-declare one head's `toolhead_sensor:`, the way a different printer.cfg would."""
     heads = r.obj.store.topology.heads
     heads[head] = dataclasses.replace(heads[head], toolhead_sensor=name)
+    r.obj.printer_actions.heads = PrinterHeads(
+        PrinterHead(h.id, h.extruder, h.extruder_index, h.toolhead_sensor)
+        for h in heads.values())
 
 
 def _present(r, head="h0", present=True):
@@ -95,7 +99,8 @@ def test_the_coordinator_is_repointed_at_the_driver_the_reopen_built(rig):
     _present(r)
     unit = _unplug(r)
     r.run("OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0")
-    assert r.obj.coordinator.units["ace0"] is unit.driver
+    assert r.obj.coordinator.units["ace0"] is unit.view
+    assert unit.view.driver is unit.driver
     assert r.obj.coordinator.units["ace0"].snapshot().connected
 
 
@@ -151,12 +156,12 @@ def test_an_unresolved_stop_does_not_block_the_reconnect_and_is_confirmed_after_
     r.setup_map()
     _present(r)
     unit = _unplug(r)
-    r.obj.coordinator.stop_pending["ace0"] = True
-    r.obj.coordinator._unresolved["op-1"] = {"ace0"}
+    r.obj.coordinator._mark_stop_pending("ace0")
+    r.obj.coordinator.operation_manager.add_unresolved("op-1", "ace0")
     r.run("OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0")
     assert unit.driver.snapshot().connected, unit.error
     assert not r.obj.coordinator.stop_pending.get("ace0")
-    assert "op-1" not in r.obj.coordinator._unresolved
+    assert "op-1" not in r.obj.coordinator.operation_manager.unresolved_status()
 
 
 def test_a_reopen_never_restores_loaded_state_verification(rig):

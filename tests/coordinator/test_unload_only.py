@@ -1,3 +1,4 @@
+from openace.interfaces.types import StopStatus, STOP_CONFIRMED, STOP_CONFIRMING, STOP_WRITTEN
 """OPENACE_UNLOAD: the swap's unload half on its own, then the head is verified empty."""
 from tests.coordinator.test_next_unload import loaded
 
@@ -11,7 +12,7 @@ def test_unload_head_runs_tip_shape_and_clearance_then_marks_empty(rig):
     assert 125 in retracts
     load = rig['loaded'].get('h0')
     assert load.state == 'empty' and load.verified_empty
-    assert not c.reservations.all()
+    assert not c.operation_manager.reservations.all()
     assert c.unload_status['state'] == 'recipe_complete'
 
 
@@ -61,11 +62,11 @@ def test_confirmed_stop_accepts_the_drivers_own_confirmation_when_the_event_wind
     u.stop = lambda slot, op: OpResult(True, op)          # acknowledged, but no MOTION_STOPPED event
     assert not c._confirmed_stop(u, 0, 'x:stop')          # no driver evidence either: unresolved
     assert c.stop_pending['ace0']
-    c.stop_pending['ace0'] = False
-    u.stop_delivery_diagnostics = lambda slot, op: {'state': 'confirmed by guarded idle observations'}
+    c.operation_manager.clear_unit('ace0')
+    u.stop_status = lambda slot, op: StopStatus('ace0', u.snapshot().session, slot, op, STOP_WRITTEN, STOP_CONFIRMED)
     assert c._confirmed_stop(u, 0, 'y:stop')
     assert not c.stop_pending.get('ace0')
-    u.stop_delivery_diagnostics = lambda slot, op: {'state': 'immediate stop requested'}
+    u.stop_status = lambda slot, op: StopStatus('ace0', u.snapshot().session, slot, op, STOP_WRITTEN, STOP_CONFIRMING)
     assert not c._confirmed_stop(u, 0, 'z:stop')
 
 
@@ -91,7 +92,7 @@ def test_unload_head_restores_the_quieted_runout_sensor_on_success(rig):
     p.restore_sensor = lambda head: (restored.append(head) or (True, ''))
     assert c.unload_head('h0').ok
     assert quieted == ['h0'] and restored == ['h0']
-    assert not c._quieted
+    assert not c.operation_manager.quieted_status()
 
 
 def test_unload_head_to_unit_with_an_unresolved_stop_is_a_failure_that_keeps_reservations(rig):
@@ -114,7 +115,7 @@ def test_unload_head_to_unit_with_an_unresolved_stop_is_a_failure_that_keeps_res
     out = c.unload_head('h0', to_unit=True)
     assert not out.ok and out.stage == 'retract_to_unit'
     assert c.loaded.get('h0').state != 'loaded'            # the abort path marks it for recovery
-    assert c.stop_pending.get('ace0') and c.reservations.all()
+    assert c.stop_pending.get('ace0') and c.operation_manager.reservations.all()
 
 
 def test_stop_confirmation_fallback_rejects_evidence_from_a_dead_session(rig):
@@ -124,7 +125,7 @@ def test_stop_confirmation_fallback_rejects_evidence_from_a_dead_session(rig):
     assert c.select_tool(0).ok
     c.config.stop_confirm_s = 0.2
     u.stop = lambda slot, op: OpResult(True, op)
-    u.stop_delivery_diagnostics = lambda slot, op: {'state': 'confirmed by guarded idle observations'}
+    u.stop_status = lambda slot, op: StopStatus('ace0', real().session, slot, op, STOP_WRITTEN, STOP_CONFIRMED)
     real = u.snapshot
     u.snapshot = lambda: replace(real(), connected=False)
     assert not c._confirmed_stop(u, 0, 'dead:stop')

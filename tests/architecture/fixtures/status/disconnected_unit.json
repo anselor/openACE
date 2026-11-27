@@ -1,0 +1,430 @@
+{
+  "facts": {
+    "adaptive_swap": {
+      "attempts": [],
+      "learned": null,
+      "reason": "",
+      "source": null,
+      "state": "idle"
+    },
+    "assist": {},
+    "job": {
+      "active": false,
+      "config_revision": 0,
+      "file": null,
+      "pairs": [],
+      "restored_from": "none",
+      "source": "default",
+      "staged": "none",
+      "staged_reason": "",
+      "state": "none"
+    },
+    "loaded": {
+      "h0": {
+        "destination": null,
+        "evidence": "none",
+        "identity": null,
+        "state": "unknown",
+        "verified": false
+      },
+      "h1": {
+        "destination": null,
+        "evidence": "none",
+        "identity": null,
+        "state": "unknown",
+        "verified": false
+      }
+    },
+    "operation": null,
+    "paused": null,
+    "persistence": "ok",
+    "qualification": {
+      "ace_positioning_mm": 0,
+      "attempted": [],
+      "edge_feed_bound_mm": 1200,
+      "extruder_mm": 0,
+      "frozen": {},
+      "head": null,
+      "inlet_after_cleanup": null,
+      "note": "",
+      "open": false,
+      "slot": null,
+      "stage": "none",
+      "trial": null,
+      "unit": null
+    },
+    "stop_pending": {}
+  },
+  "shape": {
+    "adaptive_swap": {
+      "attempts": [],
+      "learned": null,
+      "reason": "<str>",
+      "source": null,
+      "state": "<str>"
+    },
+    "alerts": [],
+    "api_version": "<int>",
+    "assist": {},
+    "blocked_slots": [],
+    "blocked_tools": {},
+    "capabilities": {
+      "drivers_loaded": "<bool>",
+      "inventory_publication": "<bool>",
+      "job_map": "<int>",
+      "max_map_pairs": "<int>",
+      "max_virtual_tools": "<int>",
+      "native_select": "<bool>",
+      "owns_tool_commands": "<bool>",
+      "preheat": "<int>"
+    },
+    "config_revision": "<int>",
+    "declined_commands": {},
+    "default_tool_map": {},
+    "destinations": [],
+    "devices": {
+      "abort": {
+        "endpoint": "<str>",
+        "observations": [],
+        "reason": "<str>",
+        "requested": "<bool>",
+        "scopes": []
+      },
+      "adaptive_swap": {
+        "attempts": [],
+        "learned": null,
+        "reason": "<str>",
+        "source": null,
+        "state": "<str>"
+      },
+      "identity_persistence": "<str>",
+      "load_verify": null,
+      "paused": null,
+      "sensors": {
+        "action": "<str>",
+        "modes": {
+          "h0": "<str>",
+          "h1": "<str>"
+        },
+        "notes": {}
+      },
+      "stop_pending": {},
+      "units": {
+        "ace0": {
+          "action": "<str>",
+          "assist_mode": "<str>",
+          "assist_regulation": "<str>",
+          "connected": "<bool>",
+          "error": "<str>",
+          "firmware": "<str>",
+          "id_space": "<str>",
+          "identity": "<str>",
+          "identity_distinguishable": "<bool>",
+          "ids_remaining": "<int>",
+          "motion_diagnostics": {
+            "0": {
+              "armed": "<bool>",
+              "direction": null,
+              "raw_slot_word": "<str>",
+              "start_written_at": null,
+              "stop": {}
+            },
+            "1": {
+              "armed": "<bool>",
+              "direction": null,
+              "raw_slot_word": "<str>",
+              "start_written_at": null,
+              "stop": {}
+            },
+            "2": {
+              "armed": "<bool>",
+              "direction": null,
+              "raw_slot_word": "<str>",
+              "start_written_at": null,
+              "stop": {}
+            },
+            "3": {
+              "armed": "<bool>",
+              "direction": null,
+              "raw_slot_word": "<str>",
+              "start_written_at": null,
+              "stop": {}
+            }
+          },
+          "port": "<str>",
+          "port_present": "<bool>",
+          "replacement_suspected": "<bool>",
+          "rollback_assist_supported": "<bool>",
+          "shutdown_stop_delivery": {},
+          "slots": [
+            {
+              "filament": "<str>",
+              "filament_state": "<int>",
+              "firmware_identified": "<bool>",
+              "has_identity": "<bool>",
+              "index": "<int>",
+              "motion": "<str>",
+              "present": "<bool>",
+              "slot_state": "<str>",
+              "telemetry": {
+                "classification": "<str>",
+                "reason": "<str>",
+                "valid": "<bool>"
+              }
+            },
+            {
+              "filament": "<str>",
+              "filament_state": "<int>",
+              "firmware_identified": "<bool>",
+              "has_identity": "<bool>",
+              "index": "<int>",
+              "motion": "<str>",
+              "present": "<bool>",
+              "slot_state": "<str>",
+              "telemetry": {
+                "classification": "<str>",
+                "reason": "<str>",
+                "valid": "<bool>"
+              }
+            },
+            {
+              "filament": "<str>",
+              "filament_state": "<int>",
+              "firmware_identified": "<bool>",
+              "has_identity": "<bool>",
+              "index": "<int>",
+              "motion": "<str>",
+              "present": "<bool>",
+              "slot_state": "<str>",
+              "telemetry": {
+                "classification": "<str>",
+                "reason": "<str>",
+                "valid": "<bool>"
+              }
+            },
+            {
+              "filament": "<str>",
+              "filament_state": "<int>",
+              "firmware_identified": "<bool>",
+              "has_identity": "<bool>",
+              "index": "<int>",
+              "motion": "<str>",
+              "present": "<bool>",
+              "slot_state": "<str>",
+              "telemetry": {
+                "classification": "<str>",
+                "reason": "<str>",
+                "valid": "<bool>"
+              }
+            }
+          ],
+          "status": "<str>"
+        }
+      }
+    },
+    "edge_feed": {},
+    "expectations_declared": "<bool>",
+    "heads": [
+      {
+        "contents": "<str>",
+        "extruder": "<str>",
+        "extruder_index": "<int>",
+        "feed": "<str>",
+        "hand_loaded": "<bool>",
+        "id": "<str>",
+        "sensor": "<bool>",
+        "toolhead_sensor": "<str>"
+      },
+      {
+        "contents": "<str>",
+        "extruder": "<str>",
+        "extruder_index": "<int>",
+        "feed": "<str>",
+        "hand_loaded": "<bool>",
+        "id": "<str>",
+        "sensor": "<bool>",
+        "toolhead_sensor": "<str>"
+      }
+    ],
+    "heater_routing": "<str>",
+    "heater_routing_reason": "<str>",
+    "inventory": {},
+    "inventory_publication": "<str>",
+    "job": {
+      "active": "<bool>",
+      "config_revision": "<int>",
+      "file": null,
+      "pairs": [],
+      "restored_from": "<str>",
+      "source": "<str>",
+      "staged": "<str>",
+      "staged_reason": "<str>",
+      "state": "<str>"
+    },
+    "last_error": null,
+    "layout": "<str>",
+    "load_verify": null,
+    "loaded": {
+      "h0": {
+        "destination": null,
+        "evidence": "<str>",
+        "identity": null,
+        "state": "<str>",
+        "verified": "<bool>"
+      },
+      "h1": {
+        "destination": null,
+        "evidence": "<str>",
+        "identity": null,
+        "state": "<str>",
+        "verified": "<bool>"
+      }
+    },
+    "operation": null,
+    "ownership_conflicts": [],
+    "ownership_reason": "<str>",
+    "path_clear_mm": {},
+    "pending_temps": {},
+    "persistence": "<str>",
+    "qualification": {
+      "ace_positioning_mm": "<int>",
+      "attempted": [],
+      "edge_feed_bound_mm": "<int>",
+      "extruder_mm": "<int>",
+      "frozen": {},
+      "head": null,
+      "inlet_after_cleanup": null,
+      "note": "<str>",
+      "open": "<bool>",
+      "slot": null,
+      "stage": "<str>",
+      "trial": null,
+      "unit": null
+    },
+    "recovery": null,
+    "session_id": "<int>",
+    "software_version": "<str>",
+    "source_settings": {
+      "ace0:0": {
+        "effective": {
+          "feeder_hold_mm": "<int>"
+        },
+        "geometry": "<str>",
+        "origins": {
+          "feeder_hold_mm": "<str>"
+        }
+      },
+      "ace0:1": {
+        "effective": {
+          "feeder_hold_mm": "<int>"
+        },
+        "geometry": "<str>",
+        "origins": {
+          "feeder_hold_mm": "<str>"
+        }
+      },
+      "ace0:2": {
+        "effective": {
+          "feeder_hold_mm": "<int>"
+        },
+        "geometry": "<str>",
+        "origins": {
+          "feeder_hold_mm": "<str>"
+        }
+      },
+      "ace0:3": {
+        "effective": {
+          "feeder_hold_mm": "<int>"
+        },
+        "geometry": "<str>",
+        "origins": {
+          "feeder_hold_mm": "<str>"
+        }
+      }
+    },
+    "state_revision": "<int>",
+    "tool_extruder_index": {},
+    "tool_head": {},
+    "unit_discovery": [],
+    "unit_settings": {
+      "ace0": {
+        "effective": {
+          "assist_mode": "<str>",
+          "feed_speed": "<int>",
+          "generation": "<str>",
+          "max_feed_mm": "<int>",
+          "retract_speed": "<int>",
+          "slots": "<int>",
+          "stop_survives_disconnect": "<bool>",
+          "usb_path": null,
+          "usb_serial": "<str>"
+        },
+        "origins": {
+          "assist_mode": "<str>",
+          "feed_speed": "<str>",
+          "generation": "<str>",
+          "max_feed_mm": "<str>",
+          "retract_speed": "<str>",
+          "slots": "<str>",
+          "stop_survives_disconnect": "<str>",
+          "usb_path": "<str>",
+          "usb_serial": "<str>"
+        }
+      }
+    },
+    "units": [
+      {
+        "binding": "<str>",
+        "generation": "<str>",
+        "id": "<str>",
+        "name": "<str>",
+        "slots": "<int>"
+      }
+    ],
+    "unload": {},
+    "unload_modes": {},
+    "unrouted_slots": [
+      {
+        "color_name": null,
+        "line": null,
+        "material": null,
+        "name": null,
+        "present": null,
+        "slot": "<int>",
+        "unit": "<str>",
+        "vendor": null
+      },
+      {
+        "color_name": null,
+        "line": null,
+        "material": null,
+        "name": null,
+        "present": null,
+        "slot": "<int>",
+        "unit": "<str>",
+        "vendor": null
+      },
+      {
+        "color_name": null,
+        "line": null,
+        "material": null,
+        "name": null,
+        "present": null,
+        "slot": "<int>",
+        "unit": "<str>",
+        "vendor": null
+      },
+      {
+        "color_name": null,
+        "line": null,
+        "material": null,
+        "name": null,
+        "present": null,
+        "slot": "<int>",
+        "unit": "<str>",
+        "vendor": null
+      }
+    ],
+    "vendor_handlers": {}
+  }
+}

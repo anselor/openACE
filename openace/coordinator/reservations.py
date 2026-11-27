@@ -1,12 +1,13 @@
 """All-or-nothing resource reservations keyed by head, unit, slot, and printer motion."""
-from typing import Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional
 
 from ..interfaces.types import UnitCapabilities
 
 
 class Reservations:
-    def __init__(self) -> None:
+    def __init__(self, on_change: Optional[Callable[[str, str, List[str]], None]] = None) -> None:
         self._held = {}  # type: Dict[str, str]
+        self._on_change = on_change
 
     def acquire(self, keys: Iterable[str], op_id: str) -> bool:
         keys = list(keys)
@@ -15,11 +16,16 @@ class Reservations:
                 return False
         for k in keys:
             self._held[k] = op_id
+        if self._on_change is not None:
+            self._on_change("acquire", op_id, keys)
         return True
 
     def release(self, op_id: str) -> None:
-        for k in [k for k, o in self._held.items() if o == op_id]:
+        keys = [k for k, o in self._held.items() if o == op_id]
+        for k in keys:
             del self._held[k]
+        if keys and self._on_change is not None:
+            self._on_change("release", op_id, keys)
 
     def holder(self, key: str) -> Optional[str]:
         return self._held.get(key)

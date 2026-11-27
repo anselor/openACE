@@ -1,7 +1,6 @@
 """Finite telemetry feeds stop between <=50mm chunks before repeating observed slip."""
 import pytest
 
-from openace.coordinator.edge_feed import edge_feed
 from openace.model.topology import Destination
 from tests.coordinator.test_measure_path import observed_unit
 
@@ -16,12 +15,12 @@ def setup(rig, **observation):
     u.observed_feed.update(observation)
     # A 50mm move never reaches this inlet. Tests explicitly inject arrival when needed.
     u.filament_reaches_head_at_mm[0] = 10000
-    c._track_slot('edge-slip', 'ace0', 0)
+    c.operation_manager.track_slot('edge-slip', 'ace0', 0)
     return c, u, p
 
 
 def run(c):
-    return edge_feed(c, D, 'edge-slip')
+    return c._edge_feed(D, 'edge-slip')
 
 
 def test_two_no_progress_chunks_stop_before_full_860(rig):
@@ -30,8 +29,8 @@ def test_two_no_progress_chunks_stop_before_full_860(rig):
     result = run(c)
     assert not result.ok and 'consecutive no-progress' in result.reason and 'inspect spool' in result.reason
     assert [m[2] for m in u.moves] == [50,50]
-    assert [a['length_mm'] for a in result.attempts] == [50,50]
-    assert result.attempts[0]['outcome'] == 'done'  # motor completed; no physical credit invented
+    assert [a.length_mm for a in result.attempts] == [50,50]
+    assert result.attempts[0].outcome == 'done'  # motor completed; no physical credit invented
     assert len([call for call in u.calls if call[0]=='stop']) == 2
     assert not c.scheduler._waiters
 
@@ -43,7 +42,7 @@ def test_natural_chunk_completion_does_not_consume_d18_reserved_tail_early(rig):
     assert not out.ok and 'distance budget exhausted' in out.reason
     assert [m[2] for m in u.moves] == [50] * 24
     assert len({m[3] for m in u.moves}) == 24
-    assert sum(a['length_mm'] for a in out.attempts) == 1200
+    assert sum(a.length_mm for a in out.attempts) == 1200
     assert len([call for call in u.calls if call[0]=='stop']) == 24
 
 
@@ -59,16 +58,14 @@ def test_partial_chunks_preserve_both_envelopes_and_total_budget(rig):
     assert out.travel_mm==120
 
 
-@pytest.mark.parametrize('patch', [
-    {'op_id':'old'}, {'session':999}, {'identity':[9]}, {'generation':0},
-    {'valid':False}, {'stale':True}, {'padded':True}, {'attribution_failed':True},
-    {'decoder_mm':float('nan')}, {'decoder_mm':80883}, {'decoder_mm':-1},
-    {'motor_length_mm':-1}, {'motor_steps':float('inf')}, {'kind':'rollback'},
-    {'requested_mm':51}, {'fields_valid':{'steps':True,'length':True,'decoder':False}},
-    {'start_written_at':None}, {'read_requested_at':-1}, {'start_handle':None},
+@pytest.mark.parametrize('observation', [
+    {'status':'rejected','reason':'driver rejected invalid telemetry'},
+    {'decoder_mm':-1,'motor_length_mm':1,'motor_steps':12},
+    {'status':'measured','travel_mm':float('nan')},
 ])
-def test_torn_stale_and_unattributed_observations_never_allow_a_second_chunk(rig,patch):
-    c,u,p=setup(rig,**patch)
+def test_rejected_nonfinite_or_wrong_direction_observations_never_allow_a_second_chunk(rig,observation):
+    c,u,p=setup(rig)
+    u.observed_feed=observation
     out=run(c)
     assert not out.ok and 'telemetry invalid' in out.reason
     assert [m[2] for m in u.moves] == [50]
@@ -87,28 +84,13 @@ def test_partial_progress_continues_instead_of_percentage_slip_failure(rig,decod
 
 
 def test_arrival_still_requires_valid_correlated_chunk_telemetry(rig):
-    c,u,p=setup(rig,decoder_mm=0,valid=False)
+    c,u,p=setup(rig)
+    u.observed_feed={'status':'rejected','reason':'driver rejected invalid telemetry'}
     u.filament_reaches_head_at_mm[0]=10
     out=run(c)
     assert not out.ok and 'telemetry invalid' in out.reason
     assert [m[2] for m in u.moves]==[50]
     assert len([call for call in u.calls if call[0]=='stop'])==1
-
-
-def test_generation_replay_between_chunks_cannot_authorize_more_motion(rig):
-    c,u,p=setup(rig)
-    u.observed_feed=[dict(decoder_mm=50,motor_length_mm=50,motor_steps=617,generation=1)]*2
-    out=run(c)
-    assert not out.ok and 'generation' in out.reason
-    assert len(u.moves)==2
-
-
-def test_missing_record_is_not_safe_motion(rig):
-    c,u,p=setup(rig)
-    u.slot_report=lambda: [{'index':i,'telemetry':None} for i in range(4)]
-    out=run(c)
-    assert not out.ok and 'telemetry invalid' in out.reason
-    assert len(u.moves)==1
 
 
 def test_all_chunks_keep_one_absolute_deadline(rig):
@@ -123,10 +105,20 @@ def test_all_chunks_keep_one_absolute_deadline(rig):
 
 def test_v1_or_nontelemetry_retains_original_bounded_d18_path(rig):
     c,u,p=setup(rig)
-    u.supports_motion_telemetry=False
+    u.declare(measures_travel=False)
     out=run(c)
     assert not out.ok and 'budget exhausted' in out.reason
     assert [m[2] for m in u.moves]==[1000,200]
+    assert not out.contact and out.travel_mm == 0
+
+
+def test_unmeasured_unit_arrives_only_on_a_fresh_inlet_edge(rig):
+    c,u,p=setup(rig)
+    u.declare(measures_travel=False)
+    rig['clock'].schedule(rig['clock'].now()+.2, lambda: p.set_sensor('h0', True))
+    out=run(c)
+    assert out.ok and 'fresh' in out.reason
+    assert len(u.moves)==1 and out.travel_mm==0 and not out.contact
 
 
 def test_catchup_command_limit_stops_tiny_but_real_progress(rig):
@@ -222,3 +214,20 @@ def test_single_chunk_probe_budget_allows_the_stall_attempts():
         mm = p.next_mm(); assert mm > 0, (seen, p.commanded)
         seen.append(mm); p.record(mm, observed)
     assert p.no_progress == 5 and p.next_mm() == 0 and "5 consecutive" in p.refusal("ace0:3")
+
+
+def test_every_command_respects_the_units_declared_chunk_ceiling(rig):
+    """Codex review of ea354d6: max_feed_chunk_mm bounds every command toward the sensor, measured
+    or not, and an unmeasured unit's envelope is cut to it rather than sent whole."""
+    c,u,p=setup(rig)
+    c.config.feed_to_sensor_mm,c.config.feed_retry_mm=100,20
+    u.declare(measures_travel=False, max_feed_chunk_mm=30)
+    out=run(c)
+    assert not out.ok and not out.contact
+    assert [m[2] for m in u.moves]==[30,30,20,20]    # 80 + the reserved 20, each cut to <=30
+    c2,u2,p2=setup(rig)
+    u2.moves.clear()
+    u2.declare(measures_travel=True, max_feed_chunk_mm=20)
+    u2.observed_feed=dict(decoder_mm=20, motor_length_mm=20, motor_steps=247)
+    run(c2)
+    assert u2.moves and all(m[2]<=20 for m in u2.moves)

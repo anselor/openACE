@@ -13,12 +13,12 @@ def test_review_abort_interrupts_thermal_readiness(rig):
     heater=r.printer.lookup_object('extruder').get_heater()
     heater.get_status=lambda t:{'temperature':25.,'target':210.,'power':0.}
     c.config.heat_timeout_s=1.
-    c._begin_op('op','h0')
+    c.operation_manager.ensure('op','h0')
     start=reactor.monotonic()
     def abort(t):
         c.request_abort('stop during heating');return reactor.NEVER
     reactor.register_timer(abort,start+.1)
-    assert not c._heater_ready('h0',210.,'op:heat')
+    assert not c.motion_executor.heater_ready('h0',210.,'op:heat', c.config.heat_timeout_s, c.config.ready_band_c).ok
     assert reactor.monotonic()-start < .5
 
 def test_review_abort_cancels_real_suboperation_request(rig):
@@ -32,6 +32,6 @@ def test_review_abort_cancels_real_suboperation_request(rig):
     session._worker=_Worker(1,wake=threading.Event(),stop=threading.Event())
     driver=Ace2Driver('ace0',session);driver._connected=True;driver._present[0]=True
     assert driver.feed(0,50,5,'op:feed').ok
-    c.units={'ace0':driver};c._begin_op('op','h0');c._track_slot('op','ace0',0)
+    c.units={'ace0':driver};c.operation_manager.ensure('op','h0');c.operation_manager.track_slot('op','ace0',0)
     c.request_abort('stop now')
     assert session.queued()==0

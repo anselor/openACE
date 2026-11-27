@@ -187,9 +187,9 @@ def test_assist_is_refused_until_its_capability_is_established(rig):
     r = rig()
     r.device.insert(0)
     assert r.open().ok
-    result = r.driver.assist(0, True, "op-1")
+    result = r.driver.assist(0, True, "op-1", purpose="regulated_pull")
     assert not result.ok and "feed assist is disabled" in result.reason
-    assert r.driver.capabilities().feed_assist is False
+    assert r.driver.capabilities().assist.kind == 'none'
     assert r.driver.capabilities().stop_survives_disconnect is False
 
 
@@ -203,7 +203,7 @@ def test_device_bounded_assist_cannot_be_configured_into_existence(rig):
     """
     claimed = rig(config=Ace2Config(assist_mode=ASSIST_DEVICE_BOUNDED))
     assert claimed.open().ok
-    assert not claimed.driver.capabilities().assist_device_bounded
+    assert not claimed.driver.capabilities().assist.bounded
     assert not claimed.driver.assist_is_device_bounded()
     assert not hasattr(Ace2Config(), "assist_bound_verified")
     assert not hasattr(Ace2Config(), "assist_bound_mm")
@@ -214,8 +214,8 @@ def test_assist_can_still_be_driven_when_a_unit_enables_it(rig):
     r = rig(config=Ace2Config(assist_mode=ASSIST_DEVICE_BOUNDED))
     r.device.insert(0)
     assert r.open().ok
-    assert r.driver.capabilities().feed_assist
-    assert r.driver.assist(0, True, "op-1").ok
+    assert r.driver.capabilities().assist.kind != 'none'
+    assert r.driver.assist(0, True, "op-1", purpose="regulated_pull").ok
     assert r.run(lambda: r.driver.snapshot().slots[0].motion == "assisting")
     assert r.driver.assist(0, False, "op-1:off").ok
     assert r.run(lambda: r.kinds(EventKind.MOTION_STOPPED))
@@ -343,7 +343,7 @@ def test_a_second_feed_is_refused_while_the_unit_serialises_motion(rig):
     assert r.driver.feed(0, 400, 30.0, "op-1").ok
     second = r.driver.feed(1, 400, 30.0, "op-2")
     assert not second.ok and "serialises motion" in second.reason
-    assert r.driver.assist(1, True, "op-3").ok is False        # assist is motion too
+    assert r.driver.assist(1, True, "op-3", purpose="regulated_pull").ok is False        # assist is motion too
 
 
 def test_motion_parameters_must_be_finite_and_positive(rig):
@@ -627,7 +627,7 @@ def test_assist_off_records_its_submission_handle_like_stop_does(rig):
     r = rig(config=Ace2Config(assist_mode=ASSIST_DEVICE_BOUNDED))
     r.device.insert(0)
     assert r.open().ok
-    assert r.driver.assist(0, True, "op-1").ok
+    assert r.driver.assist(0, True, "op-1", purpose="regulated_pull").ok
     assert r.run(lambda: r.driver.snapshot().slots[0].motion == "assisting")
     assert r.driver.assist(0, False, "op-1:off").ok
     assert "op-1:off" in r.driver.stop_request_ids
@@ -680,7 +680,7 @@ def test_a_malformed_identification_reply_is_a_named_refusal_not_an_exception(ri
         session = Session(payload)
         driver = Ace2Driver("ace0", session, Ace2Config())
         reports = []
-        driver._identify(reports.append)
+        driver.profile.identity.identify(driver, reports.append)
         assert reports and not reports[0].ok
         assert session.closed                              # the unit is refused, not left half-open
         return reports[0].reason
@@ -699,7 +699,7 @@ def test_a_second_assist_off_does_not_discard_the_first_stops_record(rig):
     r = rig(config=Ace2Config(assist_mode=ASSIST_DEVICE_BOUNDED))
     r.device.insert(0)
     assert r.open().ok
-    assert r.driver.assist(0, True, "op-1").ok
+    assert r.driver.assist(0, True, "op-1", purpose="regulated_pull").ok
     assert r.run(lambda: r.driver.snapshot().slots[0].motion == "assisting")
     assert r.driver.assist(0, False, "op-1:off").ok
     second = r.driver.assist(0, False, "op-2:off")
@@ -753,7 +753,7 @@ def test_buffer_assist_ack_idle_ownership_polling_and_confirmed_off(rig):
     r = rig(config=Ace2Config(assist_mode=ASSIST_BUFFER, max_feed_s=0.1))
     r.device.insert(0)
     assert r.open().ok
-    assert r.driver.assist(0, True, 'buffer-1:start').ok
+    assert r.driver.assist(0, True, 'buffer-1:start', purpose="regulated_pull").ok
     assert r.run(lambda: r.kinds(EventKind.ASSIST_READY))
     assert r.kinds(EventKind.ASSIST_READY)[0].op_id == 'buffer-1:start'
     # A full regulated buffer may report idle. Idle is not assist disabled.
@@ -765,7 +765,7 @@ def test_buffer_assist_ack_idle_ownership_polling_and_confirmed_off(rig):
     assert r.driver.has_active_operation()
     assert not r.driver.feed(0, 5, 10, "conflict").ok
     assert r.driver.next_poll_interval() >= 2
-    assert not r.driver.capabilities().assist_device_bounded
+    assert not r.driver.capabilities().assist.bounded
     assert not r.driver.capabilities().stop_survives_disconnect
     r.driver._now = time.monotonic  # restore a progressing clock for timed stop observations
     assert r.driver.assist(0, False, 'off').ok
@@ -776,7 +776,7 @@ def test_buffer_assist_ack_idle_ownership_polling_and_confirmed_off(rig):
 def test_assist_off_is_available_even_when_start_is_disabled(rig):
     r = rig()
     assert r.open().ok
-    assert not r.driver.assist(0, True, 'on').ok
+    assert not r.driver.assist(0, True, 'on', purpose="regulated_pull").ok
     assert r.driver.assist(0, False, 'off').ok
     assert r.run(lambda: r.kinds(EventKind.MOTION_STOPPED))
 
@@ -787,7 +787,7 @@ def test_buffer_status_failure_faults_the_owner_without_stop_evidence(rig):
     r = rig(config=Ace2Config(assist_mode=ASSIST_BUFFER))
     r.device.insert(0)
     assert r.open().ok
-    assert r.driver.assist(0, True, 'buffer:start').ok
+    assert r.driver.assist(0, True, 'buffer:start', purpose="regulated_pull").ok
     assert r.run(lambda: r.kinds(EventKind.ASSIST_READY))
     # One or two failed polls are tolerated (live 2026-09-20: a single 3 s timeout ended a print);
     # the third consecutive failure faults the owner without stop evidence.
@@ -797,6 +797,32 @@ def test_buffer_status_failure_faults_the_owner_without_stop_evidence(rig):
     r.driver._on_status(200, Result('ace0', r.session.session, 200, 'get_status', None, error='USB timeout'))
     fault = r.kinds(EventKind.MOTION_FAULT)[-1]
     assert fault.op_id == 'buffer:start' and fault.data['stop_confirmed'] is False
+
+
+def test_repeated_status_admission_failure_faults_active_assist(rig, monkeypatch):
+    from openace.drivers.ace2 import ASSIST_BUFFER
+    from openace.transport.session import Result, ERR_NO_ID
+    r = rig(config=Ace2Config(assist_mode=ASSIST_BUFFER))
+    r.device.insert(0)
+    assert r.open().ok
+    assert r.driver.assist(0, True, 'buffer:start', purpose="regulated_pull").ok
+    assert r.run(lambda: r.kinds(EventKind.ASSIST_READY))
+    send = r.session.send
+    def unavailable(method, *args, **kwargs):
+        if method == 'get_status':
+            return Result('ace0', r.session.session, 0, method, None, error=ERR_NO_ID)
+        return send(method, *args, **kwargs)
+    monkeypatch.setattr(r.session, 'send', unavailable)
+    r.driver._status_in_flight = False
+    before = len(r.kinds(EventKind.MOTION_FAULT))
+    for _ in range(r.driver.STATUS_FAILURE_TOLERANCE - 1):
+        r.driver.poll()
+        assert len(r.kinds(EventKind.MOTION_FAULT)) == before
+    r.driver.poll()
+    fault = r.kinds(EventKind.MOTION_FAULT)[-1]
+    assert fault.op_id == 'buffer:start'
+    assert fault.data['stop_confirmed'] is False
+    assert ERR_NO_ID in fault.data['reason']
 
 
 def test_the_units_own_preload_on_an_idle_slot_is_not_motion_after_a_stop(rig):

@@ -110,6 +110,7 @@ def with_slot(rig, entry):
 
 @pytest.mark.parametrize('state,present,rfid,word', CASES)
 def test_codec_to_snapshot_to_qualification_guard(driver_rig, rig, state, present, rfid, word):
+    from openace.binding.unit_identity import overlay_unit
     result = decoded(state)
     raw = result['slots'][0]
     assert raw['filament_state'] == (state if type(state) is int else 0 if state == 'missing' else None)
@@ -117,9 +118,9 @@ def test_codec_to_snapshot_to_qualification_guard(driver_rig, rig, state, presen
     assert raw['padded'] is (state == 'padded')
     assert raw['filament_defaulted'] is (state == 'missing')
     driver = driver_rig().driver
-    driver._identities[0] = rig['identities']['ace0:0']
     driver._apply_status(result)
-    entry = driver.snapshot().slots[0]
+    assert driver.snapshot().slots[0].identity is None
+    entry = overlay_unit(driver, rig['identities']).snapshot().slots[0]
     assert entry.present is present
     assert entry.firmware_identified is rfid
     assert entry.has_identity and entry.identity == rig['identities']['ace0:0']
@@ -132,7 +133,7 @@ def test_codec_to_snapshot_to_qualification_guard(driver_rig, rig, state, presen
         assert not outcome.ok
         assert ('is empty' if present is False else 'not available') in outcome.reason
         assert rig['coord'].current_trial() is None
-        assert not rig['coord'].reservations.held_by('qualify#1')
+        assert not rig['coord'].operation_manager.reservations.held_by('qualify#1')
 
 
 @pytest.mark.parametrize('state,present,rfid,word', CASES)
@@ -161,12 +162,13 @@ def test_v1_unknown_word_does_not_gain_v2_meaning():
 
 
 def test_present_unknown_present_is_not_a_removal(driver_rig, rig):
+    from openace.binding.unit_identity import overlay_unit
     r = driver_rig()
     identity = rig['identities']['ace0:0']
-    r.driver._identities[0] = identity
+    unit = overlay_unit(r.driver, rig['identities'])
     for state in (1, 'padded', 7, 1):
         r.driver._apply_status(decoded(state))
-        assert r.driver.snapshot().slots[0].identity is identity
+        assert unit.snapshot().slots[0].identity is identity
     assert len(r.kinds(EventKind.SLOT_INSERTED)) == 1
     assert not r.kinds(EventKind.SLOT_REMOVED)
     r.driver._apply_status(decoded(0))

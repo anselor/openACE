@@ -2,7 +2,7 @@
 
 The `capture:<head>:<step>` token gates every sensor-guided load, and the supervised qualification
 that earns it needs a way to command SINGLE bounded steps under a person's eyes. This mixin is that
-way. It reuses the selection flow's primitives -- `select_head`/`park` through `_printer_event` and
+way. It reuses the selection flow's primitives -- `select_head` through the motion executor and
 `_action`, the head-scoped sensor quiet, `_motion`, `_confirmed_stop` -- and none of its conclusions:
 nothing here writes `verified_actions`, records a head as `loaded` or declares success. Every stage
 reports what it COMMANDED, never what happened physically (the ACE 2 has a buffer openACE cannot
@@ -51,9 +51,9 @@ from ..interfaces.types import slot_presence_refusal
 from ..model.lane_data import identity_key
 from ..model.loaded import Evidence, HeadLoad
 from ..model.topology import Destination
-from .edge_feed import edge_feed
 from .recovery import RecoveryMixin, RecoveryReport
 from .reservations import unit_keys
+from .operations import Commit
 
 STAGES = ("rollback_begin", "rollback_pull", "rollback_end", "unload_begin", "unload_pair", "unload_finish", "unload_more", "begin", "clear", "advance", "pair", "resume", "assist_begin", "assist_pull", "assist_end", "stop", "cleanup", "resolve", "abort")
 MOVE_STAGES = ("rollback_begin", "rollback_pull", "unload_begin", "unload_pair", "unload_finish", "unload_more", "begin", "clear", "advance", "pair", "resume", "assist_begin", "assist_pull", "cleanup")      # G-move: new filament motion
@@ -288,16 +288,16 @@ class QualifyMixin:
         if cur is not None:
             return refuse("qualification trial %d is %s; it must end (%s) before a new begin"
                           % (cur.id, cur.state, self._ways_out(cur)))
-        if self._head_for_op:
+        if self.operation_manager.has_workflows():
             return refuse("an operation is in flight (%s); wait for it to finish"
-                          % ", ".join(sorted(self._head_for_op)))
+                          % ", ".join(sorted(self.operation_manager.abort_scope_ids())))
         if unit_id not in self.units:
             return refuse("no unit %r is configured" % (unit_id,))
         if not self._whole(slot) or slot < 0:
             return refuse("SLOT must be a whole number, not %r" % (slot,))
         head = self.topology.head_for_slot(unit_id, slot)
         if head is None:
-            return refuse("%s:%d is not wired to any head; begin names a wired source slot" % (unit_id, slot))
+            return refuse("no tool uses %s:%d, so it reaches no known head; define a tool for it first" % (unit_id, slot))
         d = Destination(head, unit_id, slot)
         unit = self.units[unit_id]
         usnap = unit.snapshot()
@@ -341,16 +341,16 @@ class QualifyMixin:
             return refuse("preflight: " + "; ".join(problems))
         keys = ["head:%s" % head, "printer:motion"] + unit_keys(unit_id, slot, unit.capabilities())
         owner = self.buffer_owners.get(head) if reverse is not None else None
-        if owner is not None and (owner["destination"] != d or owner["state"] != "enabled"
-                                  or owner["session"] != usnap.session):
+        if owner is not None and (owner.destination != d or owner.state != "enabled"
+                                  or owner.session != usnap.session):
             return refuse("assist owner is not a known enabled owner of this source")
         if reverse is not None:
             for entry in usnap.slots:
                 if not entry.known_idle and not (owner is not None and entry.index == slot
                                                   and entry.motion == "assisting"):
                     return refuse("unit slot %s has unknown or unowned motion; recover first" % entry.index)
-        busy = [(k, self.reservations.holder(k)) for k in keys
-                if self.reservations.holder(k) not in (None, owner["id"] if owner else None)]
+        busy = [(k, self.operation_manager.holder(k)) for k in keys
+                if self.operation_manager.holder(k) not in (None, owner.owner_id if owner else None)]
         if busy:
             return refuse("resources busy: %s" % ", ".join("%s (%s)" % b for b in busy))
         if reverse is None and not self._reconcile_buffer_unit(unit_id):
@@ -363,8 +363,10 @@ class QualifyMixin:
         if reverse is not None:
             trial.reverse_temp, trial.reverse_limit, trial.ace_limit = reverse
             trial.entry_inlet = entry_inlet
-        acquire_keys = [k for k in keys if self.reservations.holder(k) is None]
-        if not self.reservations.acquire(acquire_keys, trial.op):        # checked above; all-or-nothing anyway
+        acquire_keys = [k for k in keys if self.operation_manager.holder(k) is None]
+        trial_operation = self.operation_manager.open_trial(
+            trial.op, head, "qualification-trial", acquire_keys)
+        if trial_operation is None:        # checked above; all-or-nothing anyway
             return refuse("resources busy")
         self._trial = trial
         # The head is `unknown` from here until `resolve`, whatever the inlet says in between.
@@ -381,17 +383,20 @@ class QualifyMixin:
         head, slot = trial.head, trial.slot
         snap = self.printer.snapshot()
         if snap.active_head != head:
-            if not self._printer_event(EventKind.HEAD_SELECTED, op + ":select", self.config.select_timeout_s,
-                                       lambda sub: self.printer.select_head(head, sub),
-                                       verify=lambda: self.printer.snapshot().active_head == head, op=op):
+            if not self.motion_executor.printer_event(
+                    EventKind.HEAD_SELECTED, op + ":select", self.config.select_timeout_s,
+                    lambda sub: self.printer.select_head(head, sub),
+                    verify=lambda: self.printer.snapshot().active_head == head,
+                    operation_id=op).ok:
                 raise _Halt("head %s selection failed" % head, False)
         elif not snap.mounted.get(head, False):
             raise _Halt("head %s is already the active extruder but the printer does not report it "
                         "mounted: %s" % (head, self._mount_evidence(head)), False)
-        if not self._action("park", head, op, lambda sub: self.printer.park(head, sub)):
-            why = self.last_action_reason
+        park = self._action("park", head, op, lambda sub: self.printer.park(head, sub))
+        if not park.ok:
+            why = park.reason
             raise _Halt("park did not complete%s" % (": %s" % why if why else ""), False)
-        quiet_problem = self._quiet_sensor(head, trial.op)      # held for the trial; stop/abort restore it
+        quiet_problem = self.operation_manager.handle(trial.op).quiet_sensor(head)
         if quiet_problem:
             raise _Halt(quiet_problem, False)
         if target:
@@ -401,12 +406,12 @@ class QualifyMixin:
         why = self.revalidate(trial, op, need_temp=False)
         if why:
             raise _Halt("revalidation refused before the edge feed: %s" % why, False)
-        self._track_slot(op, trial.unit, slot)
-        result = edge_feed(self, trial.destination, op,
+        self.operation_manager.handle(op).track_slot(trial.unit, slot)
+        result = self._edge_feed( trial.destination, op,
                            on_attempt=lambda sub, mm: trial.attempt(sub, "ace", mm, "edge"),
                            on_done=trial.settle, on_rejected=trial.drop)
         if not result.ok:
-            raise _Halt(result.reason, any(a["outcome"] != "rejected" for a in result.attempts))
+            raise _Halt(result.reason, any(a.outcome != "rejected" for a in result.attempts))
         trial.state = "staged"
         trial.note = ("staged: edge feed commanded up to %d mm and stopped on the inlet sensor; head %s "
                       "heating to %.0f (observed, never waited on)" % (trial.edge_feed_bound_mm, head, target))
@@ -428,7 +433,7 @@ class QualifyMixin:
         if trial.reverse_temp is None or trial.entry_inlet is not True:
             return self._refused(stage, trial, "rollback assist requires a present-inlet unload_begin, never a free-strand entry")
         unit = self.units[trial.unit]
-        if not getattr(unit.capabilities(), "rollback_assist", False):
+        if not unit.capabilities().assist.rollback:
             return self._refused(stage, trial, "unit has no rollback assist capability")
         why = self._move_guard(trial)
         if why:
@@ -453,7 +458,7 @@ class QualifyMixin:
             raise _Halt("rollback assist requires a fresh present inlet and strand held in the gears", False)
         if stage == "rollback_begin":
             # Quiet only this head, retaining the inlet event path used to stop reverse assist.
-            why = self._quiet_sensor(trial.head, trial.op)
+            why = self.operation_manager.handle(trial.op).quiet_sensor(trial.head)
             if why:
                 raise _Halt(why, False)
             trial.rollback_sensor_seq = self.printer.snapshot().seq
@@ -466,7 +471,7 @@ class QualifyMixin:
             trial.note = "rollback assist armed without a length bound; strand must stay held; observe idle then rollback_pull MM=1 CONFIRM=1"
             return
         owner = self.buffer_owners.get(trial.head)
-        if owner is None or owner["state"] != "enabled" or owner.get("direction") != "rollback":
+        if owner is None or owner.state != "enabled" or owner.direction != "rollback":
             raise _Halt("rollback assist ownership is unavailable", False)
         self._extruder_step(trial, op, mm, "retract",
                             lambda sub: self.printer.retract(trial.head, mm, sub), kind="rollback_pull")
@@ -488,17 +493,22 @@ class QualifyMixin:
                 or ev.data.get("head") != trial.head or ev.data.get("present") is not False:
             return
         owner = self.buffer_owners.get(trial.head)
-        if owner is None or owner.get("direction") != "rollback" or trial.rollback_edge:
+        if owner is None or owner.direction != "rollback" or trial.rollback_edge:
             return
         if self._presence(trial.head, self.printer.capabilities().heads[trial.head]) is not False:
             return
         trial.rollback_edge = True
-        owner["edge_stop"] = True
+        owner.edge_stop_issued = True
         # Immediate, non-waiting safety stop from the sensor callback. The stage/escape path does
         # the barrier and confirmed-stop wait; never wait recursively inside an MCU edge callback.
         try:
-            result = self.units[trial.unit].stop(trial.slot, trial.next_op("rollback-edge"))
-            if not result.ok:
+            self.units[trial.unit].cancel_pending(owner.owner_id)
+            ticket = self.motion_executor.begin_stop(
+                self.units[trial.unit], trial.slot, trial.next_op("rollback-edge"),
+                timeout_s=self.config.stop_confirm_s)
+            self._edge_stops = getattr(self, '_edge_stops', {})
+            self._edge_stops[owner.owner_id] = ticket
+            if not ticket.accepted:
                 self._buffer_fault(owner, "rollback inlet edge stop refused; confirmation required")
         except Exception:
             self._buffer_fault(owner, "rollback inlet edge stop raised; confirmation required")
@@ -596,7 +606,7 @@ class QualifyMixin:
                 raise _Halt(why, True)
         else:
             owner = self.buffer_owners.get(trial.head)
-            if owner is None or owner["state"] != "enabled":
+            if owner is None or owner.state != "enabled":
                 raise _Halt("assist is not enabled", False)
             pull = getattr(self.printer, "assist_pull", None)
             if pull is None:
@@ -625,7 +635,7 @@ class QualifyMixin:
         """One bounded ACE feed of `mm`, then a confirmed stop. Rejected = nothing commanded; anything
         after submission that is not MOTION_DONE is an uncertain attempt."""
         sub = op + ":ace"
-        self._track_slot(op, trial.unit, trial.slot)
+        self.operation_manager.handle(op).track_slot(trial.unit, trial.slot)
         entry = trial.attempt(sub, "ace", mm, "step")               # provisional: uncertain until proven
         issued = {}
 
@@ -634,14 +644,14 @@ class QualifyMixin:
             r = unit.feed(trial.slot, mm, self.config.capture_step_timeout_s, s)
             issued["ok"] = getattr(r, "ok", False)
             return r
-        ok = self._motion(unit, trial.slot, sub, issue, self.config.capture_step_timeout_s + 1)
-        if not ok:
+        motion = self._motion(unit, trial.slot, sub, issue, self.config.capture_step_timeout_s + 1)
+        if not motion.ok:
             if self._nothing_submitted(issued):
                 trial.drop(entry)
-                raise _Halt("ACE feed of %d mm was not issued: %s" % (mm, self.last_motion_reason or "rejected"),
+                raise _Halt("ACE feed of %d mm was not issued: %s" % (mm, motion.reason or "rejected"),
                             False)
             raise _Halt("ACE feed of %d mm ended without completing (%s); the attempt is uncertain"
-                        % (mm, self.last_motion_reason), True)
+                        % (mm, motion.reason), True)
         trial.settle(entry)
         if not self._confirmed_stop(unit, trial.slot, sub + ":stop"):
             raise _Halt("could not confirm %s stopped after the ACE feed of %d mm" % (trial.destination, mm), True)
@@ -668,7 +678,7 @@ class QualifyMixin:
             issued["ok"] = getattr(r, "ok", False)
             return r
         try:
-            ok = self._action(name, trial.head, op, issue, sub=sub)
+            action = self._action(name, trial.head, op, issue, sub=sub)
         except Exception:
             # Submitted, then raised: the queued extrusion may still be executing and
             # nothing will ever say otherwise, so the printer is held exactly as a failed barrier
@@ -676,12 +686,12 @@ class QualifyMixin:
             if issued.get("called"):
                 self._hold_extruder(op, sub, "%s of %d mm raised after submission" % (name, mm))
             raise
-        if not ok:
-            why = self.last_action_reason
+        if not action.ok:
+            why = action.reason
             if self._nothing_submitted(issued):
                 trial.drop(entry)
                 raise _Halt("%s of %d mm was not issued: %s" % (name, mm, why or "rejected"), False)
-            if sub not in self._sub_stopped:
+            if not self.operation_manager.submission_stopped(sub):
                 # No motion evidence for this submission: a timeout, a cancelled wait or a shutdown
                 # (an ACTION_FAILED whose barrier completed is in `_sub_stopped`; one that reported
                 # motion unknown already raised the hold through `_note_motion_event`).
@@ -697,8 +707,9 @@ class QualifyMixin:
         the shape `_note_motion_event` and recovery already understand -- a late ACTION_DONE for that
         very submission clears it, recovery's barrier re-run clears it, nothing else does. Never
         overwrites a hold the adapter's own motion-unknown report already raised."""
-        if op not in self._motion_uncertain:
-            self._raise_motion_hold(op, sub, why)
+        operation = self.operation_manager.handle(op)
+        if operation is not None and not self.operation_manager.motion_holds(op):
+            operation.hold_motion(sub, why)
 
     # ------------------------------------------------------------------ stop / abort (G-escape)
     def qualify_stop(self, trial_id) -> QualifyOutcome:
@@ -706,7 +717,10 @@ class QualifyMixin:
         if why:
             return why
         op = trial.next_op("stop")
+        operation = self.operation_manager.open_stage(
+            op, trial.head, "qualification-stop", trial.op)
         notes = self._escape(trial, op, ace_stop=True)
+        operation.finish_supervised("; ".join(notes))
         trial.pending_half = None
         trial.state = "stopped"
         trial.note = "stopped" + ("; " + "; ".join(notes) if notes else "")
@@ -717,7 +731,10 @@ class QualifyMixin:
         if why:
             return why
         op = trial.next_op("abort")
+        operation = self.operation_manager.open_stage(
+            op, trial.head, "qualification-abort", trial.op)
         notes = self._escape(trial, op, ace_stop=(trial.state != "stopped"))
+        operation.finish_supervised("; ".join(notes))
         trial.pending_half = None
         trial.state = "aborted"
         self.loaded.mark_unknown(trial.head)
@@ -741,22 +758,22 @@ class QualifyMixin:
         unit = self.units.get(trial.unit)
         sub = op + ":stop"
         if unit is None or not unit.snapshot().connected:
-            self.stop_pending[trial.unit] = True
-            self._unresolved[op] = {trial.unit}
+            self._mark_stop_pending(trial.unit, op, trial.slot)
+            self.operation_manager.add_unresolved(op, trial.unit)
             notes.append("unit %s is disconnected, so its stop is unconfirmed (run OPENACE_RECOVER)" % trial.unit)
             return
         if not self._confirmed_stop(unit, trial.slot, sub):
-            self._unresolved[op] = {trial.unit}
+            self.operation_manager.add_unresolved(op, trial.unit)
             notes.append("could not confirm %s stopped (run OPENACE_RECOVER)" % trial.unit)
         elif self.stop_pending.get(trial.unit):
             # An earlier stop on this trial is still unconfirmed; this one confirming does not erase
             # that obligation (recovery does, with its own evidence).
-            self._unresolved.setdefault(op, set()).add(trial.unit)
+            self.operation_manager.add_unresolved(op, trial.unit)
             notes.append("an earlier stop on %s is still unconfirmed (run OPENACE_RECOVER)" % trial.unit)
 
     def _restore_all(self, trial: Trial, notes: List[str]) -> None:
         for op in [trial.op] + list(trial.stage_ops):
-            note = self._restore_quieted(op)
+            note = self.operation_manager.restore_quieted(op)
             if note:
                 notes.append(note)
 
@@ -790,7 +807,7 @@ class QualifyMixin:
             raise _Halt(why, False)
         if not self._stop_buffer(trial.head):
             raise _Halt("owned assist stop unconfirmed; run OPENACE_RECOVER", False)
-        if not self.reservations.acquire(keys, trial.op):
+        if not self.operation_manager.ensure_lease(trial.op, keys):
             raise _Halt("resources changed while assist was stopping", False)
         why = self.revalidate(trial, op, need_temp=False)
         if why:
@@ -838,7 +855,7 @@ class QualifyMixin:
         caps = self.printer.capabilities().heads[trial.head]
         if stage in ("unload_finish", "unload_more") and self._presence(trial.head, caps) is not False:
             raise _Halt("%s requires a fresh clear inlet plus the operator's path assessment" % stage, False)
-        problem = self._quiet_sensor(trial.head, op)
+        problem = self.operation_manager.handle(op).quiet_sensor(trial.head)
         if problem:
             raise _Halt(problem, False)
         # Both guards follow any yielding sensor setup, and each subsequent motor boundary.
@@ -859,7 +876,7 @@ class QualifyMixin:
         amount = mm if stage in ("unload_pair", "unload_more") else self.config.retract_mm
         timeout = self.config.capture_step_timeout_s if stage == "unload_pair" else self.config.retract_timeout_s
         sub = op + ":ace"
-        self._track_slot(op, trial.unit, trial.slot)
+        self.operation_manager.handle(op).track_slot(trial.unit, trial.slot)
         kind = {"unload_pair": "reverse_step", "unload_finish": "reverse_finish", "unload_more": "reverse_more"}[stage]
         entry = trial.attempt(sub, "ace", amount, kind)
         issued = {}
@@ -868,19 +885,19 @@ class QualifyMixin:
             result = unit.retract(trial.slot, amount, timeout, s)
             issued["ok"] = result.ok
             return result
-        ok = self._motion(unit, trial.slot, sub, issue, timeout + 1)
-        if not ok:
+        motion = self._motion(unit, trial.slot, sub, issue, timeout + 1)
+        if not motion.ok:
             if self._nothing_submitted(issued):
                 trial.drop(entry)
                 raise _Halt("ACE reverse retract was not submitted", False)
-            raise _Halt("ACE reverse retract uncertain: " + str(self.last_motion_reason), True)
+            raise _Halt("ACE reverse retract uncertain: " + str(motion.reason), True)
         trial.settle(entry)
         if not self._confirmed_stop(unit, trial.slot, sub + ":stop"):
             raise _Halt("ACE reverse stop unconfirmed", True)
         trial.inlet_after_cleanup = self._presence(trial.head, caps)
         if stage == "unload_more" and trial.inlet_after_cleanup is not False:
             raise _Halt("inlet is present or unavailable after unload_more; commanded budget retained; abort/recover", False)
-        note = self._restore_quieted(op)
+        note = self.operation_manager.restore_quieted(op)
         if note:
             raise _Halt("sensor restore failed: " + note, False)
         trial.state = "reverse_ready" if stage == "unload_pair" else "cleaned"
@@ -911,7 +928,7 @@ class QualifyMixin:
         why = self.revalidate(trial, op, need_temp=trial.extruder_mm > 0 or trial.clear_mm > 0)
         if why:
             raise _Halt("revalidation refused: %s" % why, False)
-        quiet_problem = self._quiet_sensor(head, op)             # cleanup's own scope
+        quiet_problem = self.operation_manager.handle(op).quiet_sensor(head)
         if quiet_problem:
             raise _Halt(quiet_problem, False)
         commanded = []
@@ -932,7 +949,7 @@ class QualifyMixin:
             raise _Halt("revalidation refused before the ACE retract%s: %s"
                         % ((" (the extruder retract is done)" if commanded else ""), why), False)
         sub = op + ":ace"
-        self._track_slot(op, trial.unit, trial.slot)
+        self.operation_manager.handle(op).track_slot(trial.unit, trial.slot)
         retract_mm = self.config.retract_mm
         entry = trial.attempt(sub, "ace", retract_mm, "retract")    # provisional: uncertain until proven
         issued = {}
@@ -942,21 +959,21 @@ class QualifyMixin:
             r = unit.retract(trial.slot, retract_mm, self.config.retract_timeout_s, s)
             issued["ok"] = getattr(r, "ok", False)
             return r
-        ok = self._motion(unit, trial.slot, sub, issue, self.config.retract_timeout_s + 1)
-        if not ok:
+        motion = self._motion(unit, trial.slot, sub, issue, self.config.retract_timeout_s + 1)
+        if not motion.ok:
             if self._nothing_submitted(issued):
                 trial.drop(entry)
-                raise _Halt("ACE retract of %d mm was not issued: %s" % (retract_mm, self.last_motion_reason or "rejected"),
+                raise _Halt("ACE retract of %d mm was not issued: %s" % (retract_mm, motion.reason or "rejected"),
                             False)
             raise _Halt("ACE retract of %d mm ended without completing (%s); the attempt is uncertain"
-                        % (retract_mm, self.last_motion_reason), True)
+                        % (retract_mm, motion.reason), True)
         trial.settle(entry)
         commanded.append("ACE retract %d mm" % retract_mm)
         if not self._confirmed_stop(unit, trial.slot, sub + ":stop"):
             raise _Halt("could not confirm %s stopped after the ACE retract" % trial.destination, True)
         caps = self.printer.capabilities().heads[head]
         trial.inlet_after_cleanup = self._presence(head, caps)
-        note = self._restore_quieted(op)
+        note = self.operation_manager.restore_quieted(op)
         trial.state = "cleaned"
         reading = {True: "present", False: "clear", None: "unavailable"}[trial.inlet_after_cleanup]
         trial.note = ("cleaned: commanded %s; fresh inlet reading %s; downstream not established -- check the "
@@ -1105,8 +1122,8 @@ class QualifyMixin:
         presence_error = slot_presence_refusal(trial.unit, trial.slot, usnap.slots)
         if presence_error:
             return presence_error
-        if self._head_for_op:
-            return "an operation is in flight (%s); wait for it to finish" % ", ".join(sorted(self._head_for_op))
+        if self.operation_manager.has_workflows(excluding_scope=trial.op):
+            return "an operation is in flight; wait for it to finish"
         return ""
 
     @staticmethod
@@ -1116,10 +1133,9 @@ class QualifyMixin:
                                                    for a in trial.attempted if a["outcome"] == "uncertain")))
 
     def _trial_motion_uncertain(self, trial: Trial) -> str:
-        for op_id, why in sorted(self._motion_uncertain.items()):
-            if trial.owns(op_id):
-                return ("the printer's motion state is uncertain after %s (%s); run OPENACE_RECOVER"
-                        % (op_id, why))
+        for op_id, why in self.operation_manager.motion_holds(trial.op):
+            return ("the printer's motion state is uncertain after %s (%s); run OPENACE_RECOVER"
+                    % (op_id, why))
         return ""
 
     def revalidate(self, trial: Trial, op: str, need_temp: bool) -> str:
@@ -1143,17 +1159,17 @@ class QualifyMixin:
             # UNKNOWN -- the same hold a failed barrier raises, cleared only by recovery's barrier.
             why = ("the %s printer adapter cannot establish that motion settled (no settle_motion)"
                    % type(self.printer).__name__)
-            self._raise_motion_hold(op, op + ":settle", why)
+            self.operation_manager.handle(op).hold_motion(op + ":settle", why)
             return why
         try:
             ok, why = settle()
         except Exception:
-            self._raise_motion_hold(op, op + ":settle", "motion barrier raised")
+            self.operation_manager.handle(op).hold_motion(op + ":settle", "motion barrier raised")
             raise
         if not ok:
             # Keyed by the STAGE op, which the trial owns (`Trial.owns`): recovery's barrier re-run
             # resolves it before the trial's reservations can be released (`QualifyMixin.recover`).
-            self._raise_motion_hold(op, op + ":settle", why)
+            self.operation_manager.handle(op).hold_motion(op + ":settle", why)
             return "the printer's motion barrier did not complete (%s); the toolhead may still be moving" % why
         # The barrier yielded to the reactor: an abort or a unit event may have landed meanwhile.
         aborting = self._aborting(op)
@@ -1174,7 +1190,7 @@ class QualifyMixin:
         if why:
             return why
         if self.topology.head_for_slot(trial.unit, trial.slot) != head:
-            return ("%s:%d is no longer wired to head %s (now %s)"
+            return ("%s:%d no longer feeds head %s (its tools now route it to %s)"
                     % (trial.unit, trial.slot, head, self.topology.head_for_slot(trial.unit, trial.slot)))
         ident = self.identities.get(identity_key(trial.destination))
         material = ident.material if ident is not None else ""
@@ -1252,14 +1268,14 @@ class QualifyMixin:
     # ------------------------------------------------------------------ stage runner and the failure row
     def _run_stage(self, trial: Trial, stage: str, body, *args) -> QualifyOutcome:
         op = trial.next_op(stage)
-        self._begin_op(op, trial.head)
-        self._begin_printer_operation()
+        operation = self.operation_manager.open_stage(
+            op, trial.head, "qualification-stage", trial.op, guard=self._stage_guard(trial))
+        operation.begin_printer(self._printer_operation_horizon())
         try:
             body(trial, op, *args)
         except _ThermalPause as pause:
             self._finish_abort(op)
-            self._end_op(op)
-            self._end_printer_operation()
+            operation.finish(Commit())
             trial.note = "thermal readiness refused without extruder submission: %s" % pause
             return QualifyOutcome(False, stage, trial.note, op, trial.id, trial.state)
         except _Halt as halt:
@@ -1268,10 +1284,12 @@ class QualifyMixin:
             self._halt(trial, op, stage, "internal error during %s" % stage, True)
             raise
         self._finish_abort(op)
-        self._end_op(op)
-        self._end_printer_operation()
+        operation.finish(Commit())
         self.last_note = trial.note
         return QualifyOutcome(True, stage, trial.note, op, trial.id, trial.state)
+
+    def _stage_guard(self, trial: Trial):
+        return None
 
     def _halt(self, trial: Trial, op: str, stage: str, reason: str, ace_stop: bool) -> QualifyOutcome:
         """The failure row: shared stop/uncertainty bookkeeping, never `_fail`'s release-and-end.
@@ -1285,12 +1303,12 @@ class QualifyMixin:
         if ace_stop:
             self._ace_stop(trial, op, notes)
         self._restore_all(trial, notes)
-        # The stage is over and nothing of it is in flight; its obligations (`_unresolved`,
-        # `_motion_uncertain`, the submission records a late event may still answer) stay.
-        self._head_for_op.pop(op, None)
-        self._op_slots.pop(op, None)
+        # The stage is over. Its exact stop or motion obligations stay on its operation record;
+        # a clean stopped trial is represented only by the trial lease.
         self._finish_abort(op)
-        self._end_printer_operation()
+        operation = self.operation_manager.handle(op)
+        if operation is not None:
+            operation.finish_supervised(reason)
         trial.pending_half = None
         trial.state = "stopped"
         trial.note = "stopped after %s failed: %s" % (stage, reason) + ("; " + "; ".join(notes) if notes else "")
@@ -1299,10 +1317,9 @@ class QualifyMixin:
 
     def _close(self, trial: Trial) -> None:
         """Closed: reservations released, every op of the trial ended. Head state is the caller's."""
-        self.reservations.release(trial.op)
         for op in trial.stage_ops:
-            self._end_op(op)
-        self._end_op(trial.op)
+            self.operation_manager.resolve(op)
+        self.operation_manager.resolve(trial.op)
         trial.pending_half = None
         trial.state = "closed"
 
@@ -1322,17 +1339,6 @@ class QualifyMixin:
         if trial.state == "stopped" and trial.uncertain:
             return "STAGE=abort then OPENACE_RECOVER, or OPENACE_RECOVER directly"
         return " / ".join("STAGE=%s" % s for s in QualifyMixin._next_stages(trial))
-
-    @staticmethod
-    def _unit_identity(unit) -> str:
-        identity = getattr(unit, "identity", None)
-        key = getattr(identity, "key", None)
-        if key is None:
-            return ""
-        try:
-            return str(key())
-        except Exception:
-            return ""
 
     @staticmethod
     def _whole(value) -> bool:

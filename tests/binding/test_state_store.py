@@ -9,8 +9,8 @@ from openace.model.topology import Destination
 
 def make_store():
     cfg, heads, units = parse_config({"printer_adapter": "zr_ultra"},
-                                     {"h0": {"extruder": "extruder", "feed": "ace"},
-                                      "h1": {"extruder": "extruder1", "feed": "direct"}},
+                                     {"h0": {"extruder": "extruder"},
+                                      "h1": {"extruder": "extruder1"}},
                                      {"ace0": {"generation": "ace2", "usb_serial": "X"}})
     return StateStore(build_topology(heads, units), cfg.max_virtual_tools)
 
@@ -25,7 +25,8 @@ def test_fresh_store_is_empty_and_literal_roundtrips():
 
 def test_newer_feature_document_loads_known_state_and_warns_again_before_first_write():
     s = make_store()
-    doc = to_document(RuntimeState(wiring={("ace0", 0): "h0"}))
+    doc = to_document(RuntimeState(wiring={("ace0", 0): "h0"},
+                                   default_map={0: Destination("h0", "ace0", 0)}))
     doc["features"] = FEATURE_LEVEL + 2
     doc["future_root"] = {"meaning": "unknown"}
     warnings = s.load_document(doc)
@@ -34,6 +35,17 @@ def test_newer_feature_document_loads_known_state_and_warns_again_before_first_w
     assert "future_root" in warnings[0] and "will drop" in warnings[0]
     assert s.take_write_loss_warning() == warnings[0]
     assert s.take_write_loss_warning() is None
+
+
+def test_stored_wiring_is_compatibility_data_not_authority():
+    s = make_store()
+    st = RuntimeState(wiring={("ace0", 0): "h1", ("ace0", 3): "h0"},
+                      default_map={0: Destination("h0", "ace0", 0)})
+    warnings = s.load_document(to_document(st))
+    assert s.topology.wiring == {("ace0", 0): "h0"}
+    assert s.default_map.get(0) == Destination("h0", "ace0", 0)
+    assert any("ignored stored wiring ace0:0 -> h1" in w for w in warnings)
+    assert any("no tool declares that route" in w for w in warnings)
 
 
 def test_load_document_rewires_demotes_and_restores_unit_names():
@@ -56,6 +68,23 @@ def test_load_document_drops_unknown_units_with_warning():
                       layout="head_major", unit_names={"ace9": "Ghost"})
     warnings = s.load_document(to_document(st))
     assert any("ace9" in w for w in warnings) and s.topology.wiring == {} and s.unit_names == {}
+
+
+def test_restart_drops_tools_for_a_head_removed_from_config_without_crashing():
+    s = make_store()
+    st = RuntimeState(wiring={("ace0", 0): "h9"},
+                      default_map={0: Destination("h9", "ace0", 0),
+                                   1: Destination("h0", "ace0", 1)},
+                      loads={"h9": HeadLoad.loaded(Destination("h9", "ace0", 0),
+                                                   FilamentIdentity("PLA"), Evidence.BOTH)})
+    warnings = s.load_document(to_document(st))
+    assert s.document_status == "ok"
+    assert s.default_map.assigned() == {1: Destination("h0", "ace0", 1)}
+    assert s.topology.wiring == {("ace0", 1): "h0"}
+    assert s.loaded.get("h0").state == "unknown"
+    assert any("dropped default map T0" in warning and "unknown head h9" in warning
+               for warning in warnings)
+    assert any("dropped loaded record for unknown head h9" in warning for warning in warnings)
 
 
 def test_unreadable_document_is_reported_not_guessed():
@@ -86,8 +115,8 @@ def test_a_present_but_falsy_or_malformed_value_is_corrupt_not_empty(malformed):
 
 def make_store_with_max(max_virtual_tools):
     cfg, heads, units = parse_config({"printer_adapter": "zr_ultra", "max_virtual_tools": max_virtual_tools},
-                                     {"h0": {"extruder": "extruder", "feed": "ace"},
-                                      "h1": {"extruder": "extruder1", "feed": "direct"}},
+                                     {"h0": {"extruder": "extruder"},
+                                      "h1": {"extruder": "extruder1"}},
                                      {"ace0": {"generation": "ace2", "usb_serial": "X"}})
     return StateStore(build_topology(heads, units), cfg.max_virtual_tools)
 
@@ -109,3 +138,45 @@ def test_a_persisted_assignment_above_max_virtual_tools_is_not_partially_restore
     # nothing from the document was restored, not even the parts that WOULD have fit
     assert s.default_map.assigned() == {} and s.topology.wiring == {} and s.identities == {}
     assert s.unit_names == {}
+
+
+def test_only_a_deliberate_unknown_is_saved_and_it_stays_deliberate():
+    """Codex review 2026-09-24: after a restart, a head with no saved entry must mean "never recorded",
+    so an unknown nobody declared is not written; one that was declared survives as declared."""
+    s = make_store()
+    heads = list(s.topology.heads)
+    s.loaded.mark_unknown(heads[0], interrupted=True)             # a change cut short: deliberate
+    doc = to_document(s.snapshot())
+    assert heads[0] in doc["loads"] and heads[1] not in doc["loads"]
+    fresh = make_store()
+    fresh.load_document(doc)
+    assert fresh.loaded.is_held_unknown(heads[0]) and not fresh.loaded.is_held_unknown(heads[1])
+
+
+def test_a_session_unknown_does_not_erase_the_saved_load_on_an_unrelated_write():
+    """Codex review 2026-09-24: a disconnect makes a head unknown for the SESSION only. A later,
+    unrelated write must keep saving the last verified record, or the restart would see the head as
+    never recorded and settle it from the sensor."""
+    s = make_store()
+    head = list(s.topology.heads)[0]
+    verified = HeadLoad.loaded(Destination(head, "ace0", 0), FilamentIdentity("PLA"), Evidence.TOOLHEAD_SENSOR)
+    s.loaded.set(head, verified)
+    s.loaded.mark_unknown(head)                                   # a disconnect: not a statement
+    doc = to_document(s.snapshot())                               # an unrelated edit writes the document
+    assert doc["loads"][head]["state"] == "loaded"
+    assert doc["loads"][head]["destination"] == {"head": head, "unit": "ace0", "slot": 0}
+    s.loaded.mark_unknown(head, interrupted=True)                 # a change cut short: THAT is saved
+    assert to_document(s.snapshot())["loads"][head]["state"] == "unknown"
+
+
+def test_continuity_unestablished_history_survives_a_restart():
+    """Track 1 review F3: the historical source of a contradicted load is an obligation, and a restart
+    (save, load, demote) must neither drop it nor turn the record into a never-recorded unknown."""
+    s = make_store()
+    d = Destination("h0", "ace0", 0)
+    s.loaded.mark_continuity_unestablished("h0", d, FilamentIdentity("PLA"))
+    fresh = make_store()
+    fresh.load_document(to_document(s.snapshot()))
+    load = fresh.loaded.get("h0")
+    assert load.state == "unknown" and load.evidence is Evidence.CONTINUITY_UNESTABLISHED
+    assert load.destination == d and fresh.loaded.is_held_unknown("h0")

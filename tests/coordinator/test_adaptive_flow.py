@@ -1,10 +1,17 @@
 """Production selection decision sequences with explicit observed primitive outcomes."""
 import pytest
+from openace.coordinator.typed_failure import OutcomeClass, TypedFailure
 from openace.model.topology import Destination
+
+
+def stalled_reason(text='ace0:0 retract: 5 consecutive no-progress moves; observed 0 / target 50 mm'):
+    """What `_adaptive_backoff` returns for a measured stall (track 1: typed, the text is free)."""
+    return TypedFailure({OutcomeClass.NO_PROGRESS}, text)
 
 
 def flow(rig, known=True):
     c = rig['coord']
+    c.operation_manager.ensure('swap', 'h0')   # a live operation owns the flow (track 1, I4)
     a, b = Destination('h0', 'ace0', 0), Destination('h0', 'ace0', 1)
     rig['printer'].set_sensor('h0', False)
     calls = []
@@ -139,9 +146,9 @@ def test_known_source_missing_from_candidates_refuses_before_probe(rig):
 def test_retries_track_each_slot_once_for_bounded_abort_work(rig):
     c = rig['coord']
     for _ in range(80):
-        c._track_slot('swap', 'ace0', 0)
-        c._track_slot('swap', 'ace0', 1)
-    assert c._op_slots['swap'] == [('ace0', 0), ('ace0', 1)]
+        c.operation_manager.track_slot('swap', 'ace0', 0)
+        c.operation_manager.track_slot('swap', 'ace0', 1)
+    assert c.operation_manager.slots('swap') == (('ace0', 0), ('ace0', 1))
 
 
 def test_discovery_follows_progressing_source_without_repeating_stalled_peer(rig):
@@ -232,21 +239,24 @@ def test_unknown_preclear_without_measured_travel_refuses_before_any_feed(rig, a
     assert c._adaptive_pending is None
 
 
-def test_unknown_preclear_at_retract_limit_is_already_clear(rig):
-    """Live 2026-09-19: green fully rolled back to its ACE park could not pre-clear 50 mm and the
-    swap refused before blue was even fed. No reverse travel there means already clear."""
+def test_unknown_preclear_source_that_does_not_move_pauses_naming_the_slot(rig):
+    """Track 1 / operator decision D3 (2026-10-02), catalogue L6. Live 2026-09-19 green, rolled back
+    to its ACE park, could not pre-clear 50 mm; it used to be assumed "at its retract limit" while the
+    next source moved through the same hub. It may be held IN the hub: the pre-clear ends and the
+    swap pauses naming the slot, with zero commands to any other source afterwards."""
     c,a,b,calls,probes,recipe=flow(rig, known=False)
     def backoff(d,op,serial,mm,**kw):
         calls.append(('back',d.slot,mm))
         if d.slot==0:
-            return dict(reason='ace0:0 retract: 5 consecutive no-progress moves; observed 0 / target 50 mm',
-                        actual_mm=0.0, commanded_mm=250, command_count=5)
+            return dict(reason=stalled_reason(), actual_mm=0.0, commanded_mm=250, command_count=5)
         return dict(reason='',actual_mm=48.0)
     c._adaptive_backoff=backoff
     probes[:]=[short()]*6
-    c._adaptive_arrive(b,None,recipe,[a,b],'swap')
-    assert calls[:2]==[('back',0,50),('back',1,50)]
-    assert any(e.get('note','').startswith('no reverse travel') for e in c.adaptive_status['attempts'])
+    why = c._adaptive_arrive(b,None,recipe,[a,b],'swap')
+    assert calls==[('back',0,50)]                 # nothing after it: not b's pre-clear, no probe
+    assert 'slot ace0:0 did not retract' in why and 'check the hub' in why
+    assert OutcomeClass.INSPECT in why.classes and OutcomeClass.NO_PROGRESS in why.classes
+    assert c.adaptive_status['state'] == 'preclear_stuck'
 
 
 def test_stalled_source_retreats_before_peer_advances(rig):
@@ -259,14 +269,89 @@ def test_stalled_source_retreats_before_peer_advances(rig):
     assert calls[4]==('probe',0)
 
 
-def test_known_saved_clearance_stall_does_not_enter_discovery_or_incremental_learning(rig):
+def test_known_saved_clearance_stall_pulls_the_occupant_further_before_each_retry(rig):
+    """Operator, 2026-09-26: a saved clearance can be short for this branch into the hub (live: pink
+    stopped 24 mm short and green hit it). The target retreats first (hub-jam rule), then the occupant
+    is pulled back 100 mm more, then the load is retried -- up to load_retries -- never discovery."""
     c,a,b,calls,probes,recipe=flow(rig)
     recipe.update(path_clear_mm=900,clearance_observed_mm=889)
     probes[:]=[short()]*5                        # one stall per attempt: 1 + load_retries (4)
     why=c._adaptive_arrive(b,a,recipe,[a,b],'swap')
-    assert 'saved hub clearance' in why and 'on 5 attempts' in why
-    assert calls==[('probe',1),('back',1,80)]*5
+    assert 'saved hub clearance and 4 longer retracts' in why
+    assert calls==[('probe',1),('back',1,80),('back',0,100)]*4 + [('probe',1),('back',1,80)]
     assert c._adaptive_pending is None
+
+
+def test_a_longer_retract_that_lets_the_target_through_is_recorded(rig):
+    c,a,b,calls,probes,recipe=flow(rig)
+    recipe.update(path_clear_mm=900,clearance_observed_mm=889)
+    probes[:]=[short(), arrived()]
+    assert not c._adaptive_arrive(b,a,recipe,[a,b],'swap')
+    assert calls==[('probe',1),('back',1,80),('back',0,100),('probe',1)]
+    assert c._adaptive_pending==(a,989)          # the saved 889 was short; 989 got the target through
+
+
+def test_an_overfeed_past_the_saved_clearance_pulls_the_occupant_further_and_retries(rig):
+    """Live 2026-09-26: green fed 1595 mm without the inlet tripping because pink sat in the hub; the
+    swap used to stop there. Now the target is pulled back, the occupant goes back 100 mm more, and
+    the load is retried; success records the longer total."""
+    c,a,b,calls,probes,recipe=flow(rig)
+    recipe.update(path_clear_mm=900,clearance_observed_mm=889)
+    long_miss={'reason':'','travel_mm':1500,'arrived':False,'contact':False}
+    overfeeds=[]
+    c._overfeed_retract=lambda d,op,serial,mm,frozen,**kw: overfeeds.append((d.slot,mm)) or \
+        {'reason':'','withdrawn_mm':mm,'remaining_mm':0.0,'command_count':1}
+    probes[:]=[long_miss, arrived()]
+    assert not c._adaptive_arrive(b,a,recipe,[a,b],'swap')
+    assert overfeeds==[(1,1500)]                  # the incoming filament comes back first
+    assert calls==[('probe',1),('back',0,100),('probe',1)]
+    assert c._adaptive_pending==(a,989)
+
+
+def test_an_incoming_filament_not_proven_out_of_the_hub_stops_before_the_occupant_moves(rig):
+    """Codex, 2026-09-26: a failed or partial withdrawal leaves the incoming filament in the shared
+    path; pulling the occupant then is the hub jam the rule exists to prevent."""
+    c,a,b,calls,probes,recipe=flow(rig)
+    recipe.update(path_clear_mm=900,clearance_observed_mm=889)
+    c._overfeed_retract=lambda d,op,serial,mm,frozen,**kw: {'reason':'','withdrawn_mm':1300.0,
+                                                       'remaining_mm':200.0,'command_count':3}
+    probes[:]=[{'reason':'','travel_mm':1500,'arrived':False,'contact':False}]
+    why=c._adaptive_arrive(b,a,recipe,[a,b],'swap')
+    assert 'without the h0 inlet tripping' in why and 'only 1300 mm came back' in why and 'may still be in the hub' in why
+    assert ('back',0,100) not in calls                   # the occupant never moved
+
+
+def test_a_short_contact_retreat_is_finished_before_the_occupant_moves(rig):
+    """MotionProgress may credit a retreat up to its tolerance short; the rest is pulled back first."""
+    c,a,b,calls,probes,recipe=flow(rig)
+    recipe.update(path_clear_mm=900,clearance_observed_mm=889)
+    probes[:]=[{'reason':'','travel_mm':400,'arrived':False,'contact':True}, arrived()]
+    original=c._adaptive_backoff
+    def backoff(d,op,serial,mm,frozen,require_clear=True,**kw):
+        out=original(d,op,serial,mm,frozen,require_clear=require_clear,**kw)
+        if d==b and mm==430:
+            out['actual_mm']=370.0                       # 30 mm short of the 400 it went forward
+        return out
+    c._adaptive_backoff=backoff
+    assert not c._adaptive_arrive(b,a,recipe,[a,b],'swap')
+    i=calls.index(('back',1,430))
+    assert calls[i+1]==('back',1,90)                     # back to 400 + 30 spring (60 short), plus 30 margin
+    assert calls[i+2]==('back',0,100)                    # only then the occupant
+
+
+def test_a_saved_clearance_is_never_lowered(rig):
+    """One clearance per head serves every branch into its hub, so it must cover the longest."""
+    c,a,b,calls,probes,recipe=flow(rig)
+    saved=[]
+    c.config.read_learned_path=lambda *args: 1130
+    c.config.save_learned_path=lambda src,mm,fp: saved.append(mm)
+    c.adaptive_status={'learned':None}
+    c._adaptive_pending=(a,1094)
+    c._adaptive_save_success()
+    assert saved==[]
+    c._adaptive_pending=(a,1190)
+    c._adaptive_save_success()
+    assert saved==[1190]
 
 
 def test_unknown_requested_source_arrival_skips_peer_discovery_and_rollback(rig):
@@ -310,7 +395,12 @@ def test_forward_inlet_reference_is_retained_only_for_its_session_and_route(rig)
     frozen=c._adaptive_freeze(b)
     assert c._adaptive_rollback_reference(b,frozen)==973
     assert c._adaptive_rollback_reference(b,dict(frozen,session=999))==50
-    c.config.adaptive_config_fingerprint='changed geometry'
+    # The former global config fingerprint included every head and unit, so changing h2 invalidated
+    # h0.  Route geometry is now explicit and head-scoped; mutate h0's capture geometry itself.
+    import dataclasses
+    caps = dict(rig['printer']._caps.heads)
+    caps['h0'] = dataclasses.replace(caps['h0'], capture_mm=caps['h0'].capture_mm + 1)
+    rig['printer']._caps = dataclasses.replace(rig['printer']._caps, heads=caps)
     assert c._adaptive_rollback_reference(b,frozen)==50
 
 
@@ -343,52 +433,34 @@ def _flow_with_inlet_present(rig, occupant_slot):
     return c, a, b, calls, probes, recipe
 
 
-def test_unknown_positions_with_inlet_present_identify_the_occupant_by_its_clear_edge(rig):
-    """Operator rule (2026-09-20): never halt on 'unknown attribution'. Retract each source 50 mm;
-    the one whose retract clears the inlet was in the head, and it rolls back like any occupant."""
+@pytest.mark.parametrize('occupant_slot', [0, 1, 99])
+def test_unknown_positions_with_inlet_present_pause_before_any_source_moves(rig, occupant_slot):
+    """Operator decision D3 (2026-10-03, "pause for now"; supersedes the 2026-09-20 identifying
+    pre-clear): whichever source occupies the head -- another candidate, the target itself, or none
+    of them -- nothing is retracted to guess. The flow refuses, naming the head and the operator's
+    CONFIRM / FORGET / manual-removal-then-RECOVER options."""
+    c, a, b, calls, probes, recipe = _flow_with_inlet_present(rig, occupant_slot=occupant_slot)
+    probes[:] = [arrived()]
+    why = c._adaptive_arrive(b, None, recipe, [a, b], 'swap')
+    assert 'head h0' in why and 'not attributed' in why, why
+    # Operator decision 2026-10-04: a head emptied by hand is settled by a plain RECOVER (sensor clear).
+    assert all(option in why for option in ('CONFIRM=1', 'FORGET=1', 'by hand and run OPENACE_RECOVER HEAD=h0;')), why
+    assert calls == []
+
+
+def test_unknown_positions_with_an_unreadable_inlet_pause_before_any_source_moves(rig):
+    """I5 with D3: an unreadable inlet is not a clear one; nothing is retracted to find out."""
     c, a, b, calls, probes, recipe = _flow_with_inlet_present(rig, occupant_slot=0)
-    probes[:] = [arrived()]
+    rig['printer']._sensors['h0'] = None
     why = c._adaptive_arrive(b, None, recipe, [a, b], 'swap')
-    assert not why, why
-    assert calls == [('back', 0, 50), ('back', 1, 50), ('back', 0, 900), ('probe', 1)]
-    assert any(e.get('note', '').startswith('inlet cleared') for e in c.adaptive_status['attempts'])
-
-
-def test_unknown_positions_with_the_target_itself_in_the_head_just_probes_it_back(rig):
-    c, a, b, calls, probes, recipe = _flow_with_inlet_present(rig, occupant_slot=1)
-    probes[:] = [arrived()]
-    why = c._adaptive_arrive(b, None, recipe, [a, b], 'swap')
-    assert not why, why
-    assert calls == [('back', 0, 50), ('back', 1, 50), ('probe', 1)]
-
-
-def test_unknown_positions_with_inlet_that_never_clears_refuses_after_every_source_retracted(rig):
-    c, a, b, calls, probes, recipe = _flow_with_inlet_present(rig, occupant_slot=99)
-    why = c._adaptive_arrive(b, None, recipe, [a, b], 'swap')
-    assert 'inlet still reads present' in why
-    assert calls == [('back', 0, 50), ('back', 1, 50)]
-
-
-def test_a_source_the_ace_cannot_move_while_the_inlet_stays_present_pauses_for_confirmation(rig):
-    """Codex review 2026-09-20: no ACE movement is not an attribution (spool drag, feeder jam, hub
-    obstruction and extruder grip look alike). Stop pulling and ask the operator to name it."""
-    c, a, b, calls, probes, recipe = flow(rig, known=False)
-    rig['printer'].set_sensor('h0', True)
-    def backoff(d, op, serial, mm, frozen, require_clear=True, **kwargs):
-        calls.append(('back', d.slot, mm))
-        if d.slot == 0:
-            return {'reason': 'ace0:0 retract: 5 consecutive no-progress moves; observed 0 / target 50 mm', 'actual_mm': 0.0}
-        return {'reason': '', 'actual_mm': mm}
-    c._adaptive_backoff = backoff
-    why = c._adaptive_arrive(b, None, recipe, [a, b], 'swap')
-    assert 'cannot be attributed' in why and 'CONFIRM=1' in why
-    assert calls == [('back', 0, 50)]           # nothing else moved
+    assert 'unreadable' in why and 'not attributed' in why, why
+    assert calls == []
     assert c.loaded.get('h0').state != 'loaded'
 
 
 def test_a_sensor_level_change_without_a_correlated_event_does_not_attribute(rig):
-    """Codex second pass 2026-09-20: attribution needs a fresh inlet CLEAR transition during that
-    source's retract; a level that merely reads clear afterwards attributes nothing."""
+    """Codex second pass 2026-09-20: a level that merely reads clear afterwards attributes nothing.
+    Since D3 ("pause for now") no retract is made to attribute at all: the flow refuses first."""
     c, a, b, calls, probes, recipe = flow(rig, known=False)
     rig['printer'].set_sensor('h0', True)
     def backoff(d, op, serial, mm, frozen, require_clear=True, **kwargs):
@@ -399,6 +471,6 @@ def test_a_sensor_level_change_without_a_correlated_event_does_not_attribute(rig
     c._adaptive_backoff = backoff
     probes[:] = [arrived()]
     why = c._adaptive_arrive(b, None, recipe, [a, b], 'swap')
-    assert not why, why
-    assert ('back', 0, 900) not in calls              # nothing was attributed, so no occupant rollback
+    assert 'not attributed' in why, why
+    assert calls == []                                # nothing retracted, so nothing to attribute
     assert not any(e.get('note', '').startswith('inlet cleared') for e in c.adaptive_status['attempts'])

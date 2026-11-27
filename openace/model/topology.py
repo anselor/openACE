@@ -1,4 +1,4 @@
-"""Physical topology: heads, ACE units, slots, and the wiring between them."""
+"""Physical heads/units and the routes declared by the persistent tool table."""
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -11,13 +11,10 @@ class TopologyError(Exception):
 class Head:
     id: str
     extruder: str          # Klipper extruder name, e.g. "extruder1"
-    feed: str              # "ace" | "direct"
     toolhead_sensor: Optional[str] = None
     physical_index: Optional[int] = None   # declared [openace_head] extruder_index; None = derived from the name
 
     def __post_init__(self):
-        if self.feed not in ("ace", "direct"):
-            raise TopologyError("head %s: feed must be 'ace' or 'direct'" % self.id)
         if self.physical_index is None and derived_extruder_index(self.extruder) is None:
             raise TopologyError("head %s: extruder %r does not follow the extruder/extruderN naming, so "
                                 "declare extruder_index in its [openace_head] section" % (self.id, self.extruder))
@@ -26,8 +23,11 @@ class Head:
         # The learned-clearance fingerprint hashes repr(topology.heads) (adaptive_flow), so the
         # historical dataclass format is kept byte-for-byte while `physical_index` is unset; a
         # declared index is real geometry and appears (and so legitimately changes the fingerprint).
-        text = "Head(id=%r, extruder=%r, feed=%r, toolhead_sensor=%r" % (self.id, self.extruder, self.feed,
-                                                                         self.toolhead_sensor)
+        # 2026-09-24: `feed` left this repr when it stopped being a property of the head at all (see
+        # Topology.feed). That is a ONE-TIME change to every learned clearance, which is the honest
+        # outcome: the fingerprint is meant to describe the route, and the route description changed.
+        text = "Head(id=%r, extruder=%r, toolhead_sensor=%r" % (self.id, self.extruder,
+                                                                self.toolhead_sensor)
         if self.physical_index is not None:
             text += ", physical_index=%r" % (self.physical_index,)
         return text + ")"
@@ -87,40 +87,61 @@ class Topology:
     heads: Dict[str, Head]
     units: Dict[str, Unit]
     # wiring[(unit_id, slot)] = head_id
-    wiring: Dict[Tuple[str, int], str] = field(default_factory=dict)
+    wiring: Dict[Tuple[str, int], str] = field(default_factory=dict, init=False)
+    _destinations: frozenset = field(default_factory=frozenset, init=False, repr=False)
 
-    def wire(self, head_id: str, unit_id: str, slots: Iterable[int]) -> None:
-        head = self._head(head_id)
-        unit = self._unit(unit_id)
-        if head.feed != "ace":
-            raise TopologyError("%s is a direct head and cannot be wired" % head_id)
-        slots = list(slots)
-        for s in slots:
-            if not 0 <= s < unit.slots:
-                raise TopologyError("slot %d out of range for unit %s" % (s, unit_id))
-            owner = self.wiring.get((unit_id, s))
-            if owner is not None and owner != head_id:
-                raise TopologyError("slot %s:%d already feeds %s" % (unit_id, s, owner))
-        # replace this head's slot set for this unit
-        for key in [k for k, h in self.wiring.items() if h == head_id and k[0] == unit_id]:
-            del self.wiring[key]
-        for s in slots:
-            self.wiring[(unit_id, s)] = head_id
+    def feed(self, head_id: str) -> str:
+        """How a head is fed, DERIVED from the wiring rather than declared.
 
-    def unwire(self, head_id: str, unit_id: Optional[str] = None) -> None:
+        Operator, 2026-09-24: "either the head has at least 1 slot assigned and is ACE fed or it's
+        external. There's no unassigned ACE as a concept. It makes no sense."
+
+        He was right, and the old model let the two disagree. A head declared ace-fed with nothing wired
+        to it produced NO destination at all -- it could not be selected or loaded, and nothing said why.
+        Deriving it removes the third state: wiring a slot is what makes a head ACE-fed, and unwiring its
+        last slot makes it external again, both at runtime with no restart.
+        """
         self._head(head_id)
-        for key in [k for k, h in self.wiring.items()
-                    if h == head_id and (unit_id is None or k[0] == unit_id)]:
-            del self.wiring[key]
+        return "ace" if any(h == head_id for h in self.wiring.values()) else "direct"
+
+    def validate_destination(self, d: Destination) -> None:
+        """Validate one tool destination without consulting an existing route table."""
+        self._head(d.head)
+        if d.is_direct:
+            if d.slot is not None:
+                raise TopologyError("direct destination %s has a slot without a unit" % d.head)
+            return
+        if d.slot is None or isinstance(d.slot, bool) or not isinstance(d.slot, int):
+            raise TopologyError("destination for head %s on unit %s needs an integer slot"
+                                % (d.head, d.unit))
+        unit = self._unit(d.unit)
+        if not 0 <= d.slot < unit.slots:
+            raise TopologyError("slot %d out of range for unit %s" % (d.slot, d.unit))
+
+    def rebuild_routes(self, destinations: Iterable[Destination]) -> None:
+        """Atomically derive the route index from the complete persistent tool table.
+
+        Several tools may alias one destination and several slots may merge into one head.  A
+        physical source may not fork to different heads.
+        """
+        routes = frozenset(destinations)
+        derived = {}  # type: Dict[Tuple[str, int], str]
+        for d in routes:
+            self.validate_destination(d)
+            if d.is_direct:
+                continue
+            key = (d.unit, d.slot)
+            owner = derived.get(key)
+            if owner is not None and owner != d.head:
+                raise TopologyError("slot %s:%d cannot feed both %s and %s"
+                                    % (d.unit, d.slot, owner, d.head))
+            derived[key] = d.head
+        self.wiring = derived
+        self._destinations = routes
 
     def destinations(self) -> List[Destination]:
-        out = []  # type: List[Destination]
-        for head in self.heads.values():
-            if head.feed == "direct":
-                out.append(Destination(head.id))
-        for (unit_id, slot), head_id in sorted(self.wiring.items()):
-            out.append(Destination(head_id, unit_id, slot))
-        return out
+        return sorted(self._destinations,
+                      key=lambda d: (d.head, d.unit is None, d.unit or "", -1 if d.slot is None else d.slot))
 
     def has_destination(self, d: Destination) -> bool:
         return d in self.destinations()

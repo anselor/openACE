@@ -106,9 +106,8 @@ class Publication:
         if host.publisher is None:
             return
         loads = host.store.loaded.all() if hasattr(host.store.loaded, "all") else {}
-        rows = project_lane_data(host.store.default_map, host.store.topology, host.store.identities,
-                                 unit_names=dict(getattr(host.store, "unit_names", {}) or {}),
-                                 presence=host._publication_presence(), loads=loads)
+        rows = project_lane_data(host.store.default_map, host.store.topology, host.identity_view(),
+                                 unit_names=dict(getattr(host.store, "unit_names", {}) or {}), loads=loads)
         # A monotonic publication sequence, not the config revision: presence and load changes republish
         # without any configuration edit, and an older in-flight result must not mark newer rows current.
         host._publish_seq += 1

@@ -12,11 +12,11 @@ from ..model.topology import Head, Topology, Unit
 # have no file system view, such as unit tests of the model itself).
 
 
-CAPTURE_STEP_DEFAULT_MM = 5
 CAPTURE_STEP_MAX_MM = 10
 
 
 from ..interfaces import defaults as D
+from ..interfaces.defaults import CAPTURE_STEP_DEFAULT_MM
 
 
 class ConfigError(Exception):
@@ -42,6 +42,9 @@ class OpenACEConfig:
     adaptive_backoff_mm: int = 20
     adaptive_clearance_mm: int = 3000
     adaptive_travel_mm: int = D.ADAPTIVE_TRAVEL_MM
+    load_attempts: int = 5
+    load_verify_fraction: float = 0.3
+    unload_attempts: int = 5
     standby_temp: float = 0.0
     ready_band_c: float = 2.0
     job_poll_interval: float = 2.0
@@ -80,7 +83,6 @@ class OpenACEConfig:
 class HeadConfig:
     id: str
     extruder: str
-    feed: str
     toolhead_sensor: Optional[str] = None
     nozzle: float = 0.4
     dock_sensor: Optional[str] = None      # ZR-Ultra `docked<n>`: selection evidence (R3)
@@ -222,6 +224,10 @@ def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: 
         adaptive_backoff_mm=_adaptive_budget("adaptive_backoff_mm", main.get("adaptive_backoff_mm", 20), 5, 50, True),
         adaptive_clearance_mm=_adaptive_budget("adaptive_clearance_mm", main.get("adaptive_clearance_mm", 3000), 100, 10000, True),
         adaptive_travel_mm=_adaptive_budget("adaptive_travel_mm", main.get("adaptive_travel_mm", D.ADAPTIVE_TRAVEL_MM), 100, 20000, True),
+        load_attempts=_adaptive_budget("load_attempts", main.get("load_attempts", 5), 1, 20, True),
+        load_verify_fraction=_fraction("openace", "load_verify_fraction",
+                                       main.get("load_verify_fraction", 0.3), 0.0, 1.0),
+        unload_attempts=_adaptive_budget("unload_attempts", main.get("unload_attempts", 5), 1, 20, True),
         standby_temp=float(main.get("standby_temp", 0.0)),
         ready_band_c=float(main.get("ready_band_c", 2.0)),
         job_poll_interval=float(main.get("job_poll_interval", 2.0)),
@@ -265,8 +271,13 @@ def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: 
         if "extruder" not in v:
             raise ConfigError("[openace_head %s] extruder is required" % hid)
         section = "openace_head %s" % hid
+        if v.get("feed") is not None:
+            # 2026-09-24: a head is ACE-fed when a slot is wired to it and external when none is, so
+            # there is nothing left for this to declare -- and when it disagreed with the wiring the head
+            # simply had no destination and nothing said why. Wire it instead: OPENACE_WIRE, at runtime.
+            raise ConfigError("[%s] feed no longer exists: a head is ACE-fed when a slot is wired to it "
+                              "(OPENACE_WIRE) and external when none is. Remove the option." % section)
         head_cfgs.append(HeadConfig(hid, v["extruder"],
-                                    _choice(section, "feed", v.get("feed", "ace"), ("ace", "direct")),
                                     v.get("toolhead_sensor") or None, float(v.get("nozzle", 0.4)),
                                     v.get("dock_sensor") or None,
                                     _whole_mm(section, "capture_mm", v.get("capture_mm", 0), 0, 10 ** 6),
@@ -321,7 +332,7 @@ def _check_physical_indices(head_cfgs):
 
 
 def build_topology(heads: List[HeadConfig], units: List[UnitConfig]) -> Topology:
-    return Topology({h.id: Head(h.id, h.extruder, h.feed, h.toolhead_sensor, h.extruder_index) for h in heads},
+    return Topology({h.id: Head(h.id, h.extruder, h.toolhead_sensor, h.extruder_index) for h in heads},
                     {u.id: Unit(u.id, u.generation,
                                 "usb_serial:%s" % u.usb_serial if u.usb_serial else "usb_path:%s" % u.usb_path,
                                 u.slots) for u in units})

@@ -15,6 +15,7 @@ from tests.binding.test_publisher import MemTransport
 from tests.emulator.ace1_device import Ace1Device
 from tests.emulator.ace2_device import Ace2Device
 from tests.emulator.pty_link import PtyLink
+from tests.klipper.tool_helpers import define_tools, heads_of
 from tests.klipper.fake_klippy import FakeCommandError, FakeFilamentSwitchSensor, FakeHall, make_printer
 from tests.klipper.loader import load_extra
 
@@ -90,14 +91,12 @@ own_tool_commands: false
 
 [openace_head h0]
 extruder: extruder
-feed: ace
 toolhead_sensor: filament_switch_sensor filament0
 dock_sensor: filament_switch_sensor docked0
 capture_mm: 10
 
 [openace_head h1]
 extruder: extruder1
-feed: ace
 toolhead_sensor: filament_switch_sensor filament1
 dock_sensor: filament_switch_sensor docked1
 capture_mm: 10
@@ -195,9 +194,11 @@ class Rig:
         return self.printer.lookup_object("gcode").run(line)
 
     def setup_map(self):
-        self.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0,1")
+        # 2026-09-24: a tool IS the route. Same tools the removed WIRE + MAP_DEFAULT pair produced:
+        # T0, T1 = h0 <- ace0:0, 1; T2 = h1 by hand.
+        define_tools(self.printer.lookup_object("gcode"), heads_of(self.obj),
+                     {"h0": [("ace0", 0), ("ace0", 1)]})
         self.run("OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=0 MATERIAL=PLA TEMP=210")
-        self.run("OPENACE_MAP_DEFAULT")
         self.obj.store.loaded.set("h0", HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
         # The toolhead sensor trips shortly after feeding starts, as it does on the machine.
         sensor = self.printer.lookup_object("filament_switch_sensor filament0")
@@ -458,7 +459,7 @@ def test_two_units_resolving_to_one_endpoint_refuse_both_at_startup(rig, monkeyp
                         lambda unit_id, binding, cands, generation=None: candidate)
 
     unit = r.obj.units["ace0"].unit
-    first, second = runtime.UnitRuntime(unit, None), runtime.UnitRuntime(unit, None)
+    first, second = runtime.UnitRuntime(unit, r.obj.bridge), runtime.UnitRuntime(unit, r.obj.bridge)
     claims = {}
     assert first.bind(claims) is candidate
     claims[candidate.device] = "ace0"
@@ -498,7 +499,7 @@ def test_accept_is_refused_while_a_job_or_an_operation_is_live(rig):
         r.run("OPENACE_UNIT_ACCEPT UNIT=ace0")
     assert "in progress" in str(excinfo.value)
     r.obj.operation = None
-    r.obj.coordinator.stop_pending["ace0"] = True
+    r.obj.coordinator._mark_stop_pending("ace0")
     with pytest.raises(FakeCommandError) as excinfo:
         r.run("OPENACE_UNIT_ACCEPT UNIT=ace0")
     assert "unresolved stop" in str(excinfo.value)
@@ -513,7 +514,7 @@ def test_recover_reconciles_and_needs_a_destination_to_confirm(rig):
     r = rig()
     r.setup_map()
     r.obj.store.loaded.set("h0", HeadLoad.unknown())
-    r.obj.coordinator.stop_pending["ace0"] = True
+    r.obj.coordinator._mark_stop_pending("ace0")
     with pytest.raises(FakeCommandError) as excinfo:
         r.run("OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0")        # SLOT missing
     assert "SLOT" in str(excinfo.value)
@@ -564,8 +565,8 @@ def test_an_external_abort_reaches_a_change_that_holds_the_gcode_mutex(rig):
     assert "failed at" in str(excinfo.value)
     # The flag clears when the aborted operation reaches its terminal state (R37), so that the abort's
     # own stop confirmation -- and any later recovery -- can still wait for evidence.
-    assert r.obj.coordinator.abort_requested == ""
-    assert r.obj.coordinator._aborting_ops == set()
+    assert r.obj.coordinator.operation_manager.abort_reason() == ""
+    assert r.obj.coordinator.operation_manager.aborting_operations() == ()
     assert r.obj.store.loaded.get("h0").state == "unknown"
     assert r.printer.lookup_object("gcode_macro _OPENACE_ZRU_PURGE").calls == []
     assert r.printer.lookup_object("gcode_macro WIPE_NOZZLE").calls == []
@@ -631,10 +632,10 @@ def test_an_abort_invalidates_motion_that_was_queued_but_not_yet_written(rig):
     driver = r.obj.units["ace0"].driver
     cancelled = []
     driver.cancel_pending = lambda op_id: (cancelled.append(op_id), 0)[1]
-    coordinator._track_slot("op-under-test", "ace0", 0)
+    coordinator.operation_manager.track_slot("op-under-test", "ace0", 0)
     r.printer.lookup_object("webhooks").call("openace/abort", {"reason": "stop now"})
     assert cancelled == ["op-under-test"]
-    assert coordinator.abort_requested == "stop now"
+    assert coordinator.operation_manager.abort_reason() == "stop now"
 
 
 # ------------------------------------------------- round-4 rulings (R36, R39, R43)
@@ -668,11 +669,28 @@ def test_status_says_what_is_wrong_and_what_to_do_about_it(rig):
     assert "firmware UID changed" in r.obj.get_status(0.0)["devices"]["units"]["ace0"]["action"]
 
     r.obj.units["ace0"].replaced_reason = ""
-    r.obj.units["ace0"].session.ids._next = 0xFFFE
-    exhausted = r.obj.get_status(0.0)["devices"]["units"]["ace0"]
-    assert exhausted["id_space"] == "exhausted" and "Restart Klipper" in exhausted["action"]
+    session = r.obj.units["ace0"].session
+    session.ids._next = 0xFFFE
+    assert r.obj.get_status(0.0)["devices"]["units"]["ace0"]["id_space"] == "ok"
 
-    r.obj.units["ace0"].session.ids._next = 0
+    from openace.transport.session import IdAllocator
+    original = session.ids
+    try:
+        session.ids = IdAllocator("ace0", max_id=5, stop_reserve=2,
+                                  now=r.printer.get_reactor().monotonic)
+        for _ in range(3):
+            assert session.ids.allocate(owner=object()) is not None
+        unavailable = r.obj.get_status(0.0)["devices"]["units"]["ace0"]
+        assert unavailable["id_space"] == "unavailable"
+        assert "Restart Klipper" not in unavailable["action"]
+        assert "temporarily" in unavailable["action"]
+        assert unavailable["id_pool"]["ordinary_available"] == 0
+        assert unavailable["id_pool"]["stop_reserve_available"] == 2
+        import json
+        json.dumps(unavailable)
+    finally:
+        session.ids = original
+
     r.obj.units["ace0"].status = "failed"
     r.obj.units["ace0"].error = "the cable was unplugged"
     disconnected = r.obj.get_status(0.0)["devices"]["units"]["ace0"]
@@ -749,8 +767,12 @@ def test_a_stop_is_tracked_by_its_submission_handle_not_its_request_id(rig):
     assert session.delivery_state(handle) == "written"            # asked by the handle it was given
     assert len(attempted) >= 2 and attempted[0] != attempted[1]   # the id really was reallocated
 
+    # The unit tracks the stop by that same handle (the unit contract's stop_status)...
+    assert driver.stop_status(0, "op-1:stop").detail["immediate_handle"] == handle
     r.obj._await_shutdown_delivery([("ace0", 0, session, result)], "klippy:shutdown")
-    assert r.obj.shutdown_stop_delivery["ace0"]["op-1:stop"] == "written"
+    # ...and reports ONE delivery per stop, covering every write its strategy intends. This ACE2 stop was
+    # never acknowledged, so its follow-up never went out: the delivery is incomplete, not "written".
+    assert r.obj.shutdown_stop_delivery["ace0"] == {"op-1:stop": "timed out"}
 
 
 def test_a_failed_delivery_is_never_downgraded_to_timed_out(rig):
@@ -768,8 +790,8 @@ def test_a_failed_delivery_is_never_downgraded_to_timed_out(rig):
     assert result.ok
     handle = driver.stop_request_ids["op-1:stop"]
     with session._lock:
-        session._written.discard(handle)
-        session._failed.add(handle)
+        session._delivery.records.pop(handle, None)
+        session._delivery.failed(handle)
     r.obj.config.shutdown_stop_deadline = 0.0
     r.obj._await_shutdown_delivery([("ace0", 0, session, result)], "klippy:shutdown")
     assert r.obj.shutdown_stop_delivery["ace0"]["op-1:stop"] == "failed"
@@ -803,12 +825,25 @@ def test_a_unit_can_be_selected_through_after_its_replacement_is_accepted(rig):
     before = r.obj.units["ace0"].driver
     unit = _accept_a_replacement(r)
     assert unit.driver is not before                      # the reopen really did build a new one
-    assert r.obj.coordinator.units["ace0"] is unit.driver
+    assert r.obj.coordinator.units["ace0"] is unit.view
+    assert unit.view.driver is unit.driver
     r.setup_map()
     r.obj.store.loaded.set("h0", HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
     r.run("OPENACE_SELECT TOOL=0")                        # refused outright before the fix
     load = r.obj.store.loaded.get("h0")
     assert load.state == "loaded" and load.destination == Destination("h0", "ace0", 0)
+
+
+def test_initial_and_reopened_drivers_reach_the_coordinator_only_through_overlay(rig):
+    r = rig()
+    runtime = r.obj.units["ace0"]
+    assert r.obj.coordinator.units["ace0"] is runtime.view
+    assert runtime.view.driver is runtime.driver
+    old_view = runtime.view
+    _accept_a_replacement(r)
+    assert runtime.view is not old_view
+    assert r.obj.coordinator.units["ace0"] is runtime.view
+    assert runtime.view.driver is runtime.driver
 
 
 def test_the_id_allocator_survives_the_reopen_an_accept_performs(rig):
@@ -843,21 +878,22 @@ def test_d7_configured_identity_is_live_and_independent_of_rfid(rig):
     r = rig()
     r.device.set_filament_state(0, 1)
     driver = r.obj.units["ace0"].driver
+    view = r.obj.units["ace0"].view
     assert r.wait(lambda: driver.snapshot().slots[0].filament_state == 1)
     assert not driver.snapshot().slots[0].has_identity
     r.setup_map()
-    entry = driver.snapshot().slots[0]
+    entry = view.snapshot().slots[0]
     assert entry.present is True and entry.has_identity and not entry.firmware_identified
     assert entry.identity.material == "PLA"
     r.run("OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=0 MATERIAL=PLA+ TEMP=220")
-    assert driver.snapshot().slots[0].identity.material == "PLA+"
+    assert view.snapshot().slots[0].identity.material == "PLA+"
     status = r.obj.get_status(0)["devices"]["units"]["ace0"]["slots"][0]
     assert status["present"] is True and status["has_identity"] is True
     assert status["firmware_identified"] is False and status["filament_state"] == 1
     # An unrecognized status is not an instruction to delete persisted material settings.
     r.device.set_filament_state(0, 7)
     assert r.wait(lambda: driver.snapshot().slots[0].present is None)
-    assert driver.snapshot().slots[0].has_identity
+    assert view.snapshot().slots[0].has_identity
     assert r.obj.store.identities["ace0:0"].material == "PLA+"
 
 
@@ -867,39 +903,26 @@ def test_d7_omitted_empty_observation_preserves_configured_identity(rig):
     r.device.remove(0)
     r.device.set_filament_state(0, None)
     driver = r.obj.units['ace0'].driver
+    view = r.obj.units['ace0'].view
     assert r.wait(lambda: driver.snapshot().slots[0].present is False)
-    entry = driver.snapshot().slots[0]
+    entry = view.snapshot().slots[0]
     assert entry.filament_state == 0 and entry.has_identity
     assert r.obj.store.identities['ace0:0'].material == 'PLA'
     assert driver.slot_report()[0]['filament'] == 'empty'
 
 
-def test_lane_data_presence_follows_the_ace_slot_without_a_config_change(rig):
-    """2026-09-22 (Orca interop): a spool removed or inserted republishes `present`; no config revision moves."""
+def test_lane_data_follows_a_spool_change_without_a_config_change(rig):
+    """2026-09-24: `present` is no longer published (a slot that empties outside a print loses its
+    identity, and the blank row says so). The row still republishes on a slot event with no config edit."""
     r = rig()
     r.setup_map()
     transport = r.module.OpenACE._make_transport(None)
-    r.wait(lambda: transport.ns["lane_data"].get("openace_tool_0", {}).get("present") is True)
+    r.wait(lambda: transport.ns["lane_data"].get("openace_tool_0", {}).get("material") == "PLA")
+    assert "present" not in transport.ns["lane_data"]["openace_tool_0"]
     revision = r.obj.store.config_revision
     r.device.remove(0)
-    r.wait(lambda: transport.ns["lane_data"]["openace_tool_0"]["present"] is False)
-    r.device.insert(0, material="PLA")
-    r.wait(lambda: transport.ns["lane_data"]["openace_tool_0"]["present"] is True)
-    assert r.obj.store.config_revision == revision
+    r.wait(lambda: transport.ns["lane_data"]["openace_tool_0"]["material"] == "")
     assert transport.ns["lane_data"]["openace_tool_0"]["unit"] == "ace0"
-
-
-def test_lane_data_presence_unknown_is_published_not_left_stale(rig):
-    """Codex (2026-09-22): an unreadable slot word makes `present` None in lane_data, not a stale True."""
-    r = rig()
-    r.setup_map()
-    transport = r.module.OpenACE._make_transport(None)
-    r.wait(lambda: transport.ns["lane_data"].get("openace_tool_0", {}).get("present") is True)
-    r.device.set_filament_state(0, 99)
-    r.wait(lambda: transport.ns["lane_data"]["openace_tool_0"]["present"] is None)
-    assert r.obj.store.identities.get("ace0:0") is not None            # unknown presence is not a removal
-    r.device.set_filament_state(0, 1)
-    r.wait(lambda: transport.ns["lane_data"]["openace_tool_0"]["present"] is True)
 
 
 def test_a_unit_coming_up_republishes_lane_data_from_its_snapshot(rig):
@@ -908,9 +931,291 @@ def test_a_unit_coming_up_republishes_lane_data_from_its_snapshot(rig):
     r = rig()
     r.setup_map()
     transport = r.module.OpenACE._make_transport(None)
-    r.wait(lambda: transport.ns["lane_data"].get("openace_tool_0", {}).get("present") is True)
-    transport.ns["lane_data"]["openace_tool_0"]["present"] = None      # a stale row, as after a boot
+    r.wait(lambda: "openace_tool_0" in transport.ns["lane_data"])
+    transport.ns["lane_data"]["openace_tool_0"]["material"] = "stale"  # a stale row, as after a boot
     seq = r.obj._publish_seq
     r.obj._unit_ready("ace0", True, "")
     assert r.obj._publish_seq == seq + 1
-    r.wait(lambda: transport.ns["lane_data"]["openace_tool_0"]["present"] is True)
+    r.wait(lambda: transport.ns["lane_data"]["openace_tool_0"]["material"] == "PLA")
+
+
+def _hand_loaded_h0(r):
+    r.setup_map()
+    r.run("OPENACE_MAP_TOOL TOOL=5 HEAD=h0")
+    r.obj.store.loaded.set("h0", HeadLoad.loaded(Destination("h0", None, None), FilamentIdentity(),
+                                                 Evidence.TOOLHEAD_SENSOR))
+    r.printer.lookup_object("filament_switch_sensor filament0").set(False)     # somebody pulled it
+
+
+def test_a_hand_loaded_head_is_cleared_by_recover_once_the_sensor_agrees(rig):
+    """Operator, 2026-09-24: a hand-loaded head is out of swaps until it is emptied. openACE cannot pull
+    hand-loaded filament, so unload refuses and says what to do; RECOVER is what reads the sensor and
+    puts the head back into service."""
+    r = rig()
+    _hand_loaded_h0(r)
+    with pytest.raises(FakeCommandError, match="pull it out, then run OPENACE_RECOVER HEAD=h0"):
+        r.run("OPENACE_SELECT TOOL=0")
+    with pytest.raises(FakeCommandError, match="loaded by hand, which openACE cannot unload"):
+        r.run("OPENACE_UNLOAD HEAD=h0")
+    assert r.obj.get_status(0.0)["blocked_tools"]
+    r.run("OPENACE_RECOVER HEAD=h0")
+    assert r.obj.store.loaded.get("h0").state == "empty"
+    assert r.obj.get_status(0.0)["blocked_tools"] == {}
+
+
+def test_empty_confirms_a_head_by_hand_but_never_over_a_sensor_that_sees_filament(rig):
+    """Codex review 2026-09-24: a head with no sensor had no way back from a hand load -- recovery kept
+    the verified record and FORGET left it unknown, which selection still refuses. EMPTY=1 is the
+    operator's word; a sensor that reads filament still wins."""
+    r = rig()
+    _hand_loaded_h0(r)
+    sensor = r.printer.lookup_object("filament_switch_sensor filament0")
+    sensor.set(True)                                         # not pulled yet
+    with pytest.raises(FakeCommandError, match="the sensor still sees filament"):
+        r.run("OPENACE_RECOVER HEAD=h0 EMPTY=1")
+    assert r.obj.store.loaded.get("h0").state == "loaded"
+    with pytest.raises(FakeCommandError, match="EMPTY requires literal EMPTY=1 and HEAD only"):
+        r.run("OPENACE_RECOVER HEAD=h0 EMPTY=1 UNIT=ace0")
+    sensor.set(False)
+    r.run("OPENACE_RECOVER HEAD=h0 EMPTY=1")
+    load = r.obj.store.loaded.get("h0")
+    assert load.state == "empty" and load.evidence == Evidence.USER_CONFIRMED
+    assert r.obj.get_status(0.0)["blocked_tools"] == {}
+
+
+def test_empty_only_clears_a_hand_load_and_recovery_modes_are_exclusive(rig):
+    """Codex review 2026-09-24: EMPTY=1 must not erase an ACE load (openACE can unload that itself, and
+    forgetting it would let a second source feed an occupied head), and one RECOVER call is one mode."""
+    r = rig()
+    r.setup_map()
+    r.obj.store.loaded.set("h0", HeadLoad.loaded(Destination("h0", "ace0", 0), FilamentIdentity(),
+                                                 Evidence.TOOLHEAD_SENSOR))
+    r.printer.lookup_object("filament_switch_sensor filament0").set(False)
+    with pytest.raises(FakeCommandError, match="does not hold hand-loaded filament"):
+        r.run("OPENACE_RECOVER HEAD=h0 EMPTY=1")
+    assert r.obj.store.loaded.get("h0").destination == Destination("h0", "ace0", 0)
+    with pytest.raises(FakeCommandError, match="one of FORGET=1, EMPTY=1 at a time"):
+        r.run("OPENACE_RECOVER HEAD=h0 FORGET=1 EMPTY=1")
+
+
+def test_empty_refuses_when_a_presence_sensor_cannot_be_read(rig):
+    r = rig()
+    _hand_loaded_h0(r)
+    r.obj.coordinator._presence = lambda head, caps: None          # sensor configured, reading unavailable
+    with pytest.raises(FakeCommandError, match="its sensor cannot be read"):
+        r.run("OPENACE_RECOVER HEAD=h0 EMPTY=1")
+    assert r.obj.store.loaded.get("h0").state == "loaded"
+
+
+def _head(st, head):
+    return [h for h in st["heads"] if h["id"] == head][0]
+
+
+def test_an_unrecorded_head_is_settled_from_its_sensor_after_start(rig):
+    """Operator, 2026-09-24: "we should be able to read from the sensor whether it is loaded and unknown
+    vs empty". A head with no record and a clear, qualified sensor is recorded empty shortly after start;
+    one whose sensor sees filament stays unknown -- a sensor proves filament, never whose -- and status
+    says which of the two it is."""
+    r = rig()
+    sensor = r.printer.lookup_object("filament_switch_sensor filament0")
+    r.obj.store.loaded.set("h0", HeadLoad.unknown())
+    sensor.set(True)
+    assert _head(r.obj.get_status(0.0), "h0")["sensor"] is True
+    assert _head(r.obj.get_status(0.0), "h0")["contents"] == "present_unknown_source"
+    r.obj._settle_unrecorded_heads(0.0)
+    assert r.obj.store.loaded.get("h0").state == "unknown"          # filament there: not guessed at
+    sensor.set(False)
+    assert _head(r.obj.get_status(0.0), "h0")["contents"] == "empty_unrecorded"
+    r.obj._settle_unrecorded_heads(0.0)
+    load = r.obj.store.loaded.get("h0")
+    assert load.state == "empty" and load.evidence == Evidence.TOOLHEAD_SENSOR
+    assert _head(r.obj.get_status(0.0), "h0")["contents"] == "empty"
+
+
+def test_the_startup_settle_leaves_recorded_heads_and_running_jobs_alone(rig):
+    r = rig()
+    r.setup_map()
+    sensor = r.printer.lookup_object("filament_switch_sensor filament0")
+    persisted = HeadLoad.loaded(Destination("h0", "ace0", 0), FilamentIdentity(), Evidence.PERSISTED)
+    r.obj.store.loaded.set("h0", persisted)
+    sensor.set(False)
+    r.obj._settle_unrecorded_heads(0.0)
+    assert r.obj.store.loaded.get("h0") == persisted                # a record is recovery's to judge
+    r.obj.store.loaded.set("h0", HeadLoad.unknown())
+    r.obj.job_active = True
+    try:
+        r.obj._settle_unrecorded_heads(0.0)
+    finally:
+        r.obj.job_active = False
+    assert r.obj.store.loaded.get("h0").state == "unknown"
+
+
+def test_the_settle_is_scheduled_after_start(rig):
+    r = rig()
+    timers = [t for _w, _n, t in r.printer.get_reactor()._timers]
+    assert any(t["cb"] == r.obj._settle_unrecorded_heads for t in timers)
+
+
+def test_the_settle_never_erases_a_deliberate_unknown(rig):
+    """Codex review 2026-09-24: an unknown left by an interrupted change or by FORGET is a statement --
+    filament may sit past the switch -- and only RECOVER, asked for by a person, may judge it."""
+    r = rig()
+    r.setup_map()
+    r.printer.lookup_object("filament_switch_sensor filament0").set(False)
+    r.obj.store.loaded.mark_unknown("h0", interrupted=True)
+    r.obj._settle_unrecorded_heads(0.0)
+    assert r.obj.store.loaded.get("h0").state == "unknown"
+    r.obj.store.loaded.set("h0", HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
+    r.run("OPENACE_RECOVER HEAD=h0 FORGET=1")
+    r.obj._settle_unrecorded_heads(0.0)
+    assert r.obj.store.loaded.get("h0").state == "unknown"
+
+
+def test_the_settle_waits_for_a_running_command(rig):
+    r = rig()
+    r.obj.store.loaded.set("h0", HeadLoad.unknown())
+    r.printer.lookup_object("filament_switch_sensor filament0").set(False)
+    r.obj.operation = "select T0"
+    try:
+        assert r.obj._settle_unrecorded_heads(100.0) == 100.0 + r.module.SETTLE_HEADS_S   # tries again
+    finally:
+        r.obj.operation = None
+    assert r.obj.store.loaded.get("h0").state == "unknown"
+
+
+def test_recover_clears_a_latched_ace_error_that_a_stop_cannot(rig):
+    """Live 2026-09-26: slot 2 latched `assist_error`. A stop does not clear an ACE 2 error, so recovery
+    could never confirm the stop and only a power cycle got out. Recovery now starts the smallest new
+    operation on the slot -- a 1 mm retract, which the firmware admits from any error and which
+    overwrites it -- then confirms a fresh stop as usual."""
+    r = rig()
+    r.setup_map()
+    r.device.latch_error(0)
+    driver = r.obj.units['ace0'].driver
+    assert r.wait(lambda: driver.snapshot().slots[0].motion == "error")
+    r.obj.coordinator._mark_stop_pending('ace0')             # what the failed unload left behind
+    before = len(r.device.moves)
+    r.run("OPENACE_RECOVER")
+    assert r.device.slots[0].state == "ready"
+    rollbacks = [m for m in r.device.moves[before:] if m[0] == 0]
+    assert rollbacks and rollbacks[0][1] == 1                  # one 1 mm move, on that slot
+    assert not r.obj.coordinator.stop_pending.get('ace0')
+
+
+def test_clear_error_is_refused_for_a_slot_the_unit_does_not_report_in_error(rig):
+    r = rig()
+    driver = r.obj.units['ace0'].driver
+    before = len(r.device.moves)
+    out = driver.recover_error(1, "probe:clear")
+    assert not out.ok and "not in an error state" in out.reason
+    assert len(r.device.moves) == before                       # nothing was sent
+
+
+def test_recover_supersedes_the_stale_stop_record_left_by_the_failed_stop(rig):
+    """The live case: the stop sent before the unload left a driver stop record that can never resolve
+    while the slot is in error. The clear replaces it; a fresh stop then confirms."""
+    r = rig()
+    r.setup_map()
+    r.device.latch_error(0)
+    driver = r.obj.units['ace0'].driver
+    assert r.wait(lambda: driver.snapshot().slots[0].motion == "error")
+    assert driver.stop(0, "unload-1:assist_off_before_unload").ok
+    stale = driver._stops[0]
+    barrier, stale.stop_barrier = stale.stop_barrier, -1       # acknowledgement not in yet (-1, as the driver keeps it)
+    before = len(r.device.moves)
+    out = driver.recover_error(0, "probe:too_early")
+    assert not out.ok and "not been acknowledged" in out.reason
+    assert len(r.device.moves) == before                       # no retract while the stop is in flight
+    stale.stop_barrier = barrier
+    assert r.wait(lambda: driver._stops.get(0) is not None and driver._stops[0].stop_barrier >= 0)
+    assert 0 in driver._stops                                  # acknowledged, unresolvable while in error
+    r.obj.coordinator._mark_stop_pending('ace0')
+    r.run("OPENACE_RECOVER")
+    assert r.device.slots[0].state == "ready" and 0 not in driver._stops
+    assert not r.obj.coordinator.stop_pending.get('ace0')
+
+
+def test_a_motor_error_is_not_driven_and_no_stop_is_sent_into_it(rig):
+    """Codex, 2026-09-26: motor_error means the motor could not make progress; driving it again could
+    make a mechanical fault worse. Recovery leaves it for the operator and does NOT send another stop,
+    which could only recreate the deadlock."""
+    r = rig()
+    r.setup_map()
+    r.device.latch_error(0, "motor_error")
+    driver = r.obj.units['ace0'].driver
+    assert r.wait(lambda: driver.snapshot().slots[0].motion == "error")
+    r.obj.coordinator._mark_stop_pending('ace0')
+    moves, stops = len(r.device.moves), len(r.device.stop_times)
+    with pytest.raises(FakeCommandError, match="power-cycle"):
+        r.run("OPENACE_RECOVER")
+    assert len(r.device.moves) == moves and len(r.device.stop_times) == stops
+    assert r.obj.coordinator.stop_pending.get('ace0')
+
+
+def test_clear_error_waits_for_unexplained_motion_elsewhere_on_the_unit(rig):
+    r = rig()
+    r.device.latch_error(0)
+    driver = r.obj.units['ace0'].driver
+    assert r.wait(lambda: driver.snapshot().slots[0].motion == "error")
+    driver._unexpected_motion.add(1)
+    try:
+        out = driver.recover_error(0, "probe:clear")
+    finally:
+        driver._unexpected_motion.discard(1)
+    assert not out.ok and "unexplained motion" in out.reason
+
+
+def test_an_ace1_never_uses_the_error_clearing_retract(rig):
+    """Clearing an error with a retract is ACE 2 firmware behaviour (V1.1.31); an ACE 1 recovers with
+    plain stops. How an ACE 1 leaves a LATCHED error is unverified -- no unit has been available -- so
+    this checks only that the ACE 2 remedy is never applied to it, not that ACE 1 errors clear."""
+    r = rig(generation="ace")
+    driver = r.obj.units['ace0'].driver
+    assert driver.recover_error(0, "probe:unsupported").reason == "unsupported"
+    r.obj.coordinator._mark_stop_pending('ace0')
+    before = len(r.device.moves) if hasattr(r.device, "moves") else 0
+    r.run("OPENACE_RECOVER")
+    assert not r.obj.coordinator.stop_pending.get('ace0')
+    if hasattr(r.device, "moves"):
+        assert len(r.device.moves) == before                  # no retract was used to recover
+
+
+def test_the_assist_hook_stops_the_tip_shaping_when_it_cannot_arm(rig):
+    """WM+ review, 2026-09-27: an unassisted pull buckles the filament; a failed arm must stop the
+    macro so the unload fails safely, not continue."""
+    r = rig()
+    c = r.obj.coordinator
+    c._unload_in_progress = (Destination("h0", "ace0", 0), "unload-x")
+    c.rollback_assist_on = lambda: "rollback assist could not be armed: unit busy"
+    try:
+        with pytest.raises(FakeCommandError, match="rather than pulling unassisted"):
+            r.run("_OPENACE_ROLLBACK_ASSIST_ON")
+    finally:
+        c._unload_in_progress = None
+
+
+def test_the_assist_hook_is_silent_outside_an_openace_unload(rig):
+    r = rig()
+    r.obj.coordinator._unload_in_progress = None
+    r.run("_OPENACE_ROLLBACK_ASSIST_ON")                 # no error: the vendor's own unload is untouched
+
+
+def test_a_confirmed_stop_survives_an_unacknowledged_stop_to_an_idle_slot(rig):
+    """Live 2026-09-28: `select-52:capture:2:ace:stop` went to a slot that had finished, was written,
+    and never acknowledged; the print paused. Through the coordinator's own confirmation (Codex): the
+    driver sends the follow-up and samples idle, and the coordinator waits for THAT stop instead of
+    replacing it -- the stop is confirmed, nothing is left pending."""
+    r = rig()
+    c = r.obj.coordinator
+    unit = c.units['ace0']
+    r.device.silent_stops = 1
+    ok = {}
+    def run():
+        ok['v'] = c._confirmed_stop(unit, 0, "probe:capture:0:ace:stop")
+    run()
+    assert ok['v'] is True
+    assert not c.stop_pending.get('ace0')
+    assert len(r.device.stop_times) >= 2                       # the unanswered stop and its follow-up
+    diag = unit.driver.motion_diagnostics()['0']['stop'] if hasattr(unit, 'driver') else \
+        r.obj.units['ace0'].driver.motion_diagnostics()['0']['stop']
+    assert diag.get('immediate_ack_failed') == 'timeout', diag

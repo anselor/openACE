@@ -1,5 +1,5 @@
 from openace.interfaces.types import Event, EventKind
-from openace.coordinator.scheduler import Scheduler
+from openace.coordinator.scheduler import Scheduler, WaitPurpose
 from tests.emulator.clock import FakeClock
 
 
@@ -39,6 +39,17 @@ def test_cancel_all():
     assert w.result == "cancelled"
     s.deliver(ev(EventKind.MOTION_DONE, op_id="op1"))
     assert w.event is None
+
+
+def test_waiter_keeps_correlation_operation_and_purpose_separate():
+    clock = FakeClock()
+    scheduler = Scheduler(clock)
+    waiter = scheduler.wait_for(lambda _e: False, 3, "select-1:stop", "select-1",
+                                WaitPurpose.STOP)
+    assert waiter.correlation_id == "select-1:stop"
+    assert waiter.operation_id == "select-1"
+    assert waiter.op_id == "select-1:stop"
+    assert waiter.purpose == WaitPurpose.STOP
 
 
 def test_cancelled_waiters_do_not_leak_past_their_deadline():

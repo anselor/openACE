@@ -1,3 +1,4 @@
+from openace.model.topology import Destination
 """Learned hub clearances are fingerprinted observations keyed by HEAD, never authoritative wiring.
 
 Operator (2026-09-20): keyed to the head, not the slot, so a spool change or an identity edit
@@ -12,8 +13,10 @@ from tests.binding.test_state_store import make_store
 
 
 def wired():
+    # 2026-09-24: a tool IS the route. Both slots reach h0, declared by the tools that use them.
     store = make_store()
-    store.topology.wire('h0', 'ace0', [0, 1])
+    store.default_map.assign(0, Destination('h0', 'ace0', 0), store.topology)
+    store.default_map.assign(1, Destination('h0', 'ace0', 1), store.topology)
     return store
 
 
@@ -25,7 +28,8 @@ def cache(store, head='h0', clearance=125, fingerprint='fp-1'):
 
 
 def test_old_document_loads_with_optional_empty_cache():
-    state = RuntimeState(wiring={('ace0', 0): 'h0'})
+    # The route comes from a TOOL now; wiring alone is dropped as meaningless (see test_state_store).
+    state = RuntimeState(wiring={('ace0', 0): 'h0'}, default_map={0: Destination('h0', 'ace0', 0)})
     doc = to_document(state)
     doc.pop('learned_paths')
     restored = from_document(doc)
@@ -124,6 +128,10 @@ def test_edit_that_removes_the_head_drops_its_entry():
     store = wired()
     cache(store)
     topology, default_map, identities, unit_names, layout = store.copies()
+    # A tool IS the route, so removing a head means removing the tools that name it as well.
+    for tool, d in list(default_map.assigned().items()):
+        if d.head == 'h0':
+            default_map.unassign(tool, topology)
     topology.heads.pop('h0')
     store.apply(topology, default_map, identities, unit_names, layout, revision=1)
     assert store.learned_paths == {}

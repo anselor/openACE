@@ -15,7 +15,7 @@ def test_early_stop_is_immediate_but_waits_for_guarded_followup(rig, race):
     r.device.insert(0)
     setattr(r.device, race, .20)
     assert r.open().ok
-    assert r.driver.assist(0, True, 'trial:start', direction='rollback').ok
+    assert r.driver.assist(0, True, 'trial:start', direction='rollback', purpose="regulated_pull").ok
     assert r.run(lambda: r.kinds(EventKind.ASSIST_READY), poll_every=.01)
     started = r.session.delivery_time(r.driver._last_start[0])
     assert started is not None
@@ -37,7 +37,7 @@ def test_missing_write_time_cannot_confirm_even_idle_and_acknowledged(rig):
     r = rig(config=Ace2Config(assist_mode=ASSIST_BUFFER))
     r.device.insert(0)
     assert r.open().ok
-    assert r.driver.assist(0, True, 'trial:start').ok
+    assert r.driver.assist(0, True, 'trial:start', purpose="regulated_pull").ok
     assert r.run(lambda: r.kinds(EventKind.ASSIST_READY))
     r.session.delivery_time = lambda h: None
     assert r.driver.stop(0, 'trial:stop').ok
@@ -58,7 +58,7 @@ def test_a_single_or_replayed_idle_sample_cannot_confirm(rig):
     r = rig()
     assert r.open().ok
     assert r.driver.stop(0, 's').ok
-    assert r.run(lambda: r.driver._guards[0].followup and r.driver._stops[0].stop_barrier >= 0)
+    assert r.run(lambda: r.driver._guards[0].required_stops_issued and r.driver._stops[0].stop_barrier >= 0)
     stop = r.driver._stops[0]
     poll = stop.stop_barrier + 1
     r.driver._settle_move(0, poll)
@@ -74,7 +74,7 @@ def test_non_idle_breaks_quiet_interval(rig, word):
     r = rig()
     assert r.open().ok
     assert r.driver.stop(0, 's').ok
-    assert r.run(lambda: r.driver._guards[0].followup and r.driver._stops[0].stop_barrier >= 0)
+    assert r.run(lambda: r.driver._guards[0].required_stops_issued and r.driver._stops[0].stop_barrier >= 0)
     p = r.driver._stops[0].stop_barrier + 1
     r.driver._settle_move(0, p)
     r.driver._apply_status({'slots': [{'index': 0, 'slot_status': word}]}, p + 1)
@@ -87,7 +87,7 @@ def test_motion_later_than_guard_is_fault_not_silently_unowned(rig):
     r.device.insert(0)
     r.device.dequeue_delay_s = .9  # deliberately beyond unproven qualification starting value
     assert r.open().ok
-    assert r.driver.assist(0, True, 'trial:start').ok
+    assert r.driver.assist(0, True, 'trial:start', purpose="regulated_pull").ok
     assert r.run(lambda: r.kinds(EventKind.ASSIST_READY), poll_every=.01)
     assert r.driver.stop(0, 'trial:stop').ok
     assert r.run(lambda: r.kinds(EventKind.MOTION_STOPPED), poll_every=.02)
@@ -100,8 +100,8 @@ def test_mode3_wire_armed_idle_and_no_direction_change_without_off(rig):
     r = rig(config=Ace2Config(assist_mode=ASSIST_BUFFER))
     r.device.insert(0)
     assert r.open().ok
-    assert r.driver.capabilities().rollback_assist
-    assert r.driver.assist(0, True, 'reverse', direction='rollback').ok
+    assert r.driver.capabilities().assist.rollback
+    assert r.driver.assist(0, True, 'reverse', direction='rollback', purpose="regulated_pull").ok
     assert r.run(lambda: r.kinds(EventKind.ASSIST_READY))
     assert r.device.moves[-1][2] == FEED_MODE_ROLLBACK_ASSIST
     assert r.device.moves[-1][1] == 0  # no claimed length bound
@@ -109,12 +109,12 @@ def test_mode3_wire_armed_idle_and_no_direction_change_without_off(rig):
     assert r.run(lambda: r.driver.snapshot().slots[0].motion == 'idle')
     diag = r.driver.motion_diagnostics()['0']
     assert diag['armed'] and diag['direction'] == 'rollback'
-    assert not r.driver.assist(0, True, 'forward').ok
+    assert not r.driver.assist(0, True, 'forward', purpose="regulated_pull").ok
     assert not r.driver.feed(0, 5, 2, 'feed').ok
     assert not r.driver.retract(0, 5, 2, 'retract').ok
     assert r.driver.assist(0, False, 'off').ok
     assert r.run(lambda: r.kinds(EventKind.MOTION_STOPPED))
-    assert r.driver.assist(0, True, 'forward').ok
+    assert r.driver.assist(0, True, 'forward', purpose="regulated_pull").ok
 
 
 def test_v1_rejects_reverse_assist_before_wire():
@@ -123,8 +123,8 @@ def test_v1_rejects_reverse_assist_before_wire():
         session = 1
         connected = True
     driver = Ace1Driver('ace', Session())
-    assert not driver.capabilities().rollback_assist
-    out = driver.assist(0, True, 'r', direction='rollback')
+    assert not driver.capabilities().assist.rollback
+    out = driver.assist(0, True, 'r', direction='rollback', purpose="regulated_pull")
     assert not out.ok and 'unsupported on ACE V1' in out.reason
 
 
@@ -147,7 +147,7 @@ def test_failed_status_interrupts_the_idle_observation_interval(rig):
     r = rig()
     assert r.open().ok
     assert r.driver.stop(0, 's').ok
-    assert r.run(lambda: r.driver._guards[0].followup and r.driver._stops[0].stop_barrier >= 0)
+    assert r.run(lambda: r.driver._guards[0].required_stops_issued and r.driver._stops[0].stop_barrier >= 0)
     p = r.driver._stops[0].stop_barrier + 1
     r.driver._settle_move(0, p)
     from openace.transport.session import Result
@@ -155,3 +155,114 @@ def test_failed_status_interrupts_the_idle_observation_interval(rig):
     assert r.driver._guards[0].samples == 0
     r.driver._settle_move(0, p + 2)
     assert not r.kinds(EventKind.MOTION_STOPPED)
+
+
+def _followup_failed(r):
+    """Drive a stop to the point where its follow-up was sent, then fail that follow-up's ack."""
+    from types import SimpleNamespace
+    assert r.open().ok
+    assert r.driver.stop(0, 's').ok
+    assert r.run(lambda: r.driver._guards[0].required_stops_issued and r.driver._stops[0].stop_barrier >= 0)
+    stop, guard = r.driver._stops[0], r.driver._guards[0]
+    handle = r.driver.stop_request_ids['s']
+    assert r.run(lambda: r.session.delivery_state(handle) == 'written')
+    r.driver._guard_ack(0, stop, guard, SimpleNamespace(ok=False, error='timeout', response=None,
+                                                        handle=handle))
+    return stop
+
+
+def test_an_unacknowledged_followup_is_confirmed_by_fresh_idle_samples_not_faulted(rig):
+    """Live 2026-09-26/27: only the duplicate stop's ack timed out; the slot was idle, yet the stop was
+    recorded unconfirmed and a latched fault paused a healthy print."""
+    r = rig()
+    stop = _followup_failed(r)
+    assert 0 in r.driver._stops                                   # still pending, not faulted
+    assert not [e for e in r.kinds(EventKind.MOTION_FAULT) if e.op_id == 's']
+    barrier = stop.stop_barrier
+    r.driver._settle_move(0, barrier)                              # requested before the failure: ignored
+    time.sleep(.21)
+    r.driver._settle_move(0, barrier)
+    assert not r.kinds(EventKind.MOTION_STOPPED)
+    r.driver._settle_move(0, barrier + 1)
+    time.sleep(.21)
+    r.driver._settle_move(0, barrier + 2)
+    assert r.kinds(EventKind.MOTION_STOPPED)
+    assert 'followup_ack_failed' in r.driver.motion_diagnostics()['0']['stop']
+
+
+def test_an_unacknowledged_followup_with_motion_still_faults_at_the_deadline(rig):
+    r = rig()
+    stop = _followup_failed(r)
+    p = stop.stop_barrier + 1
+    r.driver._apply_status({'slots': [{'index': 0, 'slot_status': 'feeding'}]}, p)
+    r.driver._settle_move(0, p)
+    assert not r.kinds(EventKind.MOTION_STOPPED)
+    stop.deadline = r.driver._now()
+    r.driver.poll()
+    faults = [e for e in r.kinds(EventKind.MOTION_FAULT) if e.op_id == 's']
+    assert faults and faults[-1].data['stop_confirmed'] is False
+
+
+@pytest.mark.parametrize('error,written', [('timeout', False), ('disconnected', True)])
+def test_a_followup_that_may_never_have_arrived_still_faults(rig, error, written):
+    """Codex, 2026-09-27: only a WRITTEN duplicate whose ack timed out is tolerated."""
+    from types import SimpleNamespace
+    r = rig()
+    assert r.open().ok
+    assert r.driver.stop(0, 's').ok
+    assert r.run(lambda: r.driver._guards[0].required_stops_issued and r.driver._stops[0].stop_barrier >= 0)
+    stop, guard = r.driver._stops[0], r.driver._guards[0]
+    handle = r.driver.stop_request_ids['s'] if written else 987654321   # unknown handle: never written
+    r.driver._guard_ack(0, stop, guard, SimpleNamespace(ok=False, error=error, response=None, handle=handle))
+    faults = [e for e in r.kinds(EventKind.MOTION_FAULT) if e.op_id == 's']
+    assert faults and faults[-1].data['stop_confirmed'] is False
+    assert 0 not in r.driver._stops
+
+
+def _immediate_timed_out(r, written=True, error='timeout'):
+    """A stop whose IMMEDIATE acknowledgement fails, after its setup guard has elapsed."""
+    from types import SimpleNamespace
+    assert r.open().ok
+    assert r.driver.stop(0, 's').ok
+    stop, guard = r.driver._stops[0], r.driver._guards[0]
+    handle = r.driver.stop_request_ids['s']
+    assert r.run(lambda: r.session.delivery_state(handle) == 'written')
+    guard.created -= 1.0                               # the 3 s wait: the setup guard is long over
+    stop.stop_barrier = -1                             # its acknowledgement never came
+    r.driver._on_stop_ack(0, 's', SimpleNamespace(ok=False, error=error, response=None,
+                                                  handle=handle if written else 987654321))
+    return stop
+
+
+def test_an_unacknowledged_immediate_stop_on_an_idle_slot_is_confirmed_not_faulted(rig):
+    """Live 2026-09-28: `select-52:capture:2:ace:stop` -- written, never acknowledged, slot `ready`."""
+    r = rig()
+    _immediate_timed_out(r)
+    assert not [e for e in r.kinds(EventKind.MOTION_FAULT) if e.op_id == 's']
+    guard = r.driver._guards[0]
+    assert guard.required_stops_issued and guard.generation == 1  # the duplicate WAS sent (Codex)
+    assert r.run(lambda: bool(r.kinds(EventKind.MOTION_STOPPED)), poll_every=.025)
+    assert len(r.device.stop_times) == 2                         # the immediate stop and its follow-up
+    assert r.driver.motion_diagnostics()['0']['stop'].get('immediate_ack_failed') == 'timeout'
+
+
+@pytest.mark.parametrize('written,error', [(False, 'timeout'), (True, 'disconnected')])
+def test_an_immediate_stop_that_may_not_have_arrived_still_faults(rig, written, error):
+    r = rig()
+    _immediate_timed_out(r, written=written, error=error)
+    faults = [e for e in r.kinds(EventKind.MOTION_FAULT) if e.op_id == 's']
+    assert faults and faults[-1].data['stop_confirmed'] is False
+
+
+def test_an_unacknowledged_immediate_stop_with_motion_faults_at_the_deadline(rig):
+    r = rig()
+    stop = _immediate_timed_out(r)
+    assert r.run(lambda: stop.stop_barrier >= 0)                 # the follow-up was acknowledged
+    p = stop.stop_barrier + 1
+    r.driver._apply_status({'slots': [{'index': 0, 'slot_status': 'feeding'}]}, p)
+    r.driver._settle_move(0, p)
+    assert not r.kinds(EventKind.MOTION_STOPPED)
+    stop.deadline = r.driver._now()
+    r.driver.poll()
+    faults = [e for e in r.kinds(EventKind.MOTION_FAULT) if e.op_id == 's']
+    assert faults and faults[-1].data['stop_confirmed'] is False

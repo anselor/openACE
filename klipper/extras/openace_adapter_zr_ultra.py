@@ -27,6 +27,14 @@ class RenamedHeaterPrimitive:
         name = self.wait_name if wait else self.set_name
         self.gcode.run_script_from_command("%s S%.1f T%d" % (name, float(temp), int(head_index)))
 
+    def heat_physical_checked(self, head_index, temp, wait, waiter):
+        if not wait or not temp:
+            self.heat_physical(head_index, temp, wait)
+            return True
+        self.heat_physical(head_index, temp, False)
+        name = "extruder" if int(head_index) == 0 else "extruder%d" % int(head_index)
+        return waiter(name)
+
 
 class ZrUltraAdapter:
     NAME = "zr_ultra"
@@ -36,6 +44,11 @@ class ZrUltraAdapter:
     # refused selection inside it unwinds the rest of the macro and pauses the print. START_PRINT is a
     # from-scratch sequence (home, mesh, select, heat, purge), so RESUME may re-run it whole.
     VENDOR_START_MACROS = ("START_PRINT",)
+    # Heat-and-wait only: replay resumes the interrupted command, not startup.
+    VENDOR_HEATER_MACROS = ("M109", "M190")
+    # M190 changes only the bed target; do not capture correction/loading heat
+    # on other heaters as new sliced intent when its replay succeeds.
+    VENDOR_HEATER_TARGETS = {"M190": ("heater_bed",)}
     # The parameter START_PRINT carries the print's first tool in. The job preflight scans the file for
     # it; a target whose start macro names it differently declares that here (X3, 2026-09-23).
     INITIAL_TOOL_PARAM = "INITIAL_TOOL"

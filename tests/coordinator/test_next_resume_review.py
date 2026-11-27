@@ -17,7 +17,7 @@ def test_resume_raising_motion_barrier_retains_motion_obligation(rig, monkeypatc
     assert c.current_trial().state == 'stopped'
     assert c.current_trial().pending_half is None
     assert c._trial_motion_uncertain(c.current_trial())
-    assert c.reservations.holder('printer:motion') == c.current_trial().op
+    assert c.operation_manager.reservations.holder('printer:motion') == c.current_trial().op
     assert not rig['printer'].extrudes
 
 
@@ -73,6 +73,6 @@ def test_late_resume_completion_clears_only_its_hold_never_reopens_resume(rig, m
                             {'op': 'extrude', 'head': 'h0'}))
     assert not c._trial_motion_uncertain(trial)
     assert trial.state == 'stopped' and trial.pending_half is None
-    assert c.reservations.holder('printer:motion') == trial.op
+    assert c.operation_manager.reservations.holder('printer:motion') == trial.op
     assert not stage(rig, 'resume').ok
     assert len(submissions) == 1

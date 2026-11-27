@@ -49,5 +49,5 @@ def test_reverse_inlet_edge_during_extruder_confirms_raw_stop_on_real_driver(rig
     assert not r.obj.coordinator.buffer_owners
     assert not r.obj.coordinator.stop_pending.get('ace0')
     assert not driver._stops
-    assert len(stops) >= 2  # immediate callback stop then confirmed common stop
+    assert len(stops) == 1  # the callback's StopTicket is confirmed later; never send over it
     assert r.obj.operation == 'qualify #1'

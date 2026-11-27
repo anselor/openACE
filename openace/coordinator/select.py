@@ -2,32 +2,44 @@
 events by source/session/freshness, distinct unload/load temperatures, final readiness on every
 selection, confirmed stops, no guessing."""
 import itertools
+import json
 import logging
 import math
+from functools import wraps
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
 from ..interfaces import defaults as D
 from ..interfaces.filament_unit import FilamentUnit
 from ..interfaces.printer import Printer
-from ..interfaces.types import Event, EventKind
-from ..model.expectations import ExpectationSet, validate
+from ..interfaces.pause import PauseState
+from ..interfaces.types import AssistUse, Event, EventKind
+from ..model.expectations import ExpectationSet, validate, selection_temperature
 from ..interfaces.types import slot_presence_refusal
 from ..model.lane_data import identity_key
 from ..model.loaded import Evidence, FilamentIdentity, HeadLoad, LoadedRegistry
 from ..model.maps import DefaultToolMap, JobMap, resolve
 from ..model.topology import Destination, Topology
-from .edge_feed import edge_feed, capture_feed
+from .edge_feed import (CaptureFeedPlan, CaptureFeedPorts, EdgeFeedPlan, EdgeFeedPorts,
+                        edge_feed, capture_feed)
 from .unload import AutoUnloadMixin
+from .typed_failure import OutcomeClass as FC, TypedFailure, classes_of, shortfall, no_arrival_text
 from .unload_only import UnloadOnlyMixin
 from .adaptive import AdaptiveSwapMixin
 from .adaptive_flow import AdaptiveFlowMixin
 from .assist import BufferAssistMixin
+from .assist_state import ASSIST_ENABLED
 from .measure import MeasureMixin
 from .qualify import QualifyMixin
 from .recovery import RecoveryMixin
-from .reservations import Reservations, unit_keys
-from .scheduler import Clock, Scheduler, Waiter
+from .reservations import unit_keys
+from .scheduler import Clock, Scheduler, Waiter, WaitPurpose
+from .unit_caps import measures_travel
+from .observations import ObservationMixin
+from .operations import Abort, Commit
+from .motion_executor import MotionExecutor, MotionTimeouts
+from .load_verification import classify_load_verification, finish_load_report
+from ..interfaces.types import ASSIST_NONE, STOP_CONFIRMATION_UNKNOWN, STOP_CONFIRMED, STOP_CONFIRMING
 
 
 @dataclass
@@ -42,6 +54,11 @@ class CoordinatorConfig:
     adaptive_clearance_mm: int = 3000
     adaptive_progress_mm: int = 50
     adaptive_probe_mode: str = 'assist'
+    # Stage-1 contracts: outer verified-load attempts replace the legacy inner retry fields only when
+    # the atomic consumer migration lands.  Until then these values are parsed and carried, unused.
+    load_attempts: int = 5
+    load_verify_fraction: float = 0.3
+    unload_attempts: int = 5
     unload_retries: int = 4        # stuck unload: re-seat the filament in the head and try again this many times
     load_retries: int = 4          # stuck load: pull the filament back to where it started and try again this many times
     adaptive_arrival_margin_mm: int = 300    # incoming filament must arrive within the known route length + this
@@ -58,6 +75,7 @@ class CoordinatorConfig:
     feed_retry_mm: int = D.FEED_RETRY_MM
     path_clear_mm: Dict[str, int] = field(default_factory=dict)
     unload_modes: Dict[str, str] = field(default_factory=dict)
+    source_settings: Dict[str, dict] = field(default_factory=dict)
     feed_timeout_s: float = 60.0
     retract_mm: int = D.RETRACT_MM
     # Installation geometry (batch C): the hub merger's spring travel and the per-source identifying
@@ -99,6 +117,7 @@ class Selection:
     expectations: ExpectationSet
     routing_revision: int
     purge_from_tool: Optional[int] = None
+    preserve_temperature: bool = False
 
 
 @dataclass(frozen=True)
@@ -109,7 +128,41 @@ class Outcome:
     op_id: str
 
 
-class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadOnlyMixin, BufferAssistMixin, MeasureMixin, QualifyMixin, RecoveryMixin):
+@dataclass(frozen=True)
+class ManualLoadResult:
+    ok: bool
+    primed_mm: int
+    reason: str
+    loaded: bool
+
+
+# One bounded plain feed when the auto-advance will not move a filament sitting short of the inlet
+# (live 2026-09-27). Covers the ~88 mm an unload can leave behind.
+ASSIST_NUDGE_MM = 100
+# Commands of a plain/assist load's budget kept for the pull-back a contact needs (review F7).
+LOAD_PULL_BACK_RESERVE = 1
+
+
+class Coordinator(ObservationMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadOnlyMixin, BufferAssistMixin, MeasureMixin, QualifyMixin, RecoveryMixin):
+    @property
+    def paused(self):
+        return self._pause_port.get_pause() if self._pause_port is not None else self._local_pause
+
+    @paused.setter
+    def paused(self, value):
+        if self._pause_port is not None:
+            self._pause_port.set_pause(value)
+        else:
+            self._local_pause = value
+
+    def bind_pause_state(self, state: PauseState):
+        """Composition injects the binding-owned pause view; standalone coordinators keep a local one."""
+        previous = self.paused
+        self._pause_port = state
+        self._local_pause = None
+        if previous is not None:
+            state.set_pause(previous)
+
     def __init__(self, topology: Topology, default_map: DefaultToolMap, loaded: LoadedRegistry,
                  identities: Dict[str, FilamentIdentity], units: Dict[str, FilamentUnit],
                  printer: Printer, clock: Clock, config: CoordinatorConfig) -> None:
@@ -122,7 +175,6 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         self.clock = clock
         self.config = config
         self.scheduler = Scheduler(clock)
-        self.reservations = Reservations()
         self.job = None  # type: Optional[JobMap]
         self.expectations = ExpectationSet()
         self.current_tool = None  # type: Optional[int]
@@ -130,29 +182,29 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         self.last_note = ""   # type: str  # non-failure diagnostic surfaced on the next successful Outcome.reason
         # Always present so the Klipper status object has a stable live field before, during and
         # after a swap.  A completed/failed run remains here until the next selection replaces it.
-        self.paused = None
+        self._pause_port = None
+        self._local_pause = None
         self.adaptive_status = {"state": "idle", "attempts": [], "source": None,
                                 "learned": None, "reason": ""}
-        # Set from a reactor callback (the webhooks abort endpoint, a cancel wrapper, shutdown) and
-        # checked on EVERY settle, so an abort does not have to travel through the G-code stream --
-        # which a tool change is itself holding (R28-amended).
-        self.abort_requested = ""
-        # WHICH operations the abort applies to (R37). An abort is not a global mute: the aborted
-        # operation's own stop-confirmation waits, and any later recovery, still have to be able to
-        # wait for evidence. Without this scope, aborting made every subsequent wait return instantly
-        # and a stop could never be confirmed again.
-        self._aborting_ops = set()
+        self.load_verify = None
         self.preheated = {}  # type: Dict[str, float]
         self._ids = itertools.count(1)
         self._init_recovery()
         self._init_qualify()
         self._init_buffer_assist()
+        self._init_observations()
+        self.motion_executor = MotionExecutor(
+            self.scheduler, self.config.pump, self.printer, self.operation_manager,
+            MotionTimeouts(self.config.action_timeout_s, self.config.heat_timeout_s,
+                           self.config.stop_confirm_s, self.config.ready_band_c),
+            self._observation, self._mark_stop_pending,
+            lambda predicate, timeout, token, purpose: self._arm(
+                predicate, timeout, token, purpose=purpose))
         # NOT `scheduler.deliver` directly: motion evidence has to be recorded before the waiter
         # machinery gets a chance to drop the event (see `on_printer_event`).
         printer.subscribe(self.on_printer_event)
-        for u in units.values():
-            u.subscribe(self.scheduler.deliver)
-            u.subscribe(self.on_unit_event)
+        for uid, unit in units.items():
+            self._subscribe_unit(uid, unit)
 
     def replace_unit(self, unit_id: str, unit) -> None:
         """Re-point at the driver object a reopened unit now uses (C1).
@@ -167,8 +219,22 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         if self.units.get(unit_id) is unit or unit is None:
             return
         self.units[unit_id] = unit
-        unit.subscribe(self.scheduler.deliver)
-        unit.subscribe(self.on_unit_event)
+        self._subscribe_unit(unit_id, unit)
+
+    def _subscribe_unit(self, unit_id, unit):
+        def active(callback):
+            @wraps(callback)
+            def deliver(event):
+                if self.units.get(unit_id) is unit:
+                    callback(event)
+            return deliver
+        unit.subscribe(active(self._record_observation))
+        unit.subscribe(active(self.scheduler.deliver))
+        unit.subscribe(active(self.on_unit_event))
+
+    def remove_unit(self, unit_id):
+        """Detach an idle registration; events from its retired port are ignored."""
+        self.units.pop(unit_id, None)
 
     # ----- job -----
     def set_job(self, job: Optional[JobMap], expectations: ExpectationSet) -> None:
@@ -228,7 +294,7 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
             return Outcome(True, "done", "skipped: same head; active temperature unchanged", op)
         if not self.printer.capabilities().heads[d.head].heat_while_docked:
             return Outcome(True, "done", "skipped: head %s cannot heat while docked" % d.head, op)
-        holder = self.reservations.holder("head:%s" % d.head)
+        holder = self.operation_manager.holder("head:%s" % d.head)
         if holder is not None:
             return Outcome(True, "done", "skipped: head %s busy with %s" % (d.head, holder), op)
         r = self.printer.set_temp(d.head, float(target), op)
@@ -248,10 +314,212 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         return self.select_destination(Selection(tool, d, self.expectations, 0,
                                                  self._head_tool.get(d.head)))
 
+    def prepare_direct(self, head: str, temperature: float) -> Outcome:
+        """Mount, park and heat a hand-fed head, without claiming filament was loaded.
+
+        A person performs the insertion between this operation and the explicit DONE
+        command. Printer receipts, aborts and unresolved motion use the ordinary
+        executor and operation lifecycle; no unit is involved.
+        """
+        op = self._op("manual_prepare")
+        if head not in self.topology.heads:
+            return Outcome(False, "preflight", "head %s is not configured" % head, op)
+        if not math.isfinite(temperature) or not 0 < temperature <= self.config.max_temp:
+            return Outcome(False, "preflight", "no temperature for head %s" % head, op)
+        conflict = self._source_conflict(Destination(head), self.loaded.get(head))
+        if conflict:
+            return Outcome(False, "preflight", conflict, op)
+        if self.operation_manager.blocks_submission():
+            return Outcome(False, "reserve", "an operation is in progress; run OPENACE_RECOVER", op)
+        problems = self.printer.preflight(("change_tool", "park"))
+        if problems:
+            return Outcome(False, "preflight", "; ".join(problems), op)
+        operation = self.operation_manager.open(
+            op, head, "manual_prepare", ("head:%s" % head, "printer:motion"))
+        if operation is None:
+            return Outcome(False, "reserve", "resources busy; run OPENACE_RECOVER", op)
+        try:
+            operation.begin_printer(self._printer_operation_horizon())
+            selected = self.motion_executor.printer_event(
+                EventKind.HEAD_SELECTED, op + ":select", self.config.select_timeout_s,
+                lambda sub: self.printer.select_head(head, sub),
+                verify=lambda: (self.printer.snapshot().active_head == head
+                                and self.printer.snapshot().mounted.get(head, False)),
+                operation_id=op)
+            if not selected.ok:
+                return self._fail("select_head", "head %s selection failed: %s" % (head, selected.reason), op, head)
+            parked = self._action("park", head, op, lambda sub: self.printer.park(head, sub))
+            if not parked.ok:
+                return self._fail("park", "park did not complete: %s" % parked.reason, op, head)
+            heated = self.motion_executor.heater_ready(
+                head, temperature, op + ":heat", self.config.heat_timeout_s, self.config.ready_band_c)
+            if not heated.ok:
+                return self._fail("heat", "head %s did not reach %.0f: %s" % (head, temperature, heated.reason), op, head)
+            held = operation.finish(Commit())
+            return Outcome(not bool(held), "done" if not held else "held", held, op)
+        except Exception as original:
+            critical = self.operation_manager.cleanup_exception(
+                op, original, lambda: self.abort(op, "internal error during manual preparation", head),
+                "manual preparation")
+            if critical is not None:
+                raise critical from original
+            raise
+
+    def complete_direct(self, head: str, prime_mm: int, step_mm: int) -> ManualLoadResult:
+        """Record an operator's insertion and prime through correlated printer actions.
+
+        A refused prime can leave known hand-fed filament in the head. Unconfirmed
+        motion cannot: it keeps its normal recovery hold and an unknown load record.
+        """
+        d = Destination(head)
+        op = self._op("manual_complete")
+        if (not isinstance(prime_mm, int) or prime_mm < 0
+                or not isinstance(step_mm, int) or step_mm <= 0):
+            return ManualLoadResult(False, 0, "invalid prime distance or step", False)
+        if head not in self.topology.heads:
+            return ManualLoadResult(False, 0, "head %s is not configured" % head, False)
+        reason = self._source_conflict(d, self.loaded.get(head))
+        if reason:
+            return ManualLoadResult(False, 0, reason, False)
+        if self.operation_manager.blocks_submission():
+            return ManualLoadResult(False, 0, "an operation is in progress; run OPENACE_RECOVER", False)
+        caps = self.printer.capabilities().heads[head]
+        if caps.toolhead_sensor and self.printer.read_presence(head) is not True:
+            return ManualLoadResult(False, 0, "head %s inlet does not confirm filament" % head, False)
+        snap = self.printer.snapshot()
+        if prime_mm and (snap.active_head != head or not snap.mounted.get(head, False)):
+            return ManualLoadResult(False, 0, "head %s is not mounted; prepare the manual load first" % head, False)
+        operation = self.operation_manager.open(
+            op, head, "manual_complete", ("head:%s" % head, "printer:motion"))
+        if operation is None:
+            return ManualLoadResult(False, 0, "resources busy; run OPENACE_RECOVER", False)
+        primed, reason = 0, ""
+        try:
+            operation.begin_printer(self._printer_operation_horizon())
+            while primed < prime_mm:
+                mm = min(step_mm, prime_mm - primed)
+                result = self._action("extrude", head, op,
+                                      lambda sub: self.printer.extrude(head, mm, sub),
+                                      sub=op + ":prime:%d" % primed)
+                if not result.ok:
+                    reason = result.reason or "the extruder refused the move"
+                    # Accepted is not completed. A lost terminal event, or a
+                    # failure without explicit stopped evidence, retains the
+                    # same printer-motion hold as an unconfirmed barrier.
+                    if result.issued and not (self._closed(op) or self._aborting(op)) and (
+                            result.event is None or
+                            (result.event.kind != EventKind.ACTION_DONE
+                             and result.event.data.get("motion") != "stopped")):
+                        operation.hold_motion(result.evidence.submission_id,
+                                              "manual prime motion unconfirmed: " + reason)
+                    break
+                primed += mm
+            if self._closed(op) or self._aborting(op):
+                return ManualLoadResult(False, primed, self.abort(op, "manual load aborted", head), False)
+            if self.operation_manager.motion_holds(op):
+                self.loaded.mark_unknown(head, interrupted=True)
+                operation.finish(Abort(reason))
+                return ManualLoadResult(False, primed, reason or "printer motion is unconfirmed", False)
+            if caps.toolhead_sensor and self.printer.read_presence(head) is not True:
+                self.loaded.mark_unknown(head, interrupted=True)
+                operation.finish(Abort("inlet does not confirm filament after priming"))
+                return ManualLoadResult(False, primed, "inlet does not confirm filament after priming", False)
+            identity = self.identities.get(head) or FilamentIdentity()
+            evidence = Evidence.TOOLHEAD_SENSOR if caps.toolhead_sensor else Evidence.USER_CONFIRMED
+            self.loaded.set(head, HeadLoad.loaded(d, identity, evidence))
+            operation.finish(Abort(reason) if reason else Commit())
+            return ManualLoadResult(not bool(reason), primed, reason, True)
+        except Exception as original:
+            critical = self.operation_manager.cleanup_exception(
+                op, original, lambda: self.abort(op, "internal error during manual completion", head),
+                "manual completion")
+            if critical is not None:
+                raise critical from original
+            raise
+
+    def _source_conflict(self, d: Destination, load) -> str:
+        """Why selecting `d` would move filament into a head that belongs to a different KIND of source.
+
+        Operator, 2026-09-24: a head may offer both an ACE tool and a manual tool, but "in practice
+        openACE would generally not treat it as swappable if manually loaded." Load provenance is
+        exclusive per head: whatever filament is in it right now belongs to exactly one destination, and
+        changing the KIND of source needs a person.
+
+          * Hand-fed filament in the head, ACE tool selected: openACE has no way to take hand-fed
+            filament out, and used to ignore it entirely -- feeding ACE filament into an occupied head.
+          * ACE filament in the head, manual tool selected: a present sensor proves filament exists but
+            not where it came from, and selection used to RELABEL the ACE filament as hand-fed.
+
+        Neither is automated. An ACE-to-ACE swap on one head is normal hub work and is not a conflict.
+        Returns "" when there is none.
+
+        Track 1 I6/N1 (review F5): an `unknown` that keeps its source as history -- continuity
+        unestablished, or an interrupted change that still names where its filament came from -- is
+        just as exclusive. Filament or a fragment from that source may still be in the head, and a
+        returning presence neither proves continuity nor establishes a different source, so changing
+        the KIND of source waits until the operator resolves the old record.
+
+        Review R1: the same holds for a hand-fed tool selecting its OWN historical source. A direct
+        selection otherwise promotes whatever the sensor reads to a verified load, which would let a
+        returning presence restore continuity (N1) and remove the operator's resolution without a
+        RECOVER. Such a record is refused until OPENACE_RECOVER CONFIRM=1, or the head is emptied and a
+        RECOVER records it empty once its sensor reads clear (operator, 2026-10-04). A head never
+        recorded (no source kept) and an already-verified hand load are not affected.
+
+        Track 1 re-review round 3: a hand-fed tool never promotes presence over ANY deliberately held
+        unknown -- an interrupted change, a FORGET, continuity unestablished -- whether or not the
+        record still names a source. A failed ACE load is held unknown with no source kept, and the
+        filament in it is ACE filament; lacking a recorded source is not proof the head was never
+        loaded. FORGET discards history but does not say which filament is in the head, so after it a
+        hand-fed tool still needs CONFIRM=1 (or a RECOVER once the head is cleared and its sensor reads clear).
+        """
+        held = load.state == "unknown" and self.loaded.is_held_unknown(d.head)
+        if load.destination is None:
+            if held and d.is_direct:
+                return ("head %s is unknown on purpose (an interrupted change or FORGET): filament the sensor "
+                        "sees may be from any source, so a hand-fed tool cannot record it as loaded. Check "
+                        "the head, then: OPENACE_RECOVER HEAD=%s CONFIRM=1 if hand-fed filament is in it "
+                        "(UNIT=... SLOT=... instead if it came from an ACE slot), or pull it out by hand "
+                        "and run OPENACE_RECOVER HEAD=%s (add EMPTY=1 if it has no sensor)" % (d.head, d.head, d.head))
+            return ""
+        if load.state == "unknown" and d.is_direct and load.destination == d:
+            return ("head %s is unknown: its hand-fed load's continuity was never established, and filament "
+                    "the sensor sees now does not restore it; selecting it cannot record it as loaded. Check "
+                    "the head, then: OPENACE_RECOVER HEAD=%s CONFIRM=1 if that filament is in the head, or "
+                    "OPENACE_RECOVER HEAD=%s (add EMPTY=1 if it has no sensor) once it is empty "
+                    "(OPENACE_RECOVER HEAD=%s FORGET=1 "
+                    "discards the old record, but a hand-fed tool still needs CONFIRM=1 afterwards)"
+                    % (d.head, d.head, d.head, d.head))
+        if load.destination == d:
+            return ""
+        if load.state == "unknown":
+            if load.destination.is_direct == d.is_direct:
+                return ""
+            return ("head %s is unknown: it was last fed from %s and that load's continuity was never "
+                    "established, so filament or a fragment from it may still be in the head; %s cannot "
+                    "be recorded over it. Check the head, then: OPENACE_RECOVER HEAD=%s (add EMPTY=1 if it "
+                    "has no sensor) once it is empty, OPENACE_RECOVER HEAD=%s CONFIRM=1%s if that filament is still in it, or "
+                    "OPENACE_RECOVER HEAD=%s FORGET=1 to discard the old source%s"
+                    % (d.head, load.destination, "hand-fed filament" if d.is_direct else "a tool fed from %s:%d" % (d.unit, d.slot),
+                       d.head, d.head,
+                       "" if load.destination.is_direct else " UNIT=%s SLOT=%d" % (load.destination.unit, load.destination.slot),
+                       d.head,
+                       " (a hand-fed tool then still needs OPENACE_RECOVER HEAD=%s CONFIRM=1)" % d.head if d.is_direct else ""))
+        if load.state != "loaded":
+            return ""
+        if load.destination.is_direct and not d.is_direct:
+            return ("head %s holds filament that was loaded by hand; pull it out, then run OPENACE_RECOVER "
+                    "HEAD=%s (add EMPTY=1 if it has no sensor) before selecting a tool fed from %s:%d"
+                    % (d.head, d.head, d.unit, d.slot))
+        if d.is_direct and not load.destination.is_direct:
+            return ("head %s holds filament from %s; run OPENACE_UNLOAD HEAD=%s, then load it by hand"
+                    % (d.head, load.destination, d.head))
+        return ""
+
     def select_destination(self, selection: "Selection") -> Outcome:
         """Carry out an already-resolved selection. This never re-resolves routing (R1)."""
         op = self._op("select")
-        self.abort_requested = ""
+        self.operation_manager.request_abort("", ())
         tool, d = selection.tool, selection.destination
         self.expectations = selection.expectations
         paused = getattr(self, "paused", None)
@@ -273,10 +541,22 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         self.job_key = selection.routing_revision
         ident = self.identities.get(identity_key(d))
         caps = self.printer.capabilities().heads[d.head]
+        if d.is_direct and (self.job is not None or
+                            (self.config.job_active is not None and self.config.job_active())):
+            problems = self._manual_identity_problems(d.head)
+            if problems:
+                return Outcome(False, "validate", "; ".join(problems), op)
         v = validate(tool, self.expectations, ident, caps.nozzle, self.config.temp_tolerance)
         if not v.ok:
             return Outcome(False, "validate", v.reason, op)
         load = self._corroborate_persisted(d.head, caps)
+        conflict = self._source_conflict(d, load)
+        if conflict:
+            return Outcome(False, "preflight", conflict, op)
+        if selection.preserve_temperature:
+            problems = self.resume_destination_problems(d, check_thermal=False, require_assist=False)
+            if problems:
+                return Outcome(False, "preflight", "; ".join(problems), op)
         needs_change = (not d.is_direct) and not (load.state == "loaded" and load.destination == d and load.verified)
         old = load.destination if (needs_change and load.state == "loaded" and load.verified and load.destination and not load.destination.is_direct) else None
         adaptive_sources = self._adaptive_sources(d) if needs_change else []
@@ -316,7 +596,7 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
             return Outcome(False, "preflight", why, op)
         if self.buffer_owners or self._buffer_required(d):
             exp = self.expectations.get(tool)
-            temp = float(exp.temp) if exp and exp.temp else float(ident.nozzle_temp if ident else 0)
+            temp = selection_temperature(ident, exp)
             problems = self._preflight(d, caps, needs_change, old is not None, temp,
                                        self._purge_for(d.head, tool) or 0.0)
             if problems:
@@ -330,12 +610,13 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
                 self.loaded.mark_unknown(d.head)
                 self._finish_abort(op)
                 return Outcome(False, "reserve", why, op)
-        if not self.reservations.acquire(keys, op):
-            busy = [k for k in keys if self.reservations.holder(k) not in (None, op)]
+        operation = self.operation_manager.open(op, d.head, "select", keys)
+        if operation is None:
+            busy = [k for k in keys if self.operation_manager.holder(k) not in (None, op)]
             self._lease_buffer(d.head)
             return Outcome(False, "reserve", "resources busy: %s" % busy, op)
         exp = self.expectations.get(tool)
-        load_temp = float(exp.temp) if exp and exp.temp else float(ident.nozzle_temp if ident else 0.0)
+        load_temp = selection_temperature(ident, exp)
         # PREFLIGHT before anything moves (R34): every printer action this change will need, checked
         # while refusing is still free. Discovering mid-change that the purge macro is unqualified
         # leaves filament half-loaded in a hot nozzle. Every load NUMBER is checked here too
@@ -344,11 +625,18 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         problems = self._preflight(d, caps, needs_change=needs_change, unloading=old is not None,
                                    load_temp=load_temp, purge_mm3=self._purge_for(d.head, tool) or 0.0)
         if problems:
-            self.reservations.release(op)
-            self._lease_buffer(d.head)
+            operation.finish(Abort("; ".join(problems)),
+                             after_release=lambda: self._lease_buffer(d.head))
             return Outcome(False, "preflight", "; ".join(problems), op)
-        self._begin_op(op, d.head)
-        self._begin_printer_operation()
+        if selection.preserve_temperature:
+            # Buffer reconciliation yields: prove the exact source and mount again.
+            problems = self.resume_destination_problems(
+                d, check_thermal=False, require_assist=False, excluding_scope=op)
+            if problems:
+                operation.finish(Abort("; ".join(problems)),
+                                 after_release=lambda: self._lease_buffer(d.head))
+                return Outcome(False, "preflight", "; ".join(problems), op)
+        operation.begin_printer(self._printer_operation_horizon())
         self.last_note = ""
         try:
             # Step 3 (spec section 2): start heating early so it overlaps the physical select/park/unload
@@ -361,29 +649,33 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
                     r = self.printer.set_temp(d.head, early_temp, op + ":heat")
                     if not r.ok:
                         return self._fail("heat", "set_temp rejected: %s" % r.reason, op, d.head)
-            elif load_temp:
+            elif load_temp and not selection.preserve_temperature:
                 r = self.printer.set_temp(d.head, load_temp, op + ":heat")
                 if not r.ok:
                     return self._fail("heat", "set_temp rejected: %s" % r.reason, op, d.head)
             snap = self.printer.snapshot()
             if snap.active_head != d.head:
-                if not self._printer_event(EventKind.HEAD_SELECTED, op + ":select", self.config.select_timeout_s,
-                                           lambda sub: self.printer.select_head(d.head, sub),
-                                           verify=lambda: self.printer.snapshot().active_head == d.head,
-                                           op=op):
+                if not self.motion_executor.printer_event(
+                        EventKind.HEAD_SELECTED, op + ":select", self.config.select_timeout_s,
+                        lambda sub: self.printer.select_head(d.head, sub),
+                        verify=lambda: self.printer.snapshot().active_head == d.head,
+                        operation_id=op).ok:
                     return self._fail("select_head", "head %s selection failed" % d.head, op, d.head)
             elif not snap.mounted.get(d.head, False):
                 # The head is the active extruder but sits in its dock (a restart or a manual tool
                 # change left it there). Operator rule (2026-09-20): mount it ourselves through the
                 # vendor tool change instead of refusing. Nothing else moves until the printer
                 # reports it mounted.
-                if not self._printer_event(EventKind.HEAD_SELECTED, op + ":mount", self.config.select_timeout_s,
-                                           lambda sub: self.printer.select_head(d.head, sub),
-                                           verify=lambda: self.printer.snapshot().mounted.get(d.head, False),
-                                           op=op):
+                if not self.motion_executor.printer_event(
+                        EventKind.HEAD_SELECTED, op + ":mount", self.config.select_timeout_s,
+                        lambda sub: self.printer.select_head(d.head, sub),
+                        verify=lambda: self.printer.snapshot().mounted.get(d.head, False),
+                        operation_id=op).ok:
                     return self._fail("select", "head %s is the active extruder but is not mounted and "
                                                 "could not be: %s" % (d.head, self._mount_evidence(d.head)),
                                       op, d.head)
+            if self._closed(op):        # I4 (F1): head selection and mount yield to the reactor
+                return self._fail("select", self._closed(op), op, d.head)
             if needs_change:
                 out = self._change_filament(tool, d, ident, load, old, load_temp, op)
                 if not out.ok:
@@ -392,8 +684,12 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
                 out = self._confirm_direct(d, ident, op)
                 if not out.ok:
                     return out
-            if load_temp and not self._heater_ready(d.head, load_temp, op + ":ready"):
+            if load_temp and not selection.preserve_temperature and not self.motion_executor.heater_ready(
+                    d.head, load_temp, op + ":ready", self.config.heat_timeout_s,
+                    self.config.ready_band_c).ok:
                 return self._fail("ready", "head %s did not reach %.0f" % (d.head, load_temp), op, d.head)
+            if self._closed(op):
+                return self._fail("ready", self._closed(op), op, d.head)
             # ACE 2 feed assist feeds WITHOUT BOUND when nothing pulls the filament (live incident,
             # 2026-09-19): the persistent owner runs only while a print is active. Outside a print the
             # head stays loaded with assist off; the print's own selection turns it on.
@@ -405,24 +701,35 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
             elif self._buffer_required(d) and d.head in self.buffer_owners:
                 if not self._stop_buffer(d.head):
                     return self._fail("assist", "assist-off after load unconfirmed; run OPENACE_RECOVER", op, d.head)
+            if self._closed(op):
+                # Closed across the assist start or stop: the abort's interrupted-unknown stands and
+                # an owner started across it is switched off again.
+                if d.head in self.buffer_owners:
+                    self._stop_buffer(d.head)
+                return self._fail("assist", self._closed(op), op, d.head)
             self.current_tool = tool
             self._head_tool[d.head] = tool
-            self._end_op(op)
-            self.reservations.release(op)
-            self._lease_buffer(d.head)
-            self._end_printer_operation()
+            # A late stop fault may arrive after the load itself succeeded.  Do not leave an assist
+            # owner borrowed from a workflow that is about to become recovery-held.
+            if self.operation_manager.has_obligations(op) and d.head in self.buffer_owners:
+                self._stop_buffer(d.head)
+            held_reason = operation.finish(
+                Commit(self.last_note), after_release=lambda: self._lease_buffer(d.head))
+            if self.operation_manager.is_held(op):
+                return Outcome(False, "held", held_reason or
+                               "selection completed but motion evidence remains unresolved; run OPENACE_RECOVER",
+                               op)
             return Outcome(True, "done", self.last_note, op)
-        except Exception:
-            self.abort(op, "internal error during select", d.head)
+        except Exception as original:
+            critical = self.operation_manager.cleanup_exception(
+                op, original, lambda: self.abort(op, "internal error during select", d.head), "selection",
+                completed_cleanup=lambda: self._cleanup_unhanded_assist(op))
+            if critical is not None:
+                raise critical from original
             raise
-        # N6, fix round 1: no `finally` here. Every exit above already ends the printer operation --
-        # the success path explicitly, above; every failure path through `_fail`/`abort` (called here,
-        # in `_change_filament` and in `_confirm_direct`), via `recovery.py`'s `abort()`. A `finally`
-        # guarded on `reservations.holder(...) != op` looked like it covered "every exit, including a
-        # failure", but by the time it ran on the SUCCESS path the reservation was already released two
-        # lines above, so the guard was always true there too and called `_end_printer_operation()` a
-        # second time on every successful selection. The adapter's `end_operation` being idempotent hid
-        # it; removing the redundant call is simpler than relying on that.
+        # Every terminal path above goes through the operation handle or `_fail`'s typed abort
+        # decision. There is deliberately no second cleanup `finally`: the manager balances the
+        # printer operation and lease exactly once.
 
     def busy_resources(self) -> Dict[str, Dict[str, str]]:
         """What a configuration edit may not touch, and why, as `{"heads": {...}, "units": {...}}`.
@@ -440,7 +747,8 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         """
         heads = {}  # type: Dict[str, str]
         units = {}  # type: Dict[str, str]
-        for key, op_id in sorted(self.reservations.all().items()):
+        for key in sorted(self.operation_manager.reservation_keys()):
+            op_id = self.operation_manager.holder(key)
             if op_id.startswith("qualify#"):
                 # A qualification trial holds its head, its slot and the printer for as long as it is
                 # open, stopped or aborted (plan 2026-09-18): the edit guards refuse through this.
@@ -453,13 +761,10 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
             elif key.startswith("unit:"):
                 unit_id = key[len("unit:"):].split(":slot:")[0]
                 units.setdefault(unit_id, why)
-        for op_id, unresolved in sorted(self._unresolved.items()):
-            for unit_id in sorted(unresolved):
+        for obligation in self.operation_manager.recovery_obligations():
+            for unit_id in obligation.unresolved_units:
                 units[unit_id] = ("has a stop from %s that openACE could not confirm (run "
-                                  "OPENACE_RECOVER)" % op_id)
-        for unit_id, pending in sorted(self.stop_pending.items()):
-            if pending:
-                units.setdefault(unit_id, "has a stop openACE could not confirm (run OPENACE_RECOVER)")
+                                  "OPENACE_RECOVER)" % obligation.op_id)
         return {"heads": heads, "units": units}
 
     def _mount_evidence(self, head: str) -> str:
@@ -515,6 +820,83 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
             problems += self._preflight_capture(d.head, caps, load_temp, purge_mm3)
         return problems
 
+    def resume_destination_problems(self, d: Destination, check_thermal: bool = True,
+                                    require_assist: bool = True, allow_off: bool = False,
+                                    excluding_scope: Optional[str] = None) -> List[str]:
+        """Fresh, non-moving proof that the required tool may be handed back to a print.
+
+        A selection/replay outcome does not replace current evidence. In particular, a heat replay
+        can succeed while the head is empty, and a sensor or stop can change after selection.
+        check_thermal=False separates source/mount/stop/assist proof from the
+        repeatable thermal prerequisite; final reader release always checks both.
+        require_assist=False is only for non-moving repair attestation after
+        recovery stopped assist. It retains every source, sensor and stop check;
+        RESUME still establishes assist before any physical continuation.
+        allow_off admits only a readable zero target under a declared native-safe
+        continuation contract. It never permits a negative/unreadable target or
+        weakens warm-target readiness; native extrusion safety remains in force.
+        """
+        if d.head not in self.topology.heads:
+            return ["head %s is not configured" % d.head]
+        problems = []
+        if self.operation_manager.blocks_submission(excluding_scope):
+            problems.append("an operation or printer-motion hold is still in progress")
+        load = self.loaded.get(d.head)
+        if not load.verified or load.destination != d:
+            problems.append("%s is not the verified load in head %s" % (d, d.head))
+        if load.identity is None or not load.identity.material:
+            problems.append("material is not set for head %s" % d.head)
+        caps = self.printer.capabilities().heads[d.head]
+        present = self._presence(d.head, caps)
+        if (caps.toolhead_sensor and present is not True) or (caps.sensor_reports_presence and present is False):
+            problems.append("head %s's inlet reports %r; its required load is not established; check the filament and inlet sensor" % (d.head, present))
+        snap = self.printer.snapshot()
+        if snap.active_head != d.head or not snap.mounted.get(d.head, False):
+            problems.append("head %s is not verified mounted and selected (active=%r, mounted=%r)" % (
+                d.head, snap.active_head, snap.mounted.get(d.head)))
+        if check_thermal:
+            current, target = snap.temps.get(d.head, (None, None))
+            readable = all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                           for v in (current, target))
+            off = readable and allow_off and target == 0
+            if not readable or (not off and (target <= 0 or abs(current - target) > self.config.ready_band_c)):
+                problems.append("head %s is not ready at its requested temperature (current=%r, target=%r)" % (
+                    d.head, current, target))
+            ready = getattr(self.printer, "verify_print_ready", None)
+            if off:
+                pass  # Only the target-declared cold/no-op contract permits this state.
+            elif ready is None:
+                problems.append("head %s's extrusion readiness cannot be verified on this target" % d.head)
+            else:
+                ok, reason = ready(d.head)
+                if not ok:
+                    problems.append(reason)
+        if not d.is_direct:
+            stop = self._unit_stop_refusal(d.unit)
+            if stop:
+                problems.append(stop)
+            presence = self._load_presence_refusal(d)
+            if presence:
+                problems.append(presence)
+            if require_assist and self._buffer_required(d):
+                owner = self.buffer_owners.get(d.head)
+                if (owner is None or owner.state != ASSIST_ENABLED or owner.destination != d
+                        or owner.direction != "feed" or owner.qualification
+                        or owner.session != self.units[d.unit].snapshot().session):
+                    problems.append("feed assist for %s is not established" % d)
+        return problems
+
+    def _manual_identity_problems(self, head: str) -> List[str]:
+        """Print admission requires a declared material; handling outside a job does not."""
+        identity = self.identities.get(head)
+        problems = []
+        if identity is None or not identity.material:
+            problems.append("material is not set for head %s; use OPENACE_SET_FILAMENT" % head)
+        if identity is None or not isinstance(identity.nozzle_temp, (int, float)) \
+                or not math.isfinite(identity.nozzle_temp) or identity.nozzle_temp <= 0:
+            problems.append("no load temperature for head %s; set TEMP with OPENACE_SET_FILAMENT" % head)
+        return problems
+
     def preflight_destination(self, d: Destination, load_temp) -> List[str]:
         """Everything a selection of `d` would need, checked WITHOUT moving (job submission, 2026-09-22):
         the same action-specific checks `select_destination` makes at entry. `load_temp` is the
@@ -522,14 +904,35 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         problems = []  # type: List[str]
         if d.head not in self.topology.heads:
             return ["head %s is not configured" % d.head]
-        if self._head_for_op:
-            problems.append("an operation is in progress (%s); wait for it to finish" % ", ".join(sorted(self._head_for_op)))
-        if self.stop_pending.get(d.unit):
+        if self.operation_manager.blocks_submission():
+            problems.append("an operation is in progress; wait for it to finish")
+        if self.operation_manager.unit_pending(d.unit):
             problems.append("unit %s has an unresolved stop; run OPENACE_RECOVER" % d.unit)
         load = self.loaded.get(d.head)
+        conflict = self._source_conflict(d, load)
+        if conflict:
+            # Nothing past here means anything while the head's source is in dispute -- and the unload
+            # recipe below would otherwise be built for a hand-fed load it cannot unload (Codex).
+            problems.append(conflict)
+            return problems
         already = load.state == "loaded" and load.destination == d
         unloading = load.state == "loaded" and load.destination is not None and load.destination != d
         if d.is_direct:
+            caps = self.printer.capabilities().heads[d.head]
+            head = self.topology.heads[d.head]
+            problems += self._manual_identity_problems(d.head)
+            if head.toolhead_sensor and not caps.toolhead_sensor:
+                problems.append("head %s: its presence sensor %r is not a usable object on the printer"
+                                % (d.head, head.toolhead_sensor))
+            elif caps.toolhead_sensor:
+                present = self.printer.read_presence(d.head)
+                if present is not True:
+                    problems.append("head %s: inlet sensor reads %s; load filament before printing"
+                                    % (d.head, present))
+            elif not (load.state == "loaded" and load.destination == d and load.verified):
+                problems.append("direct head %s has no verified load this session; run "
+                                "OPENACE_RECOVER HEAD=%s CONFIRM=1" % (d.head, d.head))
+            problems += self.printer.preflight(("change_tool",))
             return problems
         caps = self.printer.capabilities().heads[d.head]
         head = self.topology.heads[d.head]
@@ -547,7 +950,15 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         problems += self._preflight(d, caps, needs_change=not already, unloading=unloading,
                                     load_temp=load_temp, purge_mm3=0.0)
         if unloading:
-            _recipe, errors = self._unload_recipe(load.destination, load)
+            # The same recipe the swap builds (live 2026-09-27: without the hub flag this demanded a
+            # configured per-slot path_clear_mm that a hub head never has, and refused a print whose
+            # swaps work -- the swap itself unloads with the head's learned clearance).
+            # Derived from the REQUESTED destination, exactly as the selection derives it (Codex).
+            adaptive_sources = self._adaptive_sources(d)
+            if adaptive_sources and load.destination not in adaptive_sources:
+                problems.append("departing %s: previous source is unavailable for adaptive clearance"
+                                % load.destination)
+            _recipe, errors = self._unload_recipe(load.destination, load, adaptive=bool(adaptive_sources))
             problems += ["departing %s: %s" % (load.destination, e) for e in errors]
         # `_preflight` checks presence only for a change; an already-loaded selection was covered above.
         seen = set()
@@ -614,51 +1025,173 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         not be cancelled) is restored on the same path as a complete one: every exit of the operation
         runs `_restore_quieted`, through `abort()` and the success path of `_change_filament`.
         """
-        quiet = getattr(self.printer, "quiet_sensor", None)
-        if quiet is None:
-            return ""
-        self._quieted[op] = head
-        ok, reason = quiet(head)
-        if ok:
-            return ""
-        return "could not quiet the runout sensor of head %s: %s" % (head, reason)
+        return self.operation_manager.ensure(op).quiet_sensor(head)
 
-    def _begin_printer_operation(self):
+    def _printer_operation_horizon(self):
+        horizon = self.config.feed_timeout_s + self.config.heat_timeout_s
+        if getattr(self, "_selection_adaptive_sources", None):
+            horizon += 2 * self.config.adaptive_timeout_s + self.config.action_timeout_s
+        return horizon
+
+    def _begin_printer_operation(self, op=None):
         """Tell the adapter an operation has started, so its operation-scoped sampling runs (R34)."""
-        begin = getattr(self.printer, "begin_operation", None)
-        if begin is not None:
-            horizon = self.config.feed_timeout_s + self.config.heat_timeout_s
-            if getattr(self, "_selection_adaptive_sources", None):
-                horizon += 2 * self.config.adaptive_timeout_s + self.config.action_timeout_s
-            begin(horizon)
+        horizon = self._printer_operation_horizon()
+        if op is None:
+            begin = getattr(self.printer, "begin_operation", None)
+            if begin is not None:
+                begin(horizon)
+        else:
+            self.operation_manager.begin_printer(op, horizon)
 
-    def _end_printer_operation(self):
-        end = getattr(self.printer, "end_operation", None)
-        if end is not None:
-            end()
+    def _end_printer_operation(self, op=None):
+        if op is None:
+            end = getattr(self.printer, "end_operation", None)
+            if end is not None:
+                end()
+        else:
+            self.operation_manager.end_printer(op)
 
     # ----- phases -----
     def _confirm_direct(self, d: Destination, ident: Optional[FilamentIdentity], op: str) -> Outcome:
         caps = self.printer.capabilities().heads[d.head]
         load = self.loaded.get(d.head)
+        # A sensor proves filament is present, never where it came from. Recording a different source's
+        # filament as hand-fed is how the state model used to go quietly wrong (Codex, 2026-09-24).
+        conflict = self._source_conflict(d, load)
+        if conflict:
+            return self._fail("preflight", conflict, op, d.head)
         if caps.toolhead_sensor:
             present = self.printer.snapshot().sensors.get(d.head)
             if present is not True:
                 return self._fail("feed", "no filament on direct head %s (sensor %s)" % (d.head, present), op, d.head)
+            if self.loaded.is_held_unknown(d.head):
+                # Defensive (track 1 re-review round 3): presence never resolves a deliberate unknown.
+                return self._fail("preflight", "head %s is unknown on purpose; run OPENACE_RECOVER HEAD=%s "
+                                  "CONFIRM=1, or pull it out and run OPENACE_RECOVER HEAD=%s"
+                                  % (d.head, d.head, d.head), op, d.head)
             self.loaded.set(d.head, HeadLoad.loaded(d, ident or FilamentIdentity(), Evidence.TOOLHEAD_SENSOR))
             return Outcome(True, "done", "", op)
-        # sensorless direct head: only evidence established in THIS session is accepted (never PERSISTED)
+        # No qualified presence sensor (none, a motion sensor, or an intentionally unqualified one):
+        # only evidence established in THIS session is accepted (never PERSISTED). The operator's
+        # CONFIRM is operator confirmation, not sensor corroboration.
         if load.state == "loaded" and load.destination == d and load.verified:
             return Outcome(True, "done", "", op)
-        return self._fail("feed", "direct head %s has no sensor and no verified load this session; run OPENACE_RECOVER HEAD=%s CONFIRM=1" % (d.head, d.head), op, d.head)
+        return self._fail("feed", "direct head %s has no qualified presence sensor and no verified load this session; run OPENACE_RECOVER HEAD=%s CONFIRM=1" % (d.head, d.head), op, d.head)
+
+    def _begin_load_verification(self, unit, d, op):
+        """Open a correlated regulated-assist counter window, without changing load decisions."""
+        context = {"unit": unit, "destination": d, "op": op, "window": None,
+                   "ready": False, "reason": "", "session": unit.snapshot().session,
+                   "device": self._unit_identity(unit), "owner_id": None}
+        if self.config.load_verify_fraction == 0:
+            context["reason"] = "disabled"
+            return context
+        caps = unit.capabilities().counter_sampling
+        if not caps.assist_bursts:
+            context["reason"] = "unsupported"
+            return context
+        owner = self.buffer_owners.get(d.head)
+        if (owner is None or owner.destination != d or owner.state != "enabled"
+                or owner.session != context["session"] or owner.direction != "feed"):
+            context["reason"] = "regulated assist owner is unavailable or changed"
+            return context
+        context["owner_id"] = owner.owner_id
+        window = "%s:load-verify:1" % op
+        context["window"] = window
+        answered = []
+        def ready(ok, reason):
+            context["ready"] = bool(ok)
+            context["reason"] = str(reason or "")
+            answered.append(True)
+        reply = unit.begin_assist_window(d.slot, owner.owner_id + ":start", window, "feed",
+                                         caps.min_interval_s, ready)
+        if not reply.ok:
+            context["window"] = None
+            context["reason"] = "sampling start refused: " + (reply.reason or "unknown reason")
+            return context
+        deadline = self.clock.now() + min(5.0, self.config.action_timeout_s)
+        while not answered and self.clock.now() < deadline:
+            self.config.pump()
+        if not answered or not context["ready"]:
+            unit.cancel_assist_window(window, context["reason"] or "baseline was not accepted")
+            context["window"] = None
+            context["reason"] = context["reason"] or "baseline was not accepted before finish_load"
+        return context
+
+    def _finish_load_verification(self, context, action):
+        unit, d = context["unit"], context["destination"]
+        target = finish_load_report(action)
+        sampler = None
+        unavailable = context["reason"]
+        window = context.get("window")
+        if window is not None:
+            completed = []
+            required = (self.config.load_verify_fraction * target.extruded_mm
+                        if target is not None and target.extruded_mm is not None else 0.0)
+            caps = unit.capabilities().counter_sampling
+            reply = unit.finish_assist_window(window, min(.5, caps.max_interval_s), required,
+                                              completed.append)
+            if not reply.ok:
+                unavailable = reply.reason or "assist counter window could not close"
+                unit.cancel_assist_window(window, unavailable)
+            else:
+                deadline = self.clock.now() + min(5.0, self.config.action_timeout_s)
+                while not completed and self.clock.now() < deadline:
+                    self.config.pump()
+                if completed:
+                    candidate = completed[0]
+                    snap = unit.snapshot()
+                    owner = self.buffer_owners.get(d.head)
+                    correlated = (candidate.unit == d.unit and candidate.slot == d.slot
+                                  and candidate.session == context["session"]
+                                  and candidate.device == context["device"]
+                                  and candidate.assist_op_id == context["owner_id"] + ":start"
+                                  and candidate.direction == "feed" and snap.connected
+                                  and snap.session == context["session"]
+                                  and self._unit_identity(unit) == context["device"]
+                                  and owner is not None and owner.owner_id == context["owner_id"]
+                                  and owner.destination == d and owner.state == "enabled")
+                    if correlated:
+                        sampler = candidate
+                    else:
+                        unavailable = "assist counter window correlation changed"
+                else:
+                    unit.cancel_assist_window(window, "assist counter window did not settle")
+                    unavailable = "assist counter window did not settle"
+        verification = classify_load_verification(
+            1, self.config.load_attempts, self.config.load_verify_fraction,
+            target, sampler, unavailable)
+        self.load_verify = verification.status()
+        if sampler is not None:
+            raw = sampler.status()
+            samples = raw.get("samples", [])
+            # Logs retain bounded raw evidence; status receives only the compact DTO above.
+            raw["samples"] = samples[:64]
+            raw["samples_omitted"] = max(0, len(samples) - 64)
+            logging.info("openace: load verification samples %s",
+                         json.dumps(raw, sort_keys=True, separators=(",", ":")))
+        logging.info("openace: load verification %s",
+                     json.dumps(self.load_verify, sort_keys=True, separators=(",", ":")))
+        return verification
 
     def _change_filament(self, tool: int, d: Destination, ident: Optional[FilamentIdentity], load: HeadLoad,
                          old: Optional[Destination], load_temp: float, op: str) -> Outcome:
+        self.load_verify = None
         unit = self.units[d.unit]
         adaptive_sources = self._selection_adaptive_sources
         if not adaptive_sources and (load.state == "unknown" or (load.state == "empty" and not load.verified_empty) \
                 or (load.state == "loaded" and not load.verified)):
             return self._fail("unload", "head %s loaded state is not verified; run OPENACE_RECOVER HEAD=%s" % (d.head, d.head), op, d.head)
+        if adaptive_sources and old is None and \
+                self._presence(d.head, self.printer.capabilities().heads[d.head]) is not False:
+            # D3 ("pause for now"): with hub sources too, unresolved head provenance is refused before
+            # anything moves; candidates are never retracted to guess which one is in the head.
+            why = self._unattributed_head_refusal(d.head, adaptive_sources)
+            self.adaptive_status = {"state": "unattributed", "attempts": [], "source": str(d),
+                                    "learned": None, "reason": str(why),
+                                    "failure_classes": sorted(classes_of(why))}
+            self._pause(tool, d, "attribution", str(why))
+            return self._fail("attribution", str(why), op, d.head)
         # From here on filament may move. The disk says "unknown" for this head until the change
         # completes: a crash or shutdown midway cannot resurrect the old
         # load, and recovery does not depend on a successful save during the shutdown itself.
@@ -667,10 +1200,11 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
                              "fix persistence (save_variables) and retry", op, d.head)
             self.loaded.set(d.head, load)          # nothing moved: the verified record still holds
             return out
-        if not self._action("park", d.head, op, lambda sub: self.printer.park(d.head, sub)):
+        park = self._action("park", d.head, op, lambda sub: self.printer.park(d.head, sub))
+        if not park.ok:
             # The adapter's own evidence (D5: "no longer mounted after park: <dock/hall>") is the
             # reason the operator needs, when it gave one.
-            why = self.last_action_reason
+            why = park.reason
             return self._fail("park", "park did not complete%s" % (": %s" % why if why else ""), op, d.head)
         # After selection and park, before unload_prep, retract and feed (R-runout): the vendor's
         # sensor-enable effects are in place, and a quiet failure is a refusal before any motion.
@@ -681,21 +1215,23 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
             self._selection_adaptive_deadline = self.clock.now() + self.config.adaptive_timeout_s
         if old is not None:
             unload_temp = float(load.identity.nozzle_temp) if load.identity and load.identity.nozzle_temp else load_temp
-            if not self._heater_ready(d.head, unload_temp, op + ":unload_heat"):
+            if not self.motion_executor.heater_ready(
+                    d.head, unload_temp, op + ":unload_heat", self.config.heat_timeout_s,
+                    self.config.ready_band_c).ok:
                 return self._fail("unload", "head %s did not reach unload temperature %.0f" % (d.head, unload_temp), op, d.head)
             why = self._automatic_unload(self._selection_unload_recipe, op)
             retry_reasons = []
-            while why and self._unload_retryable(why) and len(retry_reasons) < self.config.unload_retries \
-                    and not self._aborting(op) \
+            while why and self._unload_retryable(why, old.unit) and len(retry_reasons) < self.config.unload_retries \
+                    and not self._aborting(op) and not self._closed(op) \
                     and (self._unload_needs_reseat(old) or self._selection_unload_recipe.get("adaptive")):
                 # (a non-adaptive clearance stall has no measured progress to resume from: pause instead)
                 # Operator (2026-09-20): a stuck unload is re-seated (filament advanced back into the
                 # head) and tried again, up to unload_retries; only then does openACE pause.
-                retry_reasons.append(why)
+                retry_reasons.append(str(why))
                 if self._unload_needs_reseat(old):
                     reseat = self._reseat_for_unload(old, load, unload_temp, op)
                     if reseat:
-                        why = "%s; re-seat failed: %s" % (why, reseat)
+                        why = why.amended("%s; re-seat failed: %s" % (why, reseat))
                         break
                     why = self._automatic_unload(self._selection_unload_recipe, op, retry=True)
                 else:
@@ -704,11 +1240,15 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
             if retry_reasons:
                 self.unload_status["retries"] = retry_reasons
             if why:
+                why = str(why)                     # status and pause carry plain JSON text
                 self.unload_status["state"] = "failed"
                 self.unload_status["reason"] = why
                 self._pause(tool, d, "unload", why)
                 return self._fail("unload", why, op, d.head)
-            self.loaded.set(d.head, HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
+        # I4 (F1): every yielding step below is followed by this check; an abort that ran inside an
+        # event callback finished the operation and cleared its own flag.
+        if self._closed(op):
+            return self._fail("heat", self._closed(op), op, d.head)
         if load_temp:
             r = self.printer.set_temp(d.head, load_temp, op + ":heat")
             if not r.ok:
@@ -717,52 +1257,73 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         if presence_error:
             return self._fail("feed", presence_error, op, d.head)
         caps = self.printer.capabilities().heads[d.head]
-        self._track_slot(op, d.unit, d.slot)
+        self.operation_manager.handle(op).track_slot(d.unit, d.slot)
         if caps.toolhead_sensor:
             if adaptive_sources:
                 why = self._adaptive_arrive(d, old, self._selection_unload_recipe, adaptive_sources, op)
                 if why:
+                    self.adaptive_status["failure_classes"] = sorted(classes_of(why))
+                    why = str(why)                 # status and pause carry plain JSON text
                     self.adaptive_status["state"] = "failed"
                     self.adaptive_status["reason"] = why
                     self._pause(tool, d, "feed", why)
                     return self._fail("feed", why, op, d.head)
             elif self._buffer_required(d) and getattr(self.config, "adaptive_probe_mode", "assist") == "assist" \
-                    and getattr(unit, "supports_motion_telemetry", False):
+                    and measures_travel(unit):
                 # Operator (2026-09-20): a plain load is the ACE's auto-advance too -- slices with the
                 # encoder read between them, never 50 mm chunks -- bounded like a swap probe.
                 why = self._assist_load(d, op)
                 if why:
+                    why = str(why)
                     self._pause(tool, d, "feed", why)
                     return self._fail("feed", why, op, d.head)
             else:
-                result = edge_feed(self, d, op)
+                result = self._edge_feed( d, op)
                 if not result.ok:
                     return self._fail("feed", result.reason, op, d.head)
+            # I6: from arrival on, an inlet edge away from present is history the commit must see,
+            # even when the level returns before the commit's own fresh read (N1).
+            self._watch_inlet(d.head)
             failed = self._capture(unit, d, caps, load_temp, op)
             if failed is not None:
                 return failed
+            if self._closed(op):        # the final extruder half's completion ran a callback abort
+                return self._fail("capture", self._closed(op), op, d.head)
             evidence = Evidence.BOTH
         else:
             mm = self.config.sensorless_load_mm.get(d.head)
             if not mm:
                 return self._fail("feed", "head %s has no sensor and no sensorless_load_mm" % d.head, op, d.head)
-            if not self._motion(unit, d.slot, op + ":feed", lambda sub: unit.feed(d.slot, mm, self.config.feed_timeout_s, sub),
-                                self.config.feed_timeout_s + 1):
-                return self._fail("feed", "length-based feed of %s failed: %s" % (d, self.last_motion_reason), op, d.head)
+            motion = self._motion(unit, d.slot, op + ":feed",
+                                  lambda sub: unit.feed(d.slot, mm, self.config.feed_timeout_s, sub),
+                                  self.config.feed_timeout_s + 1)
+            if not motion.ok:
+                return self._fail("feed", "length-based feed of %s failed: %s" % (d, motion.reason), op, d.head)
             evidence = Evidence.LENGTH_ONLY
-        if load_temp and not self._heater_ready(d.head, load_temp, op + ":load_heat"):
+        if self._closed(op):
+            return self._fail("feed", self._closed(op), op, d.head)
+        if load_temp and not self.motion_executor.heater_ready(
+                d.head, load_temp, op + ":load_heat", self.config.heat_timeout_s,
+                self.config.ready_band_c).ok:
             return self._fail("heat", "head %s did not reach %.0f before purge" % (d.head, load_temp), op, d.head)
+        if self._closed(op):
+            return self._fail("heat", self._closed(op), op, d.head)
         ucaps = unit.capabilities()
         assist_on = False
         if self._buffer_required(d):
             why = self._start_buffer(d, op)
             if why:
                 return self._fail("assist", why, op, d.head)
-        elif ucaps.feed_assist and (ucaps.assist_device_bounded or ucaps.stop_survives_disconnect):
-            assist_on = unit.assist(d.slot, True, op + ":assist").ok
+            if self._closed(op):
+                if d.head in self.buffer_owners:
+                    self._stop_buffer(d.head)      # started across the abort: switch it off again
+                return self._fail("assist", self._closed(op), op, d.head)
+        elif ucaps.assist.kind != ASSIST_NONE and (ucaps.assist.bounded or ucaps.stop_survives_disconnect):
+            assist_on = unit.assist(d.slot, True, op + ":assist",
+                                    purpose=AssistUse.REGULATED_PULL).ok
             if assist_on:
                 token = (d.unit, d.slot, op)
-                self._assist_tokens[(d.unit, d.slot)] = op
+                self.operation_manager.set_assist_token(d.unit, d.slot, op)
                 self.clock.schedule(self.clock.now() + self.config.assist_max_s, lambda: self._assist_expire(token))
         from_tool = self._head_tool.get(d.head)   # read BEFORE anything below could clear it for d.head
         if from_tool is not None:
@@ -778,15 +1339,43 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         else:
             purge = None
             self.last_note = "purge unknown: no provenance"
-        ok = self._action("finish_load", d.head, op, lambda sub: self.printer.finish_load(d.head, purge or 0.0, sub))
+        verify_context = self._begin_load_verification(unit, d, op)
+        try:
+            finish_load = self._action(
+                "finish_load", d.head, op,
+                lambda sub: self.printer.finish_load(d.head, purge or 0.0, sub))
+        except Exception:
+            if verify_context.get("window") is not None:
+                unit.cancel_assist_window(verify_context["window"], "finish_load raised")
+            raise
+        verification = self._finish_load_verification(verify_context, finish_load)
         if assist_on:
-            expired = self._assist_tokens.pop((d.unit, d.slot), None) is None   # token gone = expiry already fired
+            # The assist-off stop runs even when the operation closed meanwhile: it ends motion.
+            expired = self.operation_manager.pop_assist_token(d.unit, d.slot) is None
             if not expired and not self._confirmed_stop(unit, d.slot, op + ":assist_off", assist=True):
                 return self._fail("finish_load", "could not confirm feed assist stopped on %s" % d, op, d.head)
-            if op in self._assist_failed:
-                return self._fail("finish_load", self._assist_failed[op], op, d.head)
-        if not ok:
+            assist_failure = self.operation_manager.assist_failure(op)
+            if assist_failure:
+                return self._fail("finish_load", assist_failure, op, d.head)
+        if self._closed(op):
+            # I4 (F1): an abort during the purge or its verification window wins over the purge's
+            # own completion; the abort's interrupted-unknown record stands, nothing is committed.
+            return self._fail("finish_load", self._closed(op), op, d.head)
+        if not finish_load.ok:
             return self._fail("finish_load", "finish_load failed", op, d.head)
+        # Track 1 I6 (N1): a verified commit needs CURRENT head evidence. The arrival edge is history;
+        # the inlet is read again now, after the purge and its final barrier.
+        lost = self._inlet_continuity_lost(d, caps)
+        if lost:
+            out = self._fail("finish_load", lost, op, d.head)
+            # After the abort's own interrupted-unknown: the source stays on record as history, and a
+            # presence that returns later does not upgrade it.
+            self.loaded.mark_continuity_unestablished(d.head, d, ident or FilamentIdentity())
+            return out
+        if self._closed(op):            # immediately before the registry commit
+            return self._fail("finish_load", self._closed(op), op, d.head)
+        # Stage 4 observes negative verification but deliberately preserves today's successful-load
+        # decision. Stage 5 alone may consume VERIFY_FAILED to retry.
         self.loaded.set(d.head, HeadLoad.loaded(d, ident or FilamentIdentity(), evidence))
         self._adaptive_save_success()
         # ACE 2 feed assist feeds WITHOUT BOUND when nothing holds the filament (live incident,
@@ -797,18 +1386,20 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
             if not self._stop_buffer(d.head):
                 self.last_note = (self.last_note + "; " if self.last_note else "") + \
                     "assist-off after load unconfirmed; run OPENACE_RECOVER"
-        note = self._restore_quieted(op)
+        note = self.operation_manager.restore_quieted(op)
         if note:
             self.last_note = (self.last_note + "; " + note) if self.last_note else note
+        if self._closed(op):            # the assist-off above yields: an abort there undid the commit
+            return self._fail("finish_load", self._closed(op), op, d.head)
         return Outcome(True, "done", "", op)
 
-    # "reports no filament" is deliberately absent: the filament has left the ACE gear, and another
-    # retract is what pulled it out (2026-09-20).
-    UNLOAD_RETRYABLE = ("no-progress", "still reads present", "fresh clear edge",
-                        "ACE reverse failed", "stalled", "catch-up budget", "did not clear")
-
-    def _unload_retryable(self, why):
-        return any(k in why for k in self.UNLOAD_RETRYABLE)
+    def _unload_retryable(self, why, unit_id=None):
+        """Track 1 (I3): the decision reads the typed failure classes (`UnloadFailure`), never the
+        reason text; an untyped reason is not retryable. Nothing retries over an unresolved stop on the
+        source unit, whatever the class says."""
+        if not getattr(why, "retryable", False):
+            return False
+        return not (unit_id is not None and self._unit_stop_refusal(unit_id))
 
     def _unload_needs_reseat(self, old):
         """A retry re-seats only when the filament never cleared the inlet (stuck in the reverse-to-
@@ -875,52 +1466,85 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         reference = record[1] if record and record[0] == key else 0.0
         if speed <= 0 or reference < 300:
             return 0.0, False, False, ""
-        cap = int(getattr(self.units[d.unit].capabilities(), "max_feed_mm", 0) or 0) or 1500
+        cap = int(self.units[d.unit].capabilities().max_feed_mm or 0) or 1500
         fast_mm = int(min(cap, math.floor(reference * float(self.config.fast_load_fraction))))
         if fast_mm < 100:
             return 0.0, False, False, ""
         sub = "%s:adaptive:%s:fast" % (op, serial)
-        self._track_slot(op, d.unit, d.slot)
-        feed = edge_feed(self, d, sub, total_override=fast_mm, tail_override=0,
+        why = self._closed(op)
+        if why:
+            return 0.0, False, False, why
+        self.operation_manager.handle(op).track_slot(d.unit, d.slot)
+        feed = self._edge_feed( d, sub, total_override=fast_mm, tail_override=0,
                          timeout_override=max(30.0, fast_mm / max(1, speed) + 15.0), command_limit=1,
-                         chunk_mm=fast_mm, speed=speed)
+                         chunk_mm=fast_mm, speed=speed,
+                         operation=self.operation_manager.handle(op))
         travel = float(feed.travel_mm or 0.0)
+        classes = feed.classes
         self.adaptive_status.setdefault("attempts", []).append(
             {"source": str(d), "fast_leg": {"mm": fast_mm, "speed": speed, "travel_mm": travel,
-                                            "arrived": feed.ok, "contact": feed.contact, "reason": feed.reason}})
+                                            "arrived": feed.ok, "contact": feed.contact, "reason": str(feed.reason),
+                                            "classes": sorted(classes), "command_count": len(feed.attempts)}})
         if feed.ok:
             return travel, True, False, ""
         # Live 2026-09-20: a 1202 mm fast leg read 1186 (16 mm short, one command allowed), the
         # "catch-up budget" wording was taken for contact, and the whole approach was retreated five
         # times over. Real travel is never contact: the auto-advance simply finishes the route. Only
-        # a leg that barely moved (slip or a jam right at the start) counts as contact.
-        if travel < 10.0 and (feed.contact or "no-progress" in feed.reason or "catch-up budget" in feed.reason):
+        # a leg that barely moved (slip or a jam right at the start) counts as contact -- the MEASURED
+        # travel decides that, not the spent command limit (track 1: typed classes, never the text).
+        # Physical under-advance, explicitly (review F10): the unit's own NO_PROGRESS verdict on the
+        # command (observed < min(5 mm, 10 % of it)) AND under 10 mm in all. BUDGET_EXHAUSTED alone
+        # says only that this leg's one command is spent: its measured progress is credited and the
+        # auto-advance carries on within the load's shared budget.
+        under_advanced = feed.contact or (FC.NO_PROGRESS in classes and travel < 10.0)
+        if shortfall(classes) and under_advanced:
             return travel, False, True, ""
-        if feed.contact or "no-progress" in feed.reason or "catch-up budget" in feed.reason \
-                or "distance budget exhausted" in feed.reason:
+        if shortfall(classes):
             return travel, False, False, ""          # the fast leg is done; the auto-advance finishes
         return travel, False, False, feed.reason
 
-    def _overfeed_retract(self, d, op, serial, fed, frozen):
-        """Auto-advance ran past the expected arrival distance: pull back what was fed (one command)
-        before stopping, so a loose tube or dead sensor cannot pile filament out of the path."""
-        if not getattr(self.config, "adaptive_auto_retract", True) or fed <= 0:
-            return None
-        cap = int(getattr(self.units[d.unit].capabilities(), "max_feed_mm", 0) or 0) or 1500
+    def _overfeed_retract(self, d, op, serial, fed, frozen, command_limit=None):
+        """Auto-advance ran past the expected arrival distance: pull back what was fed before stopping,
+        so a loose tube or dead sensor cannot pile filament out of the path.
+
+        Returns what happened, so a caller about to move ANOTHER source through the same hub can tell
+        whether this one is really out of the way (Codex, 2026-09-26): `withdrawn_mm` measured back,
+        `remaining_mm` still out, `command_count` issued, and `reason` when a command failed or showed
+        no travel."""
+        summary = {"reason": "", "withdrawn_mm": 0.0, "remaining_mm": float(max(fed, 0)), "command_count": 0}
+        if not getattr(self.config, "adaptive_auto_retract", True):
+            summary["reason"] = TypedFailure({FC.INSPECT}, "automatic retract is disabled")
+            return summary
+        if fed <= 0:
+            summary["remaining_mm"] = 0.0
+            return summary
+        cap = int(self.units[d.unit].capabilities().max_feed_mm or 0) or 1500
         remaining = float(math.ceil(fed))
-        back = None
         # Live 2026-09-20: 2749 mm fed, one 1542 mm command came back; the rest must come back too.
         for n in range(8):
             if remaining <= 0:
                 break
+            left = None if command_limit is None else int(command_limit) - summary["command_count"]
+            if left is not None and left <= 0:
+                summary["reason"] = TypedFailure({FC.BUDGET_EXHAUSTED},
+                                                 "attempt budget exhausted while pulling the filament back")
+                break
+            kwargs = {} if left is None else {"command_limit": left}
             back = self._adaptive_backoff(d, op, "%s.%d" % (serial, n), int(min(cap, remaining)), frozen=frozen,
-                                          rollback=True, require_clear=False)
+                                          rollback=True, require_clear=False, **kwargs)
+            summary["command_count"] += int(back.get("command_count", 1) or 1)
             self.adaptive_status["attempts"].append({"source": str(d), "overfeed_retract": back})
             actual = back.get("actual_mm")
-            if back.get("reason") or not isinstance(actual, (int, float)) or actual <= 0:
+            if back.get("reason") or not isinstance(actual, (int, float)) or not math.isfinite(actual) or actual <= 0:
+                summary["reason"] = back.get("reason") or TypedFailure(
+                    {FC.NO_PROGRESS if isinstance(actual, (int, float)) and math.isfinite(actual) else FC.INSPECT},
+                    "no measured reverse travel")
                 break
             remaining -= float(actual)
-        return back
+            summary["withdrawn_mm"] += float(actual)
+        summary["remaining_mm"] = max(0.0, remaining)
+        summary["classes"] = sorted(classes_of(summary["reason"]))
+        return summary
 
     def _assist_load(self, d, op, retries=None):
         """Feed a single known source to its head's inlet with the ACE's auto-advance."""
@@ -930,7 +1554,16 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         expected = (float(learned) + self.config.adaptive_arrival_margin_mm) if learned else self.config.adaptive_arrival_cap_mm
         deadline = self.clock.now() + self.config.adaptive_timeout_s
         self.adaptive_status = {"state": "loading", "attempts": [], "source": str(d), "learned": None}
-        travel, arrived, contact, why = self._fast_leg(d, op, 0, frozen)
+        # Review F7: ONE command budget, `adaptive_attempts` hardware commands, shared by the fast leg,
+        # every probe and its catch-ups and the nudge; each is charged the commands it actually issued.
+        # The pull-back a contact needs keeps LOAD_PULL_BACK_RESERVE of it: forward motion may not
+        # spend that (00 §6, the minimal form; the full cleanup envelope is track 3).
+        def forward_left():
+            return int(self.config.adaptive_attempts) - serial - LOAD_PULL_BACK_RESERVE
+        travel, arrived, contact, why = (self._fast_leg(d, op, 0, frozen) if forward_left() >= 1
+                                         else (0.0, False, False, ""))
+        row = (self.adaptive_status["attempts"][-1] if self.adaptive_status["attempts"] else {}).get("fast_leg")
+        serial += int((row or {}).get("command_count", 0) or 0)
         if why:
             return why
         forward += travel
@@ -938,18 +1571,24 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
             self.adaptive_status["state"] = "arrived"
             return ""
         if contact:
-            serial += 1
-            self._overfeed_retract(d, op, serial, forward, frozen)
+            serial, why = self._load_pull_back(d, op, serial, forward, frozen)
+            if why:
+                return why
             return ("%s:%d met resistance after %.0f mm on the fast leg before reaching the %s inlet; "
                     "filament pulled back; inspect the path, then RESUME" % (d.unit, d.slot, forward, d.head))
-        while serial < self.config.adaptive_attempts:
+        while forward_left() >= 1:
+            if self._closed(op):
+                return self._closed(op)
             if self._aborting(op):
                 return "load aborted: " + self._aborting(op)
             if self.clock.now() >= deadline:
                 return "load time budget exhausted; inspect the filament path"
+            limit = forward_left()
             serial += 1
-            obs = self._adaptive_assist_probe(d, op, serial, time_s=min(self.config.adaptive_probe_s, deadline - self.clock.now()),
-                                              frozen=frozen, require_park=False)   # the park action verified it moments ago
+            obs = self._adaptive_probe(d, op, serial, time_s=min(self.config.adaptive_probe_s, deadline - self.clock.now()),
+                                       frozen=frozen, command_limit=limit,
+                                       require_park=False)   # the park action verified it moments ago
+            serial += max(1, int(obs.get("command_count", 1) or 1)) - 1
             self.adaptive_status["attempts"].append({"source": str(d), "probe": dict(obs)})
             if obs["reason"]:
                 return obs["reason"]
@@ -960,12 +1599,45 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
             if obs["arrived"]:
                 self.adaptive_status["state"] = "arrived"
                 return ""
+            if (obs.get("contact") and float(travel) < 10.0 and not self.adaptive_status.get("nudged")
+                    and forward_left() >= 2):
+                # room for the two nudge commands AND the pull-back a contact then needs (Codex)
+                # Live 2026-09-27: yellow sat a few mm short of h2's inlet after an unload, and five
+                # auto-advance probes moved it 0 mm -- the assist feeds only while something downstream
+                # pulls, and nothing was. A plain feed does not depend on that: one short one, stopped by
+                # the inlet edge and bounded, before this counts as a stall.
+                self.adaptive_status["nudged"] = True
+                # Two 50 mm commands (edge_feed's chunk; the established per-command bound), so the
+                # whole ~88 mm an unload can leave is covered (Codex, 2026-09-27).
+                nudge = self._edge_feed( d, "%s:adaptive:%d:nudge" % (op, serial + 1),
+                                  total_override=ASSIST_NUDGE_MM, tail_override=0, timeout_override=30.0,
+                                  command_limit=2, operation=self.operation_manager.handle(op))
+                serial += max(1, len(getattr(nudge, "attempts", None) or []) or 1)
+                self.adaptive_status["attempts"].append(
+                    {"source": str(d), "nudge": {"travel_mm": float(nudge.travel_mm or 0.0),
+                                                 "arrived": nudge.ok, "reason": str(nudge.reason),
+                                                 "classes": sorted(nudge.classes)}})
+                if nudge.ok:
+                    self.adaptive_status["state"] = "arrived"
+                    return ""
+                reason = nudge.reason or ""
+                # Track 1 (I3): typed. Only a measured shortfall (stalled, its two commands spent, or
+                # its envelope fed) is the path's resistance; anything else ends the load.
+                physical = getattr(nudge, "contact", False) or shortfall(nudge.classes)
+                if not physical:
+                    # A session change, bad telemetry or an unconfirmed stop is not resistance: say what
+                    # it was, and move nothing further (Codex, 2026-09-27).
+                    return "the nudge toward the %s inlet failed: %s" % (d.head, reason or "unknown")
+                forward += float(nudge.travel_mm or 0.0)
+                if float(nudge.travel_mm or 0.0) >= 10.0:
+                    continue                     # it moves after all: the auto-advance carries on
             if obs.get("contact"):
                 # Operator (2026-09-20): a stuck load pulls back to where it started and tries again,
                 # up to load_retries, before openACE pauses.
                 done = self.adaptive_status.setdefault("load_retries", 0)
-                serial += 1
-                self._overfeed_retract(d, op, serial, forward, frozen)
+                serial, why = self._load_pull_back(d, op, serial, forward, frozen)
+                if why:
+                    return why
                 limit = self.config.load_retries if retries is None else retries
                 if done < limit:
                     self.adaptive_status["load_retries"] = done + 1
@@ -974,12 +1646,33 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
                 return ("%s:%d met resistance before reaching the %s inlet on %d attempts; filament pulled back; "
                         "inspect the spool and path, then RESUME" % (d.unit, d.slot, d.head, done + 1))
             if forward > expected:
-                serial += 1
-                self._overfeed_retract(d, op, serial, forward, frozen)
+                serial, why = self._load_pull_back(d, op, serial, forward, frozen)
+                if why:
+                    return why
                 return ("%s:%d fed %.0f mm without the %s inlet tripping (expected arrival within %.0f mm); "
-                        "fed length retracted; inspect the inlet sensor and the tube at the head"
-                        % (d.unit, d.slot, forward, d.head, expected))
+                        "fed length retracted; %s"
+                        % (d.unit, d.slot, forward, d.head, expected, no_arrival_text(
+                            d.head, forward, "%s:%d measured by the ACE encoder; expected arrival within %.0f mm"
+                            % (d.unit, d.slot, expected))))
         return "load attempt budget exhausted; inspect the filament path"
+
+    def _load_pull_back(self, d, op, serial, forward, frozen):
+        """Pull a stalled or overfed load back to where it started, within what is left of the attempt
+        budget (at least one command: this is the safe direction), counting every command it sends.
+        Returns (serial, reason); a reason means the filament may still be out, and nothing else may
+        move (Codex, 2026-09-27)."""
+        serial += 1
+        left = max(1, int(self.config.adaptive_attempts) - serial + 1)
+        back = self._overfeed_retract(d, op, serial, forward, frozen, command_limit=left) or {}
+        serial += max(0, int(back.get("command_count", 1) or 1) - 1)
+        if back.get("reason") or float(back.get("remaining_mm", 0.0) or 0.0) > 0:
+            return serial, TypedFailure(
+                classes_of(back.get("reason")) | {FC.INSPECT},
+                "%s:%d could not be pulled all the way back (%.0f of %.0f mm: %s); inspect the "
+                "path before anything else moves"
+                % (d.unit, d.slot, float(back.get("withdrawn_mm", 0.0) or 0.0), forward,
+                   back.get("reason") or "short"))
+        return serial, ""
 
     @staticmethod
     def capture_steps(capture_mm: int, step_mm: int):
@@ -1004,38 +1697,91 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         Outcome, or None when every step completed.
         """
         steps = self.capture_steps(caps.capture_mm, caps.capture_step_mm)
-        if not self._heater_ready(d.head, load_temp, op + ":capture_heat"):
+        if not self.motion_executor.heater_ready(
+                d.head, load_temp, op + ":capture_heat", self.config.heat_timeout_s,
+                self.config.ready_band_c).ok:
             return self._fail("capture", "head %s did not reach %.0f before capture step 0" % (d.head, load_temp), op, d.head)
         for i, mm in enumerate(steps):
             which = "capture step %d of %d (%d mm)" % (i, len(steps), mm)
+            if self._closed(op):
+                return self._fail("capture", self._closed(op), op, d.head)
             if self._aborting(op):
                 return self._fail("capture", "aborted before the ACE half of %s: %s" % (which, self._aborting(op)), op, d.head)
             sub = "%s:capture:%d:ace" % (op, i)
-            if getattr(unit, "supports_motion_telemetry", False):
-                why = capture_feed(self, unit, d, sub, mm)
-                if why:
-                    return self._fail("capture", why, op, d.head)
-            else:
-                if not self._motion(unit, d.slot, sub,
-                                    lambda s, mm=mm: unit.feed(d.slot, mm, self.config.capture_step_timeout_s, s),
-                                    self.config.capture_step_timeout_s + 1):
-                    return self._fail("capture", "the ACE half of %s failed on %s: %s"
-                                      % (which, d, self.last_motion_reason), op, d.head)
-                if not self._confirmed_stop(unit, d.slot, sub + ":stop"):
-                    return self._fail("capture", "could not confirm %s stopped after the ACE half of %s" % (d, which), op, d.head)
+            capture = self._capture_feed(unit, d, sub, mm)
+            if not capture.ok:
+                return self._fail("capture", "the ACE half of %s on %s: %s"
+                                  % (which, d, capture.reason), op, d.head)
+            if self._closed(op):
+                return self._fail("capture", self._closed(op), op, d.head)
             if self._aborting(op):
                 return self._fail("capture", "aborted before the extruder half of %s: %s" % (which, self._aborting(op)), op, d.head)
-            if not self._action("extrude", d.head, op,
-                                lambda s, mm=mm: self.printer.extrude(d.head, mm, s),
-                                sub="%s:capture:%d:ext" % (op, i)):
-                why = self.last_action_reason
+            extrude = self._action("extrude", d.head, op,
+                                   lambda s, mm=mm: self.printer.extrude(d.head, mm, s),
+                                   sub="%s:capture:%d:ext" % (op, i))
+            if not extrude.ok:
+                why = extrude.reason
                 return self._fail("capture", "the extruder half of %s failed on head %s%s"
                                   % (which, d.head, ": %s" % why if why else ""), op, d.head)
         return None
 
     # ----- primitives -----
-    def _arm(self, predicate: Callable[[Event], bool], timeout_s: float, op: str) -> Waiter:
-        return self.scheduler.wait_for(predicate, timeout_s, op)
+    def _edge_feed(self, d, op, on_attempt=None, on_done=None, on_rejected=None,
+                   total_override=None, tail_override=None, timeout_override=None,
+                   command_limit=None, chunk_mm=None, speed=None, operation=None):
+        """Compose the workflow's live facts into the explicit sensor-feed ports."""
+        unit = self.units[d.unit]
+        operation = operation or self.operation_manager.handle(
+            self.operation_manager.owner_for_scope(op) or op)
+        plan = EdgeFeedPlan(
+            op,
+            self.config.feed_to_sensor_mm if total_override is None else total_override,
+            self.config.feed_retry_mm if tail_override is None else tail_override,
+            int(chunk_mm or 50), int(speed) if speed else None,
+            self.config.feed_timeout_s if timeout_override is None else timeout_override,
+            self.config.stop_confirm_s,
+            command_limit)
+        ports = EdgeFeedPorts(
+            self.clock.now, lambda: self.units.get(d.unit),
+            lambda: self._aborting(op) or self._closed(op),     # I4: before every chunk
+            lambda: self._unit_identity(unit), lambda: self.identities.get(identity_key(d)),
+            lambda: self.printer.capabilities().heads[d.head].toolhead_sensor,
+            lambda: self._presence(d.head, self.printer.capabilities().heads[d.head]),
+            lambda: bool(self.stop_pending.get(d.unit)),
+            lambda session, sub: self._measured_travel(d.unit, session, sub),
+            self._observation_record)
+        self.edge_feed_status = {
+            "op_id": op, "destination": str(d), "attempts": []}
+
+        def publish(attempts):
+            self.edge_feed_status["attempts"] = [attempt.status() for attempt in attempts]
+
+        result = edge_feed(self.motion_executor, operation, d, unit, plan, ports,
+                           on_attempt, on_done, on_rejected, publish)
+        self.edge_feed_status.update(**{
+            "op_id": op, "destination": str(d),
+            "attempts": [attempt.status() for attempt in result.attempts],
+            "ok": result.ok, "reason": result.reason, "contact": result.contact,
+            "travel_mm": result.travel_mm})
+        return result
+
+    def _capture_feed(self, unit, d, sub, mm, operation=None):
+        operation = operation or self.operation_manager.handle(
+            self.operation_manager.owner_for_scope(sub) or sub)
+        plan = CaptureFeedPlan(mm, self.config.capture_step_timeout_s + 1,
+                               self.config.capture_step_timeout_s,
+                               self.config.stop_confirm_s)
+        ports = CaptureFeedPorts(
+            self.clock.now, lambda: self._aborting(sub) or self._closed(sub),
+            lambda: self._unit_identity(unit),
+            lambda: self._unit_stop_refusal(d.unit),
+            lambda session, part: self._measured_travel(d.unit, session, part))
+        return capture_feed(self.motion_executor, operation, unit, d, sub, plan, ports)
+
+    def _arm(self, predicate: Callable[[Event], bool], timeout_s: float, op: str,
+             operation_id: Optional[str] = None,
+             purpose: str = WaitPurpose.NORMAL) -> Waiter:
+        return self.motion_executor.arm(predicate, timeout_s, op, operation_id, purpose)
 
     def _settle(self, w: Waiter) -> Waiter:
         """Wait for a waiter, yielding to the reactor, and honour an abort request while waiting.
@@ -1044,40 +1790,10 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         The flag is set on the reactor thread by something that never takes the G-code mutex, which is
         the whole point: the change is holding that mutex itself.
         """
-        while w.result is None:
-            if self._aborting(w.op_id):
-                w.cancel()
-                break
-            self.config.pump()
-        return w
-
-    def _printer_event(self, kind: str, sub: str, timeout_s: float, issue: Callable[[str], object],
-                       verify: Callable[[], bool], op: Optional[str] = None) -> bool:
-        # N7, fix round 1: scoped on `sub`, like `_action` is, rather than "any pending abort". An
-        # unscoped check here meant `request_abort` called with no operation in flight left
-        # `abort_requested` set but `_aborting_ops` empty (nothing to `_finish_abort`), and every
-        # `_printer_event` would refuse immediately until the next `select_destination` cleared the
-        # flag -- an inconsistency `_action` never had, for no stated reason.
-        if self._aborting(sub):
-            return False
-        p0 = self.printer.snapshot()
-        w = self._arm(lambda e: e.source == "printer" and e.session == p0.session and e.seq > p0.seq
-                      and e.kind in (kind, EventKind.ACTION_FAILED) and e.op_id == sub, timeout_s, sub)
-        # Recorded at submission, matched by equality afterwards (R46), and carrying the session and
-        # the submission index so neither an older session nor an earlier action of this operation can
-        # be read as evidence about this one.
-        self._register_submission(sub, op or sub, p0.session)
-        r = issue(sub)
-        if not getattr(r, "ok", False):
-            w.cancel()
-            return False
-        self._settle(w)
-        if self._aborting(sub) or w.result != "event" or w.event.kind != kind:
-            return False
-        return verify()
+        return self.motion_executor.settle(w)
 
     def _action(self, name: str, head: str, op: str, issue: Callable[[str], object],
-                sub: Optional[str] = None, timeout_s: Optional[float] = None) -> bool:
+                sub: Optional[str] = None, timeout_s: Optional[float] = None):
         """Run one printer action and wait for its completion event.
 
         The abort flag is checked BEFORE the action is issued and again AFTER it completes, because a
@@ -1086,155 +1802,41 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         returns, so an abort lands between the machine stopping and openACE issuing anything else.
 
         `sub` names the submission when one operation issues the same action more than once (the
-        capture half-steps, `<op>:capture:<i>:ext`); by default it is `<op>:<name>`. The adapter's
-        reason for a failure, when it gave one, is left in `last_action_reason`.
+        capture half-steps, `<op>:capture:<i>:ext`); by default it is `<op>:<name>`.
         """
-        self.last_action_reason = ""
-        self.last_action_data = {}
-        if self._aborting(op):
-            return False
-        sub = sub or (op + ":" + name)
-        p0 = self.printer.snapshot()
-        w = self._arm(lambda e: e.source == "printer" and e.session == p0.session and e.seq > p0.seq
-                      and e.kind in (EventKind.ACTION_DONE, EventKind.ACTION_FAILED) and e.op_id == sub and e.data.get("op") == name,
-                      self.config.action_timeout_s if timeout_s is None else timeout_s, op)
-        self._register_submission(sub, op, p0.session)   # op, session AND index, at submission (R46)
-        r = issue(sub)
-        if not getattr(r, "ok", False):
-            w.cancel()
-            self.last_action_reason = getattr(r, "reason", "") or "rejected"
-            return False
-        self._settle(w)
-        if w.result == "event":
-            self.last_action_data = dict(w.event.data)
-            self.last_action_reason = str(w.event.data.get("reason", "") or "")
-        else:
-            self.last_action_reason = w.result or ""
-        # An already-delivered completion does not bypass a pending abort (R38): the action finished,
-        # but the operation it belonged to has been told to stop, and the next one must not be issued.
-        if self._aborting(op):
-            return False
-        return w.result == "event" and w.event.kind == EventKind.ACTION_DONE
+        return self.motion_executor.action(
+            name, head, op, issue, sub,
+            self.config.action_timeout_s if timeout_s is None else timeout_s)
 
-    def _motion(self, unit: FilamentUnit, slot: int, sub: str, issue: Callable[[str], object], timeout_s: float) -> bool:
-        # N8, fix round 1: `_action` checks the abort flag before issuing; this did not, relying
-        # entirely on `_settle` cancelling the waiter after the command had already gone to the unit.
-        # Unreachable today -- the coordinator only yields to the reactor inside `_settle` and
-        # `_heater_ready`, and both callers of `_motion` are immediately preceded by an abort-checked
-        # step -- but the asymmetry is the kind that survives a refactor and then does not.
-        if self._aborting(sub):
-            self.last_motion_reason = "aborted"
-            return False
-        sess = unit.snapshot().session
-        w = self._arm(lambda e: e.source == unit.unit_id and e.session == sess and e.op_id == sub
-                      and e.kind in (EventKind.MOTION_DONE, EventKind.MOTION_FAULT), timeout_s, sub)
-        r = issue(sub)
-        if not getattr(r, "ok", False):
-            w.cancel()
-            self.last_motion_reason = r.reason if hasattr(r, "reason") else "rejected"
-            return False
-        self._settle(w)
-        self.last_motion_reason = (w.event.data.get("reason", w.event.kind) if w.event else w.result)
-        return w.result == "event" and w.event.kind == EventKind.MOTION_DONE
-
-    def _heater_ready(self, head: str, target: float, sub: str) -> bool:
-        """Wait for the head to reach `target`, and honour an abort while waiting (R45).
-
-        Heating is where a tool change spends most of its time, so an abort that could not end this wait
-        would take up to `heat_timeout_s` to be noticed. The heater is left at the operation's target --
-        turning it off is a decision for the printer's own end/cancel policy, not for an abort -- but the
-        operation fails here, at stage "heat", and its stop path still runs.
-        """
-        if self._aborting(sub):
-            return False
-        band = self.config.ready_band_c
-        p0 = self.printer.snapshot()
-        cur, tgt = p0.temps[head]
-        if abs(cur - target) < band and abs(tgt - target) < band:
-            return True
-        w = self._arm(lambda e: e.source == "printer" and e.session == p0.session and e.seq > p0.seq
-                      and e.kind == EventKind.HEATER_READY and e.data.get("head") == head
-                      and abs(e.data.get("target", -1) - target) < 1.0, self.config.heat_timeout_s, sub)
-        if abs(cur - target) >= band or abs(tgt - target) >= 1.0:
-            if not self.printer.set_temp(head, target, sub).ok:
-                w.cancel()
-                return False
-        while w.result is None:
-            if self._aborting(sub):
-                w.cancel()
-                return False
-            self.config.pump()
-            if w.result == "cancelled":
-                return False
-            cur, tgt = self.printer.snapshot().temps[head]
-            if abs(cur - target) < band and abs(tgt - target) < band:
-                w.cancel()
-                return not self._aborting(sub)     # readiness reached, but the operation is over
-        if w.result != "event" or self._aborting(sub):
-            return False
-        cur, tgt = self.printer.snapshot().temps[head]
-        return abs(cur - target) < band and abs(tgt - target) < band
+    def _motion(self, unit: FilamentUnit, slot: int, sub: str, issue: Callable[[str], object], timeout_s: float,
+                wait_purpose: str = WaitPurpose.NORMAL):
+        return self.motion_executor.motion(unit, slot, sub, issue, timeout_s, wait_purpose)
 
     def _confirmed_stop(self, unit: FilamentUnit, slot: int, sub: str, assist: bool = False) -> bool:
-        """Issue stop (or assist-off) and require the driver's correlated evidence that it took effect.
+        return self.motion_executor.stop(
+            unit, slot, sub, assist, self.config.stop_confirm_s).confirmed
 
-        The ONLY thing that confirms a stop is a MOTION_STOPPED event for THIS stop command, which the
-        driver emits from a per-slot status sample taken after the command's own completion barrier
-        (phase-3 R4/R20). The snapshot fallback this used to accept -- "the unit's sequence advanced and
-        the slot does not look busy" -- is gone: the unit's sequence advances for every observation,
-        including one already in flight when the stop was sent and one about a different slot, so it
-        could confirm a stop that nothing had answered. Anything else records stop_pending.
-        """
-        # The driver's MOTION_STOPPED sample occasionally misses the confirmation window after a
-        # move that has already completed (live 2026-09-19: back-off, edge feed and capture all
-        # tripped on it). One fresh stop command and window are tried before recording an
-        # unresolved stop. No filament motion is issued by a retry.
-        session = unit.snapshot().session
-        for attempt in range(2):
-            token = sub if attempt == 0 else sub + ":retry"
-            s0 = unit.snapshot()
-            if not s0.connected or s0.session != session:
-                break
-            w = self._arm(lambda e, token=token: e.source == unit.unit_id and e.session == s0.session
-                          and e.seq > s0.seq and e.kind == EventKind.MOTION_STOPPED and e.op_id == token,
-                          self.config.stop_confirm_s, token)
-            r = unit.assist(slot, False, token) if assist else unit.stop(slot, token)
-            if not r.ok:
-                w.cancel()
-                break
-            self._settle(w)
-            if w.result == "event":
-                return True
-            # Live 2026-09-20 (in-print capture): both windows missed the MOTION_STOPPED event while
-            # the driver's own stop guard had already confirmed the stop from guarded idle samples.
-            # The driver's evidence is the same evidence the event carries; a missed window must not
-            # halt a print (operator rule). This is never a snapshot guess: it is the driver's record
-            # of THIS stop command.
-            diag = getattr(unit, "stop_delivery_diagnostics", None)
-            live = unit.snapshot()
-            if diag is not None and live.connected and live.session == session:
-                try:
-                    state = str((diag(slot, token) or {}).get("state", ""))
-                except Exception:
-                    state = ""
-                if state.startswith("confirmed"):
-                    return True
-        self.stop_pending[unit.unit_id] = True
-        return False
+    def _arm_stop(self, unit, token, snap, timeout_s):
+        """Compatibility forwarding surface; stop correlation lives in MotionExecutor."""
+        return self.motion_executor.arm_stop(unit, token, snap, timeout_s)
 
     def _assist_expire(self, token) -> None:
         unit_id, slot, op = token
-        if self._assist_tokens.get((unit_id, slot)) != op:
+        if self.operation_manager.assist_token_owner(unit_id, slot) != op:
             return                                   # a later operation owns this slot now, or it already finished
-        self._assist_tokens.pop((unit_id, slot), None)
+        self.operation_manager.pop_assist_token(unit_id, slot)
         unit = self.units[unit_id]
         if unit.snapshot().slots[slot].motion != "assisting":
             return
         # The host bound fired: stop assist with confirmation. Unconfirmed -> the owning operation must fail.
         if not self._confirmed_stop(unit, slot, op + ":assist_expire", assist=True):
-            self._assist_failed[op] = "feed assist on %s:%d did not stop within %.0fs" % (unit_id, slot, self.config.assist_max_s)
+            self.operation_manager.set_assist_failure(
+                op, "feed assist on %s:%d did not stop within %.0fs" %
+                (unit_id, slot, self.config.assist_max_s))
         else:
-            self._assist_failed[op] = "feed assist on %s:%d exceeded its %.0fs bound and was stopped" % (unit_id, slot, self.config.assist_max_s)
+            self.operation_manager.set_assist_failure(
+                op, "feed assist on %s:%d exceeded its %.0fs bound and was stopped" %
+                (unit_id, slot, self.config.assist_max_s))
 
     def request_abort(self, reason: str) -> None:
         """Ask the running operation to stop, from a reactor callback (R28-amended).
@@ -1246,7 +1848,7 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         operation sees it at its next check and goes through its own abort path, which stops what can be
         stopped and keeps reservations while a stop is unresolved.
         """
-        reaches = set(self._head_for_op) | set(self._op_slots)
+        reaches = self.operation_manager.abort_scope_ids()
         if self._preparing_select is not None:
             reaches.add(self._preparing_select)
         if not reaches:
@@ -1255,18 +1857,17 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
             # the only other thing that clears it is the NEXT selection (I6). Latching here left the
             # printer adapter's unscoped `abort_check` refusing every action in between, and status
             # reporting an abort in progress when none was.
-            self.abort_requested = ""
-            self._aborting_ops = set()
+            self.operation_manager.request_abort("", ())
             logging.info("openace: abort requested (%s) with no operation in flight; nothing to reach",
                          reason or "abort requested")
             return
-        self.abort_requested = reason or "abort requested"
-        self._aborting_ops = reaches
-        for op_id, slots in list(self._op_slots.items()):
+        self.operation_manager.request_abort(reason, reaches)
+        for op_id in self.operation_manager.abort_scope_ids():
+            slots = self.operation_manager.slots(op_id)
             for unit_id, _slot in slots:
-                cancel = getattr(self.units.get(unit_id), "cancel_pending", None)
-                if cancel is not None:
-                    cancel(op_id)
+                unit = self.units.get(unit_id)
+                if unit is not None:
+                    unit.cancel_pending(op_id)
 
     def _aborting(self, op_id: Optional[str] = None) -> str:
         """The abort reason, when it applies to this operation (R37).
@@ -1275,26 +1876,73 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
         named, only an abort aimed at THAT operation counts, so the abort's own stop confirmation and a
         later `OPENACE_RECOVER` can still wait for the evidence they exist to collect.
         """
-        if not self.abort_requested:
+        return self.operation_manager.abort_reason(op_id)
+
+    def _closed(self, op_id: str) -> str:
+        """Track 1, I4: '' while the operation owning `op_id` is open; once it has finished, an
+        OPERATOR_ABORT failure and the workflow issues nothing more. Every motion loop asks this before
+        each command, next to `_aborting`: an abort run from an event callback (SLOT_REMOVED) finishes
+        the operation and clears its own flag, so `_aborting(op)` is already false again (U7)."""
+        if not self.operation_manager.scope_closed(op_id):
             return ""
-        if op_id is None:
-            return self.abort_requested
-        return self.abort_requested if self._owns(op_id) else ""
+        cause = self.last_error or "aborted"
+        return TypedFailure({FC.OPERATOR_ABORT},
+                            "operation %s already finished (%s); nothing further is issued"
+                            % (op_id.split(":", 1)[0], cause))
 
     def _owns(self, op_id: str) -> bool:
-        return any(op_id == op or op_id.startswith(op + ":") for op in self._aborting_ops)
+        return bool(self.operation_manager.abort_reason(op_id))
 
     def has_aborting_operations(self) -> bool:
         """Whether any operation is currently scoped by a raised abort (R37): the public form of
-        `_aborting_ops`, for a caller (the binding's `abort_operation`) that needs to know whether an
+        abort scope, for a caller (the binding's `abort_operation`) that needs to know whether an
         abort actually reached something without reaching into the coordinator's own bookkeeping."""
-        return bool(self._aborting_ops)
+        return bool(self.operation_manager.abort_reason())
 
     def _finish_abort(self, op_id: str) -> None:
         """The aborted operation reached its terminal state: the flag clears with it, not later (R37)."""
-        self._aborting_ops.discard(op_id)
-        if not self._aborting_ops:
-            self.abort_requested = ""
+        self.operation_manager.finish_abort(op_id)
+
+    def _watch_inlet(self, head: str) -> None:
+        """Record the first inlet edge away from present on `head` after now (I6). One watch at a time:
+        a selection loads one head, and the next load replaces the watch."""
+        if not getattr(self, "_inlet_watch_subscribed", False):
+            self.printer.subscribe(self._inlet_watch_event)
+            self._inlet_watch_subscribed = True
+        ps = self.printer.snapshot()
+        self._inlet_watch = {"head": head, "session": ps.session, "seq": ps.seq, "lost": None}
+
+    def _inlet_watch_event(self, ev: Event) -> None:
+        w = getattr(self, "_inlet_watch", None)
+        if (w is not None and w["lost"] is None and ev.source == "printer" and ev.kind == EventKind.SENSOR_CHANGED
+                and ev.data.get("head") == w["head"]
+                and (ev.session != w["session"] or ev.seq > w["seq"]) and ev.data.get("present") is not True):
+            w["lost"] = "read clear" if ev.data.get("present") is False else "became unreadable"
+
+    def _inlet_continuity_lost(self, d: Destination, caps) -> str:
+        """I6: why the head's configured inlet does not confirm the load at its commit, or "".
+
+        Only a qualified presence sensor is asked; a declared sensorless head keeps its own evidence.
+        The inlet must read present NOW (a fresh read, not the arrival event) and must not have left
+        present since arrival: a returning level does not restore provenance. Unreadable is never
+        permissive (I5). A clear inlet passes only where the target declares its purge clears it
+        (`purge_clears_inlet`, a track 5 contract hook; nothing declares it today)."""
+        watch, self._inlet_watch = getattr(self, "_inlet_watch", None), None
+        if not caps.toolhead_sensor:
+            return ""
+        lost = watch["lost"] if watch is not None and watch["head"] == d.head else None
+        present = self._presence(d.head, caps)
+        if caps.purge_clears_inlet and present is not None and lost != "became unreadable":
+            return ""
+        if present is True and lost is None:
+            return ""
+        what = ("is unreadable" if present is None else "reads clear" if present is False
+                else "%s during capture or purge" % lost)
+        return ("head %s: inlet sensor %s, so continuity of %s is not established; not recorded as "
+                "loaded. Check the head, then OPENACE_RECOVER HEAD=%s with CONFIRM=1 UNIT=%s SLOT=%d (that "
+                "filament is in the head) or FORGET=1; or pull it out and run OPENACE_RECOVER HEAD=%s once "
+                "the head sensor reads clear"
+                % (d.head, what, d, d.head, d.unit, d.slot, d.head))
 
     def _fail(self, stage: str, reason: str, op: str, head: str) -> Outcome:
         # `abort` hands back the reason as reported: a sensor restore that failed on the way out is
@@ -1303,3 +1951,13 @@ class Coordinator(AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadO
 
     def _op(self, kind: str) -> str:
         return "%s-%d" % (kind, next(self._ids))
+
+    def loaded_tool_for_head(self, head: str) -> Optional[int]:
+        return self._head_tool.get(head)
+
+    def route_fingerprint(self, destination: Destination) -> str:
+        return self._adaptive_fingerprint(destination)
+
+    def record_pause(self, tool: int, destination: Destination,
+                     stage: str, reason: str) -> None:
+        self._pause(tool, destination, stage, reason)

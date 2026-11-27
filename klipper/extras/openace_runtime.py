@@ -21,11 +21,12 @@ import os
 
 from openace.coordinator.select import Coordinator, CoordinatorConfig, Selection
 from openace.drivers.ace1 import Ace1Driver
-from openace.drivers.ace2 import Ace2Config, Ace2Driver
+from openace.drivers.ace2 import Ace2Driver
+from openace.drivers.runtime import AceConfig
 from openace.model.loaded import LoadedRegistry
 from openace.protocol.v1 import V1Framing
 from openace.protocol.v2 import V2Framing
-from openace.transport.discovery import (AmbiguousBinding, DiscoveryError, discover,
+from openace.transport.discovery import (AmbiguousBinding, BindingNotFound, DiscoveryError, discover,
                                          resolve_binding)
 from openace.transport.serial_port import PortError, open_port
 from openace.transport.session import JOIN_DEADLINE_S, IdAllocator, SerialSession
@@ -91,7 +92,7 @@ class UnitPoller:
         self.driver = driver
         self.timer = None
         self.last_poll = float("-inf")
-        driver.activity_callback = self.wake
+        driver.set_activity_listener(self.wake)
 
     def wake(self):
         # Motion admission cannot inherit an idle two-second delay. Keep one timer and never
@@ -193,20 +194,21 @@ class IdentityRecord:
 class UnitRuntime:
     """One configured `[openace_unit]`: its port binding, transport session and driver."""
 
-    def __init__(self, unit, bridge, driver_config=None, sysfs_root="/", record=None,
-                 identity_for_slot=None):
+    def __init__(self, unit, bridge, driver_config=None, sysfs_root="/", record=None):
         self.unit = unit
-        self.identity_for_slot = identity_for_slot
         self.bridge = bridge
-        self.driver_config = driver_config or Ace2Config(slots=unit.slots)
+        self.driver_config = driver_config or AceConfig(slots=unit.slots)
         self.sysfs_root = sysfs_root
         self.candidate = None
         self.session = None
         self.driver = None
         self.poller = None
         # One allocator per UNIT, for the life of the runtime: handed to every session this unit ever
-        # opens, so an id is issued once across reconnects and renewals too (R35a).
-        self.ids = IdAllocator(unit.id)
+        # opens, preserving active ownership and retirement across reconnects and renewals.
+        # Binding/identity inspection can instantiate a runtime without a reactor.
+        # Live communication always shares the bridge's monotonic clock.
+        self.ids = (IdAllocator(unit.id, now=bridge.reactor.monotonic)
+                    if bridge is not None else IdAllocator(unit.id))
         self.record = record or IdentityRecord()
         self.observed_record = None        # what the refused connection evidenced, kept for ACCEPT
         self.replaced_reason = ""          # set when a replacement is detected; cleared by ACCEPT
@@ -296,7 +298,7 @@ class UnitRuntime:
         self.driver = DRIVERS[self.unit.generation](self.unit.id, self.session, self.driver_config,
                                                     usb_serial=candidate.serial_number,
                                                     location_bound=self.unit.binding.startswith("usb_path:"),
-                                                    identity_for_slot=self.identity_for_slot, now=clock.now)
+                                                    now=clock.now)
         self.session._on_connection = self.driver.on_connection
         epoch, session, driver = self.epoch, self.session, self.driver
 
@@ -465,6 +467,7 @@ class UnitRuntime:
         return True
 
     def close(self, reason="klippy:disconnect"):
+        self.epoch += 1  # Invalidate pending identify callbacks before close can yield.
         if self.poller is not None:
             self.poller.stop()
         if self.driver is not None:
@@ -478,12 +481,22 @@ class UnitRuntime:
         # open reported, and status read "ready" beside "connected: false". Reporting the connection
         # is the honest answer, and it is the one the action text is written against.
         status = "disconnected" if (self.status == "ready" and not connected) else self.status
+        diagnostics = self.driver.diagnostics() if self.driver is not None else {}
+        slots = [dict(row) for row in diagnostics.get("slots", [])]
+        view = getattr(self, "view", None)
+        if view is not None:
+            try:
+                identities = dict((slot.index, slot.has_identity) for slot in view.snapshot().slots)
+                for row in slots:
+                    row["has_identity"] = identities.get(row.get("index"), False)
+            except Exception:
+                pass
         return {"status": status, "error": self.error,
                 "port": self.candidate.device if self.candidate else None,
                 "identity": self.record.describe(),
                 "identity_distinguishable": self.record.distinguishable,
                 "replacement_suspected": bool(self.replaced_reason),
-                "firmware": self.driver.identity.firmware if self.driver and self.driver.identity else None,
+                "firmware": self._device_firmware(),
                 "port_present": self.port_present(),
                 "connected": connected,
                 "assist_mode": self.driver_config.assist_mode,
@@ -491,11 +504,13 @@ class UnitRuntime:
                                       if self.driver_config.assist_mode == "buffer" else "disabled or legacy"),
                 # D7: the words behind the presence bools, so a "no spool present" refusal can be
                 # checked against what the device actually reported.
-                "rollback_assist_supported": bool(self.driver is not None and self.driver.capabilities().rollback_assist),
-                "motion_diagnostics": (self.driver.motion_diagnostics() if self.driver is not None
-                                       and hasattr(self.driver, "motion_diagnostics") else {}),
-                "slots": (self.driver.slot_report() if self.driver is not None
-                          and hasattr(self.driver, "slot_report") else [])}
+                "rollback_assist_supported": bool(self.driver is not None and self.driver.capabilities().assist.rollback),
+                "motion_diagnostics": diagnostics.get("motion", {}),
+                "slots": slots}
+
+    def _device_firmware(self):
+        device = self.driver.snapshot().device if self.driver is not None else None
+        return (device.firmware or None) if device is not None else None
 
 
     def port_present(self):
@@ -570,6 +585,9 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
                                adaptive_backoff_mm=host.config.adaptive_backoff_mm,
                                adaptive_clearance_mm=host.config.adaptive_clearance_mm,
                                adaptive_travel_mm=host.config.adaptive_travel_mm,
+                               load_attempts=host.config.load_attempts,
+                               load_verify_fraction=host.config.load_verify_fraction,
+                               unload_attempts=host.config.unload_attempts,
                                feed_retry_mm=host.config.feed_retry_mm, path_clear_mm=dict(host.path_clear_mm),
                                hub_spring_mm=host.config.hub_spring_mm, preclear_mm=host.config.preclear_mm,
                                retract_mm=host.config.retract_mm,
@@ -578,14 +596,17 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
                                fast_load_fraction=host.config.fast_load_fraction,
                                feed_to_sensor_mm=host.config.feed_to_sensor_mm,
                                unload_modes=dict(host.unload_modes),
+                               source_settings=host.store.effective_source_settings(),
                                temp_tolerance=host.config.temp_tolerance,
                                ready_band_c=host.config.ready_band_c,
                                pump=bridge.pump,
                                assist_fault=host._assist_fault)
     loaded = host.store.loaded if isinstance(getattr(host.store, "loaded", None), LoadedRegistry) \
         else LoadedRegistry(host.store.topology.heads)
-    return Coordinator(host.store.topology, host.store.default_map, loaded, host.store.identities,
-                       units, printer_adapter, clock, config)
+    coordinator = Coordinator(host.store.topology, host.store.default_map, loaded, host.store.identities,
+                              units, printer_adapter, clock, config)
+    coordinator.bind_pause_state(host.resume_transaction)
+    return coordinator
 
 
 class RoutingAdapter:
@@ -657,13 +678,21 @@ class RoutingAdapter:
         self.coordinator.topology = self.host.store.topology
         self.coordinator.loaded = self.host.store.loaded
 
-    def selection_for(self, tool, destination):
+    def selection_for(self, tool, destination, preserve_temperature=False):
         self.refresh()
         return Selection(tool, destination, self.host.expectations.exps, self.revision,
-                         self.coordinator._head_tool.get(destination.head))
+                         self.coordinator.loaded_tool_for_head(destination.head), preserve_temperature)
 
-    def select(self, tool, destination):
-        return self.coordinator.select_destination(self.selection_for(tool, destination))
+    def select(self, tool, destination, preserve_temperature=False):
+        return self.coordinator.select_destination(self.selection_for(tool, destination, preserve_temperature))
+
+    def prepare_direct(self, head, temperature):
+        self.refresh()
+        return self.coordinator.prepare_direct(head, temperature)
+
+    def complete_direct(self, head, prime_mm, step_mm):
+        self.refresh()
+        return self.coordinator.complete_direct(head, prime_mm, step_mm)
 
     def unload(self, head, to_unit):
         self.refresh()

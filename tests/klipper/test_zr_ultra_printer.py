@@ -3,6 +3,7 @@ import pytest
 
 from openace.interfaces.types import EventKind
 from openace.model.topology import Head, Topology, Unit
+from openace.interfaces.printer import PrinterHead, PrinterHeads
 from tests.klipper.fake_klippy import FakeFilamentSwitchSensor, FakeHall, make_printer
 from tests.klipper.loader import load_extra
 
@@ -127,8 +128,8 @@ def build_rig(tmp_path, notify=True, verified=ALL_ACTIONS, docked=(False, False)
     hotend is at temperature so the actions that check it can run."""
     printer, _config = make_printer(CONFIG.format(sv=tmp_path / "vars.cfg"),
                                     extruders=("extruder", "extruder1"))
-    topology = Topology({"h0": Head("h0", "extruder", "ace", "filament_switch_sensor filament0"),
-                         "h1": Head("h1", "extruder1", "ace", "filament_switch_sensor filament1")},
+    topology = Topology({"h0": Head("h0", "extruder", "filament_switch_sensor filament0"),
+                         "h1": Head("h1", "extruder1", "filament_switch_sensor filament1")},
                         {"ace0": Unit("ace0", "ace2", "usb_serial:SN1")})
     printer.add_object("filament_switch_sensor filament0", FakeFilamentSwitchSensor(False, notify))
     printer.add_object("filament_switch_sensor filament1", FakeFilamentSwitchSensor(False, notify))
@@ -143,7 +144,10 @@ def build_rig(tmp_path, notify=True, verified=ALL_ACTIONS, docked=(False, False)
         heaters._advance_temperatures(10.0)
     host = Host(printer, topology, {0: "_OPENACE_VENDOR_T0", 1: "_OPENACE_VENDOR_T1"})
     module = load_extra("openace_printer_zr_ultra")
+    heads = PrinterHeads(PrinterHead(h.id, h.extruder, h.extruder_index, h.toolhead_sensor)
+                         for h in topology.heads.values())
     adapter = module.make_printer(host, fallback_poll_hz=fallback_poll_hz,
+                                  heads=heads,
                                   dock_sensors={"h0": "filament_switch_sensor docked0",
                                                 "h1": "filament_switch_sensor docked1"},
                                   capture_mm={"h0": 23, "h1": 23} if capture_mm is None else capture_mm,
@@ -283,7 +287,7 @@ def test_configured_ready_band_reaches_the_adapter(rig_factory):
     rig = rig_factory()
     assert rig["adapter"].ready_band_c == 2.0                # default, when nothing overrides it
     module = rig["module"]
-    tight = module.make_printer(rig["host"], ready_band_c=0.25)
+    tight = module.make_printer(rig["host"], ready_band_c=0.25, heads=rig["adapter"].heads)
     assert tight.ready_band_c == 0.25
 
 
@@ -412,6 +416,36 @@ def test_park_unload_prep_and_finish_load_call_the_configured_macros(rig):
     assert printer.lookup_object("gcode_macro WIPE_NOZZLE").calls
     done = [e.data["op"] for e in kinds(rig["events"], EventKind.ACTION_DONE)]
     assert done == ["park", "unload_prep", "finish_load"]
+    assert kinds(rig["events"], EventKind.ACTION_DONE)[-1].data["extrusion"] == {
+        "extruded_mm": None, "complete": True, "source": "unsupported"}
+
+
+def test_finish_load_reports_macro_extrusion_and_excludes_wipe(rig):
+    macro = rig["printer"].lookup_object("gcode_macro _OPENACE_ZRU_PURGE")
+    macro.variables["openace_extruded_mm"] = -1
+    macro.on_call = lambda _gcmd: macro.variables.__setitem__("openace_extruded_mm", 117.5)
+    wipe = rig["printer"].lookup_object("gcode_macro WIPE_NOZZLE")
+    wipe.on_call = lambda _gcmd: None
+    assert rig["adapter"].finish_load("h0", 42.0, "op-report").ok
+    done = kinds(rig["events"], EventKind.ACTION_DONE)[-1].data
+    assert done["extrusion"] == {"extruded_mm": 117.5, "complete": True,
+                                  "source": "purge_macro"}
+
+
+def test_finish_load_failure_keeps_partial_extrusion_report(rig):
+    macro = rig["printer"].lookup_object("gcode_macro _OPENACE_ZRU_PURGE")
+    macro.variables["openace_extruded_mm"] = -1
+    def partial(_gcmd):
+        macro.variables["openace_extruded_mm"] = 100
+        raise RuntimeError("purge failed after load push")
+    macro.on_call = partial
+    # An unknown Python exception reaches the host's internal-error policy after
+    # the barrier/modal cleanup. The published partial-extrusion evidence survives.
+    with pytest.raises(RuntimeError, match="purge failed after load push"):
+        rig["adapter"].finish_load("h0", 42.0, "op-partial")
+    failed = kinds(rig["events"], EventKind.ACTION_FAILED)[-1].data
+    assert failed["extrusion"] == {"extruded_mm": 100.0, "complete": False,
+                                    "source": "purge_macro"}
 
 
 def test_a_missing_vendor_macro_is_a_named_refusal_not_a_silent_skip(rig):

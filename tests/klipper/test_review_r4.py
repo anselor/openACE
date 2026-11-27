@@ -16,7 +16,7 @@ from tests.klipper.fake_klippy import FakeCommandError
 def test_review_recovery_after_abort_can_confirm_a_stop(rig):
     r=rig();r.setup_map();c=r.obj.coordinator
     c.request_abort('previous operation aborted')
-    c.stop_pending['ace0']=True
+    c._mark_stop_pending('ace0')
     r.run('OPENACE_RECOVER')
     assert not c.stop_pending['ace0']
 

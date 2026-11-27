@@ -1,3 +1,4 @@
+from openace.interfaces.types import ASSIST_BUFFER, AssistCaps
 """Adaptive decisions are integrated into real select/capture/load, not a separate trial."""
 from types import SimpleNamespace
 from openace.model.loaded import HeadLoad, Evidence
@@ -9,8 +10,7 @@ def setup(rig):
     observed_unit(u,rig['clock'])
     u.observed_reverse=dict(decoder_mm=-5,motor_length_mm=5,motor_steps=60)
     u.observed_feed=dict(decoder_mm=5,motor_length_mm=5,motor_steps=60)
-    u.requires_buffer_assist = True
-    u.config = SimpleNamespace(assist_mode='buffer')
+    u.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True))
     calls,probes = [],[]
     def probe(d,op,serial,time_s,frozen,**kw):
         calls.append(('probe',d.slot))
@@ -160,8 +160,10 @@ def test_saved_distance_load_stall_backs_target_off_but_does_not_relearn(rig):
     calls.clear()
     probes[:]=[(False,0)]*5                      # one stall per attempt: 1 + load_retries (4)
     out=c.select_tool(1)
-    assert not out.ok and 'saved hub clearance' in out.reason and 'on 5 attempts' in out.reason
-    assert calls==[('probe',1),('back',1,80)]*5      # each attempt: probe, then pull back to the start
+    assert not out.ok and 'saved hub clearance and 4 longer retracts' in out.reason
+    # each attempt: probe, pull the target back to the start, then (before a retry) the occupant 100 mm more
+    assert [x for x in calls if x[0] in ('probe','back')][:3]==[('probe',1),('back',1,80),('back',0,100)]
+    assert sum(1 for x in calls if x==('probe',1))==5
     assert c.loaded.get('h0').state=='unknown'
     assert c.paused and c.paused['stage']=='feed' and c.paused['tool']==1
     assert c.adaptive_status['state']=='failed'
@@ -181,3 +183,36 @@ def test_hub_geometry_options_drive_the_pre_clear_and_the_retreat(rig):
     assert out.ok,out
     assert calls[:2]==[('back',0,70),('back',1,70)]
     assert ('back',1,110) in calls                       # contact after a 0 mm probe: max(70, 0) + 40
+
+
+def test_the_print_start_check_accepts_a_hub_head_without_a_configured_path_clear(rig):
+    """Live 2026-09-27: the pre-print check built the departing unload WITHOUT the hub flag, demanded a
+    configured per-slot path_clear_mm, and refused a print whose swaps work (they unload with the
+    head's learned clearance)."""
+    from openace.model.topology import Destination
+    c,u,p,calls,probes=setup(rig)
+    probes[:]=[(True,10)]
+    assert c.select_tool(0).ok
+    assert c._adaptive_sources(Destination('h0','ace0',0))       # h0 is fed through a hub
+    c.config.path_clear_mm.pop('ace0:0', None)                   # nothing configured per slot
+    problems=c.preflight_destination(Destination('h0','ace0',1), 210)
+    assert not any('path_clear_mm must be measured' in x for x in problems), problems
+
+
+def test_unknown_head_with_present_inlet_pauses_for_attribution_before_anything_moves(rig):
+    """Operator decision D3 ("pause for now"): hub sources do not license identifying the head's
+    filament by retracting candidates. The selection pauses before park, naming the head and the
+    operator's options, and the record stays unknown."""
+    c,u,p,calls,probes=setup(rig)
+    c.loaded.mark_unknown('h0',interrupted=True)
+    p.set_sensor('h0',True)
+    p.calls.clear()
+    out=c.select_tool(1)
+    assert not out.ok and out.stage=='attribution',out
+    # Operator decision 2026-10-04: a head emptied by hand is settled by a plain RECOVER (sensor clear).
+    assert all(x in out.reason for x in ('head h0','CONFIRM=1','FORGET=1','by hand and run OPENACE_RECOVER HEAD=h0;')),out
+    assert calls==[]
+    assert not [name for name,_,_ in p.calls if name in ('park','unload_prep','extrude','finish_load')],p.calls
+    assert c.paused and c.paused['stage']=='attribution' and c.paused['tool']==1
+    assert c.loaded.get('h0').state=='unknown'
+    assert c.adaptive_status['state']=='unattributed'

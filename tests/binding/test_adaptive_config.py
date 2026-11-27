@@ -59,3 +59,22 @@ def test_extra_main_keys_include_every_budget():
     from tests.klipper.loader import load_extra
     keys = load_extra().MAIN_KEYS
     assert all(key in keys for key, *_ in BUDGETS)
+
+
+def test_load_verification_contract_options_are_parsed_but_do_not_replace_legacy_retries_yet():
+    cfg = parse_config(*base())[0]
+    assert (cfg.load_attempts, cfg.load_verify_fraction, cfg.unload_attempts) == (5, .3, 5)
+    assert config("load_attempts", "1").load_attempts == 1
+    assert config("load_attempts", "20").load_attempts == 20
+    assert config("unload_attempts", "1").unload_attempts == 1
+    assert config("unload_attempts", "20").unload_attempts == 20
+    assert config("load_verify_fraction", "0").load_verify_fraction == 0
+    assert config("load_verify_fraction", "1").load_verify_fraction == 1
+    for key, values in (("load_attempts", (0, 21, 1.5)),
+                        ("unload_attempts", (0, 21, 1.5)),
+                        ("load_verify_fraction", (-.1, 1.1, "nan", "inf"))):
+        for value in values:
+            with pytest.raises(ConfigError, match=key):
+                config(key, value)
+    from tests.klipper.loader import load_extra
+    assert {"load_attempts", "load_verify_fraction", "unload_attempts"} <= set(load_extra().MAIN_KEYS)

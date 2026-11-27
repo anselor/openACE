@@ -5,7 +5,7 @@ import re
 
 import pytest
 
-from openace.interfaces.printer import missing_printer_methods
+from openace.interfaces.printer import PrinterHead, PrinterHeads, missing_printer_methods
 from openace.interfaces.types import EventKind
 from openace.model.topology import Head, Topology, Unit
 from tests.klipper.fake_klippy import FakeFilamentSwitchSensor, make_printer
@@ -87,15 +87,17 @@ def stub_class(base_module):
 
 def build(tmp_path):
     printer, _config = make_printer(CONFIG.format(sv=tmp_path / "vars.cfg"), extruders=("extruder", "extruder1"))
-    topology = Topology({"h0": Head("h0", "extruder", "ace", "filament_switch_sensor filament0"),
-                         "h1": Head("h1", "extruder1", "ace", None)},
+    topology = Topology({"h0": Head("h0", "extruder", "filament_switch_sensor filament0"),
+                         "h1": Head("h1", "extruder1", None)},
                         {"ace0": Unit("ace0", "ace2", "usb_serial:SN1")})
     printer.add_object("filament_switch_sensor filament0", FakeFilamentSwitchSensor(False))
     host = Host(printer, topology, {})
     base = load_extra("openace_printer_base")
+    heads = PrinterHeads(PrinterHead(h.id, h.extruder, h.extruder_index, h.toolhead_sensor)
+                         for h in topology.heads.values())
     target = stub_class(base)(host, macros={"change_tool": "SWAP_HEAD", "park": "GO_PARK", "purge": "PUSH_IN",
                                             "wipe": "CLEAN", "unload_prep": "CLEAN"},
-                              capture_mm={"h0": 20})
+                              capture_mm={"h0": 20}, heads=heads)
     events = []
     target.subscribe(events.append)
     target.start()
@@ -107,6 +109,14 @@ def test_the_base_module_names_no_printer():
     for word in ("ZRU", "zr_ultra", "ZR-Ultra", "custom_hall", "docked", "hall", "_TIP_SHAPE", "2.405",
                  "delayed_pause", "Wondermaker", "box_modify", "NET_RETRACT", "_CHANGE_TOOL", "U1", "Snapmaker"):
         assert word not in source, word
+
+
+def test_printer_head_view_is_injected_and_does_not_follow_host_store(tmp_path):
+    _printer, target, _events = build(tmp_path)
+    assert target._heads() == ["h0", "h1"]
+    target.host.store = object()
+    assert target._heads() == ["h0", "h1"]
+    assert target._extruder_name("h0") == "extruder"
 
 
 def test_the_zr_ultra_printer_is_a_target_on_the_shared_base():
@@ -183,7 +193,7 @@ def test_a_target_without_a_selection_command_cannot_select(tmp_path):
     printer, target, events = build(tmp_path)
     base = load_extra("openace_printer_base")
     bare = type("Bare", (base.KlipperPrinterBase,), {})
-    bare_target = bare(target.host, macros=target.macros)
+    bare_target = bare(target.host, macros=target.macros, heads=target.heads)
     with pytest.raises(NotImplementedError, match="_selection_command"):
         bare_target.select_head("h0", "op")
     assert bare_target.mounted("h0") is False and "no mount evidence" in bare_target.mount_evidence("h0")

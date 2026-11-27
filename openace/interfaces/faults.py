@@ -22,8 +22,10 @@ FILAMENT_ABSENT = "filament_absent"          # no filament where one was require
 UNIT_COMMUNICATION = "unit_communication"    # the ACE is unreachable, or its session changed
 ROUTING_UNKNOWN = "routing_unknown"          # no destination resolves for the tool being addressed
 MOTION_UNRESOLVED = "motion_unresolved"      # a move or stop could not be confirmed
+SELECTION_FAILED = "selection_failed"        # a selection workflow reported an unsuccessful phase
+INTERNAL_ERROR = "internal_error"            # an unclassified non-Klipper exception in openACE
 
-CATEGORIES = (FILAMENT_ABSENT, UNIT_COMMUNICATION, ROUTING_UNKNOWN, MOTION_UNRESOLVED)
+CATEGORIES = (FILAMENT_ABSENT, UNIT_COMMUNICATION, ROUTING_UNKNOWN, MOTION_UNRESOLVED, SELECTION_FAILED, INTERNAL_ERROR)
 
 # Retry policies. What RESUME is permitted to do, decided where the fault is RAISED, because that is the
 # only place that knows whether the machine was left in a state a retry could safely repeat.

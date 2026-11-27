@@ -56,7 +56,7 @@ def test_binding_freezes_both_sources_and_reports_measurement_without_heating(ri
     trial=r.obj.coordinator.current_trial()
     assert trial.unit=='ace0' and trial.slot==0
     assert r.obj.operation=='qualify #1'
-    held=r.obj.coordinator.reservations.all()
+    held=r.obj.coordinator.operation_manager.reservations.all()
     assert 'unit:ace0' in held and 'head:h0' in held and 'printer:motion' in held
     refused(r,'OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=1 MATERIAL=PLA TEMP=210','qualification trial')
     assert r.obj.store.config_revision==before
@@ -111,7 +111,7 @@ def test_live_nonadvancing_or_torn_probe_halts_before_continuation_and_withdrawa
     assert len(r.device.moves) == attempted
     assert qstatus(r)['stage'] == 'stopped'
     assert not qstatus(r)['bracket_valid']
-    assert r.obj.coordinator.reservations.holder('unit:ace0')
+    assert r.obj.coordinator.operation_manager.reservations.holder('unit:ace0')
 
 
 def test_reference_limit_binding_is_independent_and_frozen(rig):
@@ -187,11 +187,22 @@ def assist_ready(rig, qualified=True, counters=True, arrives=True, decoder=10, s
         if int(v2._fval(fields, 1, 0)) == 1 and int(v2._fval(fields, 4, 0)) == v2.FEED_MODE_ASSIST:
             # Explicit synthetic telemetry, not a simulation of buffer physics.
             r.device.slots[1].telemetry_override = (129, 10, decoder)
-            if arrives:
-                if synchronous:
-                    sensor.set(True)
         return response
     r.device._start_move = start
+    if arrives and synchronous:
+        # Device._start_move runs on the emulated serial reader's thread. An
+        # MCU button callback runs on Klipper's reactor, not concurrently inside
+        # driver bookkeeping. Inject on that thread after submission, before the
+        # coordinator gets the result or pumps the queued acknowledgement.
+        driver = r.obj.units['ace0'].driver
+        assist = driver.assist
+        def submit(slot, on, op_id, *args, **kwargs):
+            result = assist(slot, on, op_id, *args, **kwargs)
+            if slot == 1 and on and result.ok:
+                assert not driver._moves[slot].acked
+                sensor.set(True)
+            return result
+        driver.assist = submit
     if arrives and not synchronous:
         from openace.interfaces.types import EventKind
         def acknowledged(event):
@@ -272,7 +283,7 @@ def test_assist_probe_interruption_cannot_leave_an_enabled_owner(rig, event):
     with pytest.raises(FakeCommandError):
         r.run(PROBE_ASSIST)
     assert c.current_trial().state == 'stopped'
-    assert c.reservations.holder('unit:ace0')
+    assert c.operation_manager.reservations.holder('unit:ace0')
     assert all(o['state'] != 'enabled' for o in c.buffer_owners.values())
     if event == 'abort':
         assert not r.device.slots[1].assist

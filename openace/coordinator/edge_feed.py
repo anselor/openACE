@@ -1,11 +1,17 @@
 """Sensor-guided feed with one reserved continuation and one absolute deadline."""
 import math
 from dataclasses import dataclass
-from typing import List, Dict
-from types import SimpleNamespace
+from typing import Callable, List, Dict, Optional
 
-from ..interfaces.types import EventKind, slot_presence_refusal
-from ..model.lane_data import identity_key
+from ..interfaces.types import EventKind, FailureClass
+from .typed_failure import (OutcomeClass as C, TypedFailure, slot_presence_failure, no_arrival_text,
+                            telemetry_values, slot_reading, SLOT_EMPTY_CAUSES, SLOT_UNREADABLE_CAUSES,
+                            TELEMETRY_CAUSES, DEVICE_ERROR_CAUSES)
+from .unit_caps import accepts_speed, measures_travel
+
+# I5: an unreadable slot flag or configured inlet, read when nothing is moving, gets ONE re-read after
+# this bounded settle (track 1 decision table: <= 1 s). Motion never continues on the None itself.
+UNREADABLE_SETTLE_S = 1.0
 
 
 class MotionProgress:
@@ -66,127 +72,209 @@ class MotionProgress:
             return  # below the counters' resolution: neither progress nor its absence
         self.no_progress = (self.no_progress + 1 if observed < min(5.0, requested * .1) else 0)
 
+    def refusal_classes(self):
+        """Why `next_mm` refused (track 1, I3): STALL_MOVES measured no-progress moves are NO_PROGRESS;
+        otherwise the command limit or commanded-travel budget ran out, which is BUDGET_EXHAUSTED and
+        not contact -- plus NO_PROGRESS only when its last command itself measured no progress."""
+        if self.no_progress >= self.STALL_MOVES:
+            return frozenset((C.NO_PROGRESS,))
+        return frozenset((C.BUDGET_EXHAUSTED,) + ((C.NO_PROGRESS,) if self.no_progress else ()))
+
     def refusal(self, source):
         why = ("%d consecutive no-progress moves" % self.no_progress if self.no_progress >= self.STALL_MOVES
                else "catch-up budget exhausted")
-        return ("%s: %s; observed %g / target %g mm, commanded %g mm; "
-                "inspect spool/rewind or filament path; obstruction location not established"
-                % (source, why, self.observed, self.target, self.commanded))
+        return TypedFailure(self.refusal_classes(),
+                            "%s: %s; observed %g / target %g mm, commanded %g mm; "
+                            "inspect spool/rewind or filament path; obstruction location not established "
+                            "(the ACE motor was commanded %g mm and its filament encoder measured %g mm; "
+                            "possible causes: %s)"
+                            % (source, why, self.observed, self.target, self.commanded,
+                               self.commanded, self.observed, TELEMETRY_CAUSES))
 
 
 @dataclass
 class EdgeFeedResult:
     ok: bool
     reason: str
-    attempts: List[Dict]
+    attempts: List["FeedAttempt"]
     contact: bool = False
     travel_mm: float = None
 
+    @property
+    def classes(self):
+        """The failure's typed classes (00 §5); empty on success, INTERNAL_ERROR when untyped."""
+        if self.ok:
+            return frozenset()
+        return getattr(self.reason, "classes", None) or frozenset((C.INTERNAL_ERROR,))
 
-def edge_feed(coord, destination, op, on_attempt=None, on_done=None, on_rejected=None,
-              total_override=None, tail_override=None, timeout_override=None, command_limit=None,
-              chunk_mm=None, speed=None):
+
+@dataclass
+class FeedAttempt:
+    op_id: str
+    length_mm: int
+    outcome: str = "uncertain"
+    reason: str = "submitted"
+    telemetry: object = None
+
+    def status(self):
+        row = {"op_id": self.op_id, "length_mm": self.length_mm,
+               "outcome": self.outcome, "reason": self.reason,
+               "telemetry": self.telemetry}
+        return row
+
+
+@dataclass(frozen=True)
+class EdgeFeedPlan:
+    op_id: str
+    total_mm: int
+    tail_mm: int
+    chunk_mm: int
+    speed_mm_s: Optional[int]
+    timeout_s: float
+    stop_timeout_s: float
+    command_limit: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class EdgeFeedPorts:
+    now: Callable[[], float]
+    current_unit: Callable[[], object]
+    abort_reason: Callable[[], str]
+    unit_identity: Callable[[], str]
+    configured_identity: Callable[[], object]
+    inlet_qualified: Callable[[], bool]
+    inlet: Callable[[], Optional[bool]]
+    stop_pending: Callable[[], bool]
+    measured_travel: Callable[[int, str], tuple]
+    observation_record: Callable[[object], object]
+
+
+@dataclass(frozen=True)
+class CaptureFeedPlan:
+    target_mm: int
+    timeout_s: float
+    command_timeout_s: float
+    stop_timeout_s: float
+
+
+@dataclass(frozen=True)
+class CaptureFeedPorts:
+    now: Callable[[], float]
+    abort_reason: Callable[[], str]
+    unit_identity: Callable[[], str]
+    stop_refusal: Callable[[], str]
+    measured_travel: Callable[[int, str], tuple]
+
+
+@dataclass(frozen=True)
+class CaptureAttempt:
+    op_id: str
+    requested_mm: int
+    motion: object
+    stop: object = None
+    observed_mm: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class CaptureFeedResult:
+    ok: bool
+    reason: str
+    attempts: tuple
+
+
+def edge_feed(executor, operation, destination, unit, plan, ports,
+              on_attempt=None, on_done=None, on_rejected=None, on_status=None):
     """Caller owns reservations and failure handling; helper owns successful stops.
 
     on_attempt(sub, mm) runs BEFORE feed and returns an optional accounting token;
     on_done(token) runs after completion AND stop; on_rejected(token) runs only for
     a definite pre-submission refusal. Exceptions retain uncertain attempts.
-    coord.edge_feed_status exposes bounds/reasons, never inferred travelled distance.
+    Returned attempts expose bounds/reasons; the owning workflow publishes status.
     """
     d = destination
-    unit = coord.units[d.unit]
-    caps = coord.printer.capabilities().heads[d.head]
-    total = coord.config.feed_to_sensor_mm if total_override is None else total_override
-    tail = getattr(coord.config, "feed_retry_mm", 200) if tail_override is None else tail_override
+    op = plan.op_id
+    operation.track_slot(d.unit, d.slot)
+    caps = executor.printer.capabilities().heads[d.head]
+    total, tail = plan.total_mm, plan.tail_mm
     attempts = []
-    coord.edge_feed_status = {"op_id": op, "destination": str(d), "attempts": attempts}
     observed_forward = [0.0]
 
+    def fed():
+        """What this feed has done so far, for the operator: commanded, and measured when measured."""
+        # Commanded counts every command the unit may have accepted (everything but a definite
+        # pre-submission rejection); completed counts only finished ones. Unfinished motion is never
+        # credited as completed or measured (track 1, 00-evidence 9).
+        commanded = sum(a.length_mm for a in attempts if a.outcome != "rejected")
+        completed = sum(a.length_mm for a in attempts if a.outcome == "done")
+        return "%d mm commanded, %d mm completed%s" % (
+            commanded, completed,
+            ", %.0f mm measured by the ACE encoder" % observed_forward[0] if telemetry else "")
+
+    def publish():
+        if on_status is not None:
+            on_status(attempts)
+
     def result(ok, reason, contact=False):
-        coord.edge_feed_status.update(ok=ok, reason=reason, contact=contact,
-                                      travel_mm=observed_forward[0])
+        publish()
         return EdgeFeedResult(ok, reason, attempts, contact, observed_forward[0])
 
-    if not coord._whole(total) or total <= 0 or not coord._whole(tail) or tail < 0 or tail >= total:
-        return result(False, "feed_retry_mm must be zero or a whole number less than feed_to_sensor_mm")
+    def fail(classes, reason, contact=False):
+        return result(False, TypedFailure(classes, reason), contact)
+
+    whole = lambda value: isinstance(value, int) and not isinstance(value, bool)
+    if not whole(total) or total <= 0 or not whole(tail) or tail < 0 or tail >= total:
+        return fail({C.INTERNAL_ERROR}, "feed_retry_mm must be zero or a whole number less than feed_to_sensor_mm")
     if not caps.toolhead_sensor:
-        return result(False, "head %s has no qualified inlet sensor" % d.head)
+        return fail({C.INTERNAL_ERROR}, "head %s has no qualified inlet sensor" % d.head)
     usnap = unit.snapshot()
-    psnap = coord.printer.snapshot()
+    psnap = executor.printer.snapshot()
     source = next((s for s in usnap.slots if s.index == d.slot), None)
-    configured_identity = coord.identities.get(identity_key(d))
+    configured_identity = ports.configured_identity()
     source_identity = source.identity if source is not None else None
-    telemetry = bool(getattr(unit, "supports_motion_telemetry", False))
-    telemetry_context = SimpleNamespace(telemetry_generations={(d.unit, d.slot): 0})
-    telemetry_identity = getattr(getattr(unit, "identity", None), "uid", None)
-    timeout = coord.config.feed_timeout_s if timeout_override is None else timeout_override
-    deadline = coord.clock.now() + timeout
+    telemetry = measures_travel(unit)
+    device_identity = ports.unit_identity()
+    deadline = ports.now() + plan.timeout_s
 
     def guard():
-        if coord._aborting(op):
-            return "aborted: " + coord._aborting(op)
-        if coord.clock.now() >= deadline:
-            return "edge feed absolute deadline expired"
+        if ports.abort_reason():
+            return TypedFailure({C.OPERATOR_ABORT}, "aborted: " + ports.abort_reason())
+        if ports.now() >= deadline:
+            return TypedFailure({C.DEADLINE_EXPIRED}, "edge feed absolute deadline expired")
         current = unit.snapshot()
-        if coord.units.get(d.unit) is not unit or not current.connected or current.session != usnap.session:
-            return "unit connection/session changed during edge feed"
+        if ports.current_unit() is not unit or not current.connected or current.session != usnap.session:
+            return TypedFailure({C.SESSION_OR_DEVICE_CHANGED}, "unit connection/session changed during edge feed")
         if current.fault:
-            return "unit fault: %s" % current.fault
-        if telemetry and getattr(getattr(unit, "identity", None), "uid", None) != telemetry_identity:
-            return "device identity changed during edge feed"
-        if coord.printer.snapshot().session != psnap.session:
-            return "printer session changed during edge feed"
-        if not coord.printer.capabilities().heads[d.head].toolhead_sensor:
-            return "inlet sensor is no longer qualified"
-        presence_error = slot_presence_refusal(d.unit, d.slot, current.slots)
+            return TypedFailure({C.DEVICE_ERROR}, "unit fault: %s (ACE %s reported it during the feed to %s "
+                                "after %s; possible causes: %s)"
+                                % (current.fault, d.unit, d.head, fed(), DEVICE_ERROR_CAUSES))
+        if ports.unit_identity() != device_identity:
+            return TypedFailure({C.SESSION_OR_DEVICE_CHANGED}, "device identity changed during edge feed")
+        if executor.printer.snapshot().session != psnap.session:
+            return TypedFailure({C.SESSION_OR_DEVICE_CHANGED}, "printer session changed during edge feed")
+        if not ports.inlet_qualified():
+            return TypedFailure({C.SENSOR_UNREADABLE}, "inlet sensor is no longer qualified")
+        presence_error = slot_presence_failure(d.unit, d.slot, current.slots)
         if presence_error:
-            return presence_error
+            entry = next((s for s in current.slots if s.index == d.slot), None)
+            return presence_error.amended("%s mid-feed after %s (%s); possible causes: %s" % (
+                presence_error, fed(), slot_reading(entry),
+                SLOT_EMPTY_CAUSES if entry is not None and entry.present is False else SLOT_UNREADABLE_CAUSES))
         slot = next(s for s in current.slots if s.index == d.slot)
         if slot.motion == "error":
-            return "source slot reports a motion fault"
-        if slot.identity != source_identity or coord.identities.get(identity_key(d)) != configured_identity:
-            return "source identity changed during edge feed"
-        if coord.stop_pending.get(d.unit):
-            return "unit has an unresolved stop"
+            return TypedFailure({C.DEVICE_ERROR}, "source slot reports a motion fault (%s:%d after %s; %s); "
+                                "possible causes: %s" % (d.unit, d.slot, fed(), slot_reading(slot),
+                                                         DEVICE_ERROR_CAUSES))
+        if slot.identity != source_identity or ports.configured_identity() != configured_identity:
+            return TypedFailure({C.SESSION_OR_DEVICE_CHANGED}, "source identity changed during edge feed")
+        if ports.stop_pending():
+            return TypedFailure({C.STOP_UNCONFIRMED}, "unit has an unresolved stop")
         return ""
 
-    def inlet():
-        return coord._presence(d.head, coord.printer.capabilities().heads[d.head])
+    def issued(why, *extra):
+        """A guard that refused after a feed was submitted: that feed may still be running."""
+        return TypedFailure(why.classes | {C.POSSIBLY_EXECUTED} | set(extra), why)
 
-    def stopped(sub):
-        """Confirmed stop after a chunk. The driver's MOTION_STOPPED sample occasionally misses the
-        confirmation window after an already-completed move (live 2026-09-19), so one fresh stop
-        and window are tried before recording an unresolved stop. No filament motion is issued."""
-        for attempt in range(2):
-            remaining = deadline - coord.clock.now()
-            if remaining <= 0:
-                coord.stop_pending[d.unit] = True
-                return False
-            snap = unit.snapshot()
-            token = sub if attempt == 0 else sub + ":retry"
-            waiter = coord._arm(lambda e, token=token: e.source == d.unit and e.session == usnap.session
-                                and e.seq > snap.seq and e.kind == EventKind.MOTION_STOPPED
-                                and e.op_id == token,
-                                min(coord.config.stop_confirm_s, remaining), token)
-            try:
-                reply = unit.stop(d.slot, token)
-                if not reply.ok:
-                    waiter.cancel()
-                    coord.stop_pending[d.unit] = True
-                    return False
-                coord._settle(waiter)
-                ok = (waiter.result == "event" and unit.snapshot().connected
-                      and unit.snapshot().session == usnap.session and coord.clock.now() < deadline)
-            except Exception:
-                waiter.cancel()
-                coord.stop_pending[d.unit] = True
-                raise
-            if ok:
-                return True
-            if not unit.snapshot().connected or unit.snapshot().session != usnap.session:
-                break
-        coord.stop_pending[d.unit] = True
-        return False
+    inlet = ports.inlet
 
     try:
         why = guard()
@@ -194,23 +282,36 @@ def edge_feed(coord, destination, op, on_attempt=None, on_done=None, on_rejected
             return result(False, why)
         first_presence = inlet()
         if first_presence is not False:
-            return result(False, "head %s inlet %s with no known filament" %
+            return fail({C.INSPECT if first_presence is True else C.SENSOR_UNREADABLE},
+                        "head %s inlet %s with no known filament" %
                           (d.head, "sensor already triggered" if first_presence is True else "reading unavailable"))
         envelopes = [total - tail, tail] if tail else [total]
         # Telemetry is per finite motion, so it cannot prevent an 860mm command grinding for
         # 860mm. Inspect <=50mm at a time instead. Natural completion of a 50mm chunk is NOT
         # exhaustion of the first D18 envelope: spend its entire bounded allowance, then the
         # reserved continuation, never inferring travelled distance from motor completion.
-        chunk = int(chunk_mm) if chunk_mm else 50
-        progress = MotionProgress(total, chunk, command_limit=command_limit) if telemetry else None
+        chunk = int(plan.chunk_mm)
+        # The unit's own ceiling bounds every command toward the sensor (the unit contract).
+        device_chunk = unit.capabilities().max_feed_chunk_mm
+        if device_chunk:
+            chunk = min(chunk, int(device_chunk))
+        progress = MotionProgress(total, chunk, command_limit=plan.command_limit) if telemetry else None
         def moves():
             if progress is None:
-                yield from enumerate(envelopes)
+                if not device_chunk:
+                    yield from enumerate(envelopes)
+                    return
+                # Unmeasured: the same envelopes, cut to the unit's ceiling. Completing one says
+                # the unit finished it, never how far the filament went.
+                yield from enumerate(part for bound in envelopes for part in
+                                     ([device_chunk] * (bound // device_chunk)
+                                      + ([bound % device_chunk] if bound % device_chunk else [])))
             elif on_attempt is not None:
                 # Supervised qualification stages own explicit commanded budgets and debit
                 # callbacks. Do not silently add catch-up motion to those stage contracts.
+                step = min(50, int(device_chunk)) if device_chunk else 50
                 lengths = [part for bound in envelopes for part in
-                           ([50] * (bound // 50) + ([bound % 50] if bound % 50 else []))]
+                           ([step] * (bound // step) + ([bound % step] if bound % step else []))]
                 yield from enumerate(lengths)
             else:
                 while not progress.done:
@@ -223,137 +324,181 @@ def edge_feed(coord, destination, op, on_attempt=None, on_done=None, on_rejected
             if why:
                 return result(False, why)
             reading = inlet()
+            if reading is True and index > 0:
+                return result(True, "fresh inlet arrival after confirmed stop")
             if reading is not False:
-                return result(index > 0 and reading is True,
-                              "fresh inlet arrival after confirmed stop" if reading is True else "inlet reading unavailable")
+                return fail({C.INSPECT if reading is True else C.SENSOR_UNREADABLE},
+                            "fresh inlet arrival after confirmed stop" if reading is True else "inlet reading unavailable")
             sub = "%s:edge:%d" % (op, index)
             pre = inlet()
             if pre is not False:
-                return result(False, "inlet %s before chunk %d with no arrival edge; sensor stuck or filament "
-                              "already present; inspect the head" %
-                              ("reads present" if pre is True else "reading unavailable", index))
-            p0, u0 = coord.printer.snapshot(), unit.snapshot()
-            waiter = coord._arm(
+                return fail({C.INSPECT if pre is True else C.SENSOR_UNREADABLE}, "inlet %s before chunk %d with no arrival edge; sensor stuck or filament "
+                              "already present; inspect the head (head sensor on %s %s after %s; possible causes: "
+                              "filament already at the head, or the head sensor)" %
+                              ("reads present" if pre is True else "reading unavailable", index, d.head,
+                               "reads present" if pre is True else "unreadable", fed()))
+            p0, u0 = executor.printer.snapshot(), unit.snapshot()
+            waiter = executor.arm(
                 lambda e, sub=sub, p0=p0, u0=u0:
                 (e.source == "printer" and e.session == psnap.session and e.seq > p0.seq
                  and e.kind == EventKind.SENSOR_CHANGED and e.data.get("head") == d.head
                  and e.data.get("present") is True)
                 or (e.source == d.unit and e.session == usnap.session and e.seq > u0.seq
                     and e.op_id == sub and e.kind in (EventKind.MOTION_DONE, EventKind.MOTION_FAULT)),
-                deadline - coord.clock.now(), op)
-            entry = {"op_id": sub, "length_mm": length, "outcome": "uncertain", "reason": "submitted"}
-            observation = {"id": sub, "mm": length}
-            if telemetry:
-                coord._measure_telemetry_before(telemetry_context, observation, unit, d.slot)
+                deadline - ports.now(), op)
+            entry = FeedAttempt(sub, length)
             attempts.append(entry)
             token = None
             try:
                 token = on_attempt(sub, length) if on_attempt is not None else None
-                if speed:
-                    try:
-                        reply = unit.feed(d.slot, length, deadline - coord.clock.now(), sub, speed=int(speed))
-                    except TypeError:          # a unit without a per-move speed
-                        reply = unit.feed(d.slot, length, deadline - coord.clock.now(), sub)
+                if plan.speed_mm_s and accepts_speed(unit):
+                    reply = unit.feed(d.slot, length, deadline - ports.now(), sub,
+                                      speed_mm_s=int(plan.speed_mm_s))
                 else:
-                    reply = unit.feed(d.slot, length, deadline - coord.clock.now(), sub)
+                    reply = unit.feed(d.slot, length, deadline - ports.now(), sub)
                 if not getattr(reply, "ok", False):
                     waiter.cancel()
-                    entry.update(outcome="rejected", reason=getattr(reply, "reason", "rejected"))
+                    entry.outcome = "rejected"
+                    entry.reason = getattr(reply, "reason", "rejected")
                     if on_rejected is not None:
                         on_rejected(token)
-                    return result(False, "edge feed rejected: %s" % entry["reason"])
-                coord._settle(waiter)
+                    return fail({C.NOT_SUBMITTED}, "edge feed rejected: %s" % entry.reason)
+                executor.settle(waiter)
             except Exception:
                 waiter.cancel()
-                entry["reason"] = "exception during feed submission/wait"
+                entry.reason = "exception during feed submission/wait"
                 raise
             why = guard()
             # Preserve the correlated device diagnostic even when its fault has also changed
             # the slot snapshot. Either condition refuses continuation; neither hides the other.
             if waiter.result == "event" and waiter.event.kind == EventKind.MOTION_FAULT:
                 fault = str(waiter.event.data.get("reason", waiter.event.kind))
-                entry["reason"] = fault
-                return result(False, "edge feed failed: %s%s" % (fault, "; " + why if why else ""))
+                entry.reason = fault
+                kind = waiter.event.data.get("failure_class")
+                classes = {C.NOT_SUBMITTED if kind == FailureClass.NOT_SUBMITTED
+                           else C.DEVICE_ERROR if kind is None else C.POSSIBLY_EXECUTED}
+                if why:
+                    classes |= why.classes
+                return fail(classes, "edge feed failed: %s%s" % (fault, "; " + why if why else ""))
             if why:
-                entry["reason"] = why
-                return result(False, why)
+                entry.reason = str(why)
+                return result(False, issued(why))
             if waiter.result != "event":
-                entry["reason"] = (str(waiter.event.data.get("reason", waiter.event.kind))
-                                   if waiter.event else str(waiter.result))
-                return result(False, "edge feed failed: %s" % entry["reason"])
-            entry["reason"] = waiter.event.kind
-            if not stopped(sub + ":stop"):
-                return result(False, "could not confirm edge feed stopped within its deadline")
+                entry.reason = (str(waiter.event.data.get("reason", waiter.event.kind))
+                                if waiter.event else str(waiter.result))
+                return fail({C.POSSIBLY_EXECUTED}, "edge feed failed: %s" % entry.reason)
+            entry.reason = waiter.event.kind
+            if not executor.stop(unit, d.slot, sub + ":stop",
+                                 timeout_s=plan.stop_timeout_s).confirmed:
+                return fail({C.STOP_UNCONFIRMED, C.POSSIBLY_EXECUTED},
+                            "could not confirm edge feed stopped within its deadline")
             why = guard()
             if why:
                 return result(False, why)
-            entry["outcome"] = "done"
+            entry.outcome = "done"
             if on_done is not None:
                 on_done(token)
-            decoder = motor = None
             if telemetry:
                 # Capture every finite chunk, including one that reaches the inlet. Sensor arrival
-                # remains authoritative, but the operator still gets correlated motion telemetry.
-                coord._measure_telemetry(observation, unit, d.slot)
-                entry["telemetry"] = observation.get("telemetry")
-                try:
-                    record = coord._measure_validate_telemetry(
-                        telemetry_context, observation, unit, d.slot, forward=True)
-                except Exception as exc:
-                    entry["reason"] = "feed telemetry invalid: %s; operator inspection required" % exc
-                    return result(False, entry["reason"])
-                decoder, motor = record["decoder_mm"], record["motor_length_mm"]
+                # remains authoritative, but the operator still gets the unit's observation.
+                decoder, why, seen = ports.measured_travel(usnap.session, sub)
+                entry.telemetry = ports.observation_record(seen)
+                if not why and decoder < 0:
+                    why = "wrong encoder direction (encoder %g mm)" % decoder
+                if why:
+                    values = telemetry_values(seen) or "no counters reported"
+                    entry.reason = ("feed telemetry invalid: %s; operator inspection required (%s:%d, %s; "
+                                    "possible causes: %s)" % (why, d.unit, d.slot, values, TELEMETRY_CAUSES))
+                    return fail({C.INSPECT}, entry.reason)
                 observed_forward[0] += decoder
                 progress.record(length, decoder)
+            publish()
             reading = inlet()
+            if reading is None:
+                # I5 (review F8): the chunk's stop is confirmed, so nothing moves while the inlet gets
+                # its one bounded re-read; everything the wait yielded across is checked again first.
+                executor.settle(executor.arm(lambda _e: False, max(0.0, min(
+                    UNREADABLE_SETTLE_S, deadline - ports.now())), sub + ":inlet_reread"))
+                why = guard()
+                if why:
+                    return result(False, why)
+                reading = inlet()
             if reading is True:
                 # `pre` was False for this chunk, so this is a fresh clear->present edge.
                 return result(True, "fresh qualified inlet arrival; feed stopped")
             if reading is not False:
-                return result(False, "inlet reading unavailable after edge feed")
+                return fail({C.SENSOR_UNREADABLE}, "inlet reading unavailable after edge feed")
             if waiter.event.kind != EventKind.MOTION_DONE:
-                return result(False, "inlet edge no longer reads present after stop")
+                return fail({C.INSPECT}, "inlet edge no longer reads present after stop: head sensor reading "
+                            "unstable on %s (arrival edge seen, then clear after the stop, %s; possible "
+                            "causes: the filament tip at the switch point, or the head sensor)" % (d.head, fed()))
             if telemetry and progress.no_progress >= progress.STALL_MOVES:
-                entry["reason"] = progress.refusal("%s:%d feed" % (d.unit, d.slot))
-                return result(False, entry["reason"], contact=True)
+                entry.reason = progress.refusal("%s:%d feed" % (d.unit, d.slot))
+                return result(False, entry.reason, contact=True)
         if telemetry and on_attempt is None and not progress.done:
             return result(False, progress.refusal("%s:%d feed" % (d.unit, d.slot)))
-        return result(False, "edge feed ended before the inlet sensor saw filament; distance budget exhausted")
+        return fail({C.NO_ARRIVAL}, "edge feed ended before the inlet sensor saw filament; distance budget "
+                    "exhausted; %s" % no_arrival_text(
+                        d.head, observed_forward[0] if telemetry
+                        else sum(a.length_mm for a in attempts if a.outcome == "done"), fed()))
     except Exception as exc:
-        return result(False, "edge feed exception: %s" % exc)
+        uncertain = any(a.outcome == "uncertain" for a in attempts)
+        return fail({C.INTERNAL_ERROR} | ({C.POSSIBLY_EXECUTED} if uncertain else set()),
+                    "edge feed exception: %s" % exc)
 
 
-def capture_feed(coord, unit, d, sub, mm):
-    """Finish one ACE capture target before the paired extruder command is submitted."""
-    progress = MotionProgress(mm, mm)
-    context = SimpleNamespace(telemetry_generations={})
-    session, identity = unit.snapshot().session, coord._unit_identity(unit)
-    deadline = coord.clock.now() + coord.config.capture_step_timeout_s + 1
-    while not progress.done:
-        amount = progress.next_mm()
+def capture_feed(executor, operation, unit, d, sub, plan, ports):
+    """Finish one ACE capture target before the paired extruder command is submitted.
+
+    A unit that measures travel carries any shortfall forward in catch-up moves. One that cannot gets a
+    single bounded command: its completion says the unit finished the move, never that `mm` of
+    filament was delivered (docs/design/2026-09-28-unit-contract.md)."""
+    measured = measures_travel(unit)
+    mm = plan.target_mm
+    progress = MotionProgress(mm, mm) if measured else None
+    operation.track_slot(d.unit, d.slot)
+    session, identity = unit.snapshot().session, ports.unit_identity()
+    deadline = ports.now() + plan.timeout_s
+    commands = 0
+    attempts = []
+    def result(ok, reason):
+        return CaptureFeedResult(ok, reason, tuple(attempts))
+    while (not progress.done) if measured else commands == 0:
+        amount = progress.next_mm() if measured else mm
         if not amount:
-            return progress.refusal("%s:%d capture feed" % (d.unit, d.slot))
+            return result(False, progress.refusal("%s:%d capture feed" % (d.unit, d.slot)))
+        commands += 1
         snap = unit.snapshot()
-        if (coord._aborting(sub) or not snap.connected or snap.session != session or snap.fault
-                or coord._unit_identity(unit) != identity or coord._unit_stop_refusal(d.unit)):
-            return "capture aborted or unit/session/stop state changed"
-        why = slot_presence_refusal(d.unit, d.slot, snap.slots)
+        if (ports.abort_reason() or not snap.connected or snap.session != session or snap.fault
+                or ports.unit_identity() != identity or ports.stop_refusal()):
+            return result(False, "capture aborted or unit/session/stop state changed")
+        why = slot_presence_failure(d.unit, d.slot, snap.slots)
         if why:
-            return why
-        left = deadline - coord.clock.now()
+            return result(False, why)
+        left = deadline - ports.now()
         if left <= 0:
-            return "capture absolute deadline expired"
-        part = sub if progress.commands == 1 else sub + ":catchup:%d" % progress.commands
-        observation = {"id": part, "mm": amount}
-        coord._measure_telemetry_before(context, observation, unit, d.slot)
-        if not coord._motion(unit, d.slot, part, lambda token: unit.feed(d.slot, amount, left, token), left):
-            return "ACE capture feed failed: " + str(coord.last_motion_reason)
-        if not coord._confirmed_stop(unit, d.slot, part + ":stop"):
-            return "ACE capture stop unconfirmed"
-        coord._measure_telemetry(observation, unit, d.slot)
-        try:
-            record = coord._measure_validate_telemetry(context, observation, unit, d.slot, forward=True)
-        except Exception as exc:
-            return "capture telemetry invalid: " + str(exc)
-        progress.record(amount, record["decoder_mm"])
-    return ""
+            return result(False, "capture absolute deadline expired")
+        part = sub if commands == 1 else sub + ":catchup:%d" % commands
+        bound = min(left, plan.command_timeout_s)
+        motion = executor.motion(
+            unit, d.slot, part, lambda token: unit.feed(d.slot, amount, bound, token), left)
+        if not motion.ok:
+            attempts.append(CaptureAttempt(part, amount, motion))
+            return result(False, "ACE capture feed failed: " + str(motion.reason))
+        stopped = executor.stop(unit, d.slot, part + ":stop",
+                                timeout_s=plan.stop_timeout_s)
+        if not stopped.confirmed:
+            attempts.append(CaptureAttempt(part, amount, motion, stopped))
+            return result(False, "ACE capture stop unconfirmed")
+        if not measured:
+            attempts.append(CaptureAttempt(part, amount, motion, stopped))
+            break
+        travel, why, _seen = ports.measured_travel(session, part)
+        if not why and travel < 0:
+            why = "wrong encoder direction"
+        if why:
+            attempts.append(CaptureAttempt(part, amount, motion, stopped))
+            return result(False, "capture telemetry invalid: " + why)
+        attempts.append(CaptureAttempt(part, amount, motion, stopped, travel))
+        progress.record(amount, travel)
+    return result(True, "")

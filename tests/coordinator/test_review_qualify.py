@@ -26,7 +26,7 @@ def test_recovery_cannot_release_after_extruder_submission_exception_without_bar
     coord.recover()
     assert barriers, 'recovery never checked queued printer motion'
     assert coord.current_trial() is not None
-    assert coord.reservations.holder('printer:motion') == 'qualify#1'
+    assert coord.operation_manager.reservations.holder('printer:motion') == 'qualify#1'
 
 
 def test_recovery_cannot_release_after_extruder_timeout_without_barrier(rig):
@@ -41,4 +41,4 @@ def test_recovery_cannot_release_after_extruder_timeout_without_barrier(rig):
     coord.recover()
     assert barriers, 'recovery never checked timed-out printer motion'
     assert coord.current_trial() is not None
-    assert coord.reservations.holder('printer:motion') == 'qualify#1'
+    assert coord.operation_manager.reservations.holder('printer:motion') == 'qualify#1'

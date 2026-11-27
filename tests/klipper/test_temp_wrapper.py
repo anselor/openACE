@@ -10,6 +10,7 @@ lookup needs an object to compare against, not the heater contract model.
 import pytest
 from tests.klipper.fake_klippy import FakeCommandError
 from tests.klipper.test_openace_load import CFG, boot
+from tests.klipper.tool_helpers import define_tools, heads_of
 
 
 class StubExtruder:
@@ -32,8 +33,8 @@ def boot_with_heaters(tmp_path, policy="standard", cfg=CFG):
     cfg = cfg.replace("own_tool_commands: auto", "own_tool_commands: auto\nstock_temp_policy: %s" % policy)
     printer, obj = boot(tmp_path, cfg, objects=[("toolhead", StubToolhead("extruder"))])
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0,1")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0), ("ace0", 1)]})
     return printer, obj, gcode, printer.lookup_object("heaters")
 
 
@@ -43,7 +44,8 @@ def test_heater_routing_uses_the_preserved_physical_handler(tmp_path):
     assert st["heater_routing"] == "routed" and "M99104" in st["heater_routing_reason"]
     vendor = printer.lookup_object("gcode_macro M104")
     gcode.run("M109 S210 T1")                      # T1 -> h0 (extruder index 0), waits
-    assert heaters.calls[-1] == ("extruder", 210.0, True)
+    assert heaters.calls[-1] == ("extruder", 210.0, False)
+    assert heaters.waits[-1][0] == "extruder" and not heaters.waits[-1][2]
     gcode.run("M104 S250 T2")                      # T2 -> h1 direct (extruder1 -> index 1)
     assert heaters.calls[-1] == ("extruder1", 250.0, False)
     gcode.run("M104 S0 T2")                        # cooling / shutdown reaches the same physical heater
@@ -60,7 +62,8 @@ def test_a_nonidentity_vendor_map_is_applied_exactly_once(tmp_path):
     gcode.run("M104 S215 T1")
     assert heaters.calls[-1] == ("extruder", 215.0, False)
     gcode.run("M109 S215 T0")
-    assert heaters.calls[-1] == ("extruder", 215.0, True)
+    assert heaters.calls[-1] == ("extruder", 215.0, False)
+    assert heaters.waits[-1][0] == "extruder" and not heaters.waits[-1][2]
 
 
 def test_m104_without_T_passes_through_to_the_previous_handler(tmp_path):
@@ -156,7 +159,8 @@ def test_the_identity_check_restores_a_genuine_handler(tmp_path):
 def test_routed_heating_waits_for_readiness_through_the_physical_primitive(tmp_path):
     printer, obj, gcode, heaters = boot_with_heaters(tmp_path)
     gcode.run("M109 S215 T1")                            # logical T1 -> h0 -> extruder
-    assert heaters.calls[-1] == ("extruder", 215.0, True)
+    assert heaters.calls[-1] == ("extruder", 215.0, False)
+    assert heaters.waits[-1][0] == "extruder" and not heaters.waits[-1][2]
     name, waited, still_busy = heaters.waits[-1]
     assert name == "extruder" and waited > 0 and still_busy is False
     gcode.run("M109 S60 T1")                             # cooling waits the same way
@@ -216,6 +220,11 @@ def _finished_override_print(tmp_path):
     """Codex's sequence: an override that sends T0 to h1, then the print finishes with no poll tick.
     The job map is still in memory but no longer applies; the next command must use the default map."""
     printer, obj, gcode, heaters = boot_with_heaters(tmp_path)
+    # This fixture starts a mapped job: declare and confirm its manual load.
+    # No tool motion runs here; the registered macro supplies submission readiness.
+    gcode.register_command("_CHANGE_TOOL", lambda command: None)
+    gcode.run("OPENACE_SET_FILAMENT HEAD=h1 MATERIAL=PLA TEMP=210")
+    gcode.run("OPENACE_RECOVER HEAD=h1 CONFIRM=1")
     ps = printer.lookup_object("print_stats")
     started = []
     for name, fn in (("SDCARD_PRINT_FILE", lambda g: (started.append(g.get("FILENAME")),
@@ -242,7 +251,8 @@ def test_m104_uses_the_current_map_not_a_finished_jobs_override(tmp_path):
 def test_m109_uses_the_current_map_not_a_finished_jobs_override(tmp_path):
     printer, obj, gcode, heaters = _finished_override_print(tmp_path)
     gcode.run("M109 S210 T0")
-    assert heaters.calls[-1] == ("extruder", 210.0, True)
+    assert heaters.calls[-1] == ("extruder", 210.0, False)
+    assert heaters.waits[-1][0] == "extruder" and not heaters.waits[-1][2]
     assert obj.job_active is False
 
 
@@ -352,3 +362,24 @@ def test_standby_failure_reports_selection_succeeded(tmp_path):
     with pytest.raises(FakeCommandError, match='selection succeeded, but standby for h0 failed'):
         gcode.run('OPENACE_SELECT TOOL=2')
     assert obj._current_tool == 2
+
+
+def test_a_plain_heat_with_no_tool_still_consumes_a_latched_fault(tmp_path):
+    """Codex, 2026-09-24: `M109 S220` with no T= returned to the vendor before either checkpoint, so a
+    fault latched by an asynchronous event could survive it. A plain heat YIELDS exactly like a routed
+    one. Routing stays conditional on T=; consuming a latched fault does not."""
+    from openace.interfaces.faults import OpenACEFault, UNIT_COMMUNICATION, RETRY_AFTER_FIX
+    printer, obj, gcode, heaters = boot_with_heaters(tmp_path)
+    obj._install_lifecycle_hooks()
+    obj._latch_fault(OpenACEFault(UNIT_COMMUNICATION, "the ACE stopped responding",
+                                  retry=RETRY_AFTER_FIX, unit="ace0"))
+    assert obj._pending_fault is not None
+    vsd = printer.lookup_object("virtual_sdcard")
+    before = len(heaters.calls)
+    try:
+        vsd.run_sd_line(gcode, "M109 S220")           # no T=: the vendor's own, but still a yield
+    except FakeCommandError:
+        pass                                          # this rig has no PAUSE, so the refusal raises
+    assert len(heaters.calls) == before, "the heat ran despite a fault latched before it"
+    # The refusal could not pause here, so it raised and PUT THE LATCH BACK rather than losing it.
+    assert obj._pending_fault is not None

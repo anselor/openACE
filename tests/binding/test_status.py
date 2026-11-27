@@ -19,15 +19,17 @@ def build(store, **kw):
 def test_status_shape_is_json_and_matches_spec():
     s = make_store()
     e = Editor(s, lambda: [], lambda: False)
-    e.wire("h0", "ace0", [0]); e.map_default()
+    e.map_tool(0, "h0", "ace0", 0); e.map_tool(1, "h1", None, None)   # a tool IS the route
     e.set_filament("h0", "ace0", 0, "PLA", "#FF0000", 210, 60, "", None, False, False)
     e.rename_unit("ace0", "Left")
     st = build(s)
     json.dumps(st)
     assert st["api_version"] == 1 and st["session_id"] == 3 and st["config_revision"] == 4
     assert st["capabilities"]["owns_tool_commands"] is True and st["capabilities"]["drivers_loaded"] is False
-    assert st["heads"][0] == {"id": "h0", "extruder": "extruder", "extruder_index": 0, "feed": "ace",
-                              "toolhead_sensor": None}
+    # `feed` is still PUBLISHED -- a front end wants to know -- but it is now derived from the wiring
+    # rather than declared, so it is a fact about the machine's state rather than about its config.
+    assert st["heads"][0] == {"id": "h0", "extruder": "extruder", "extruder_index": 0,
+                              "feed": "ace", "toolhead_sensor": None, "hand_loaded": False, "sensor": None, "contents": "unknown"}
     assert st["units"][0]["name"] == "Left" and st["units"][0]["slots"] == 4
     assert st["default_tool_map"]["0"] == {"head": "h0", "unit": "ace0", "slot": 0}
     assert st["default_tool_map"]["1"] == {"head": "h1", "unit": None, "slot": None}

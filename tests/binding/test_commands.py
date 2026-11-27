@@ -25,88 +25,105 @@ def editor(busy=(), job=False, read_only=None):
                      read_only_reason=read_only), saver
 
 
-def test_wire_map_default_and_revision():
+def test_map_tool_declares_the_route_and_bumps_the_revision():
+    """2026-09-24: a tool IS the route. There is no wiring step before it: mapping a tool is what
+    declares which head a slot reaches, and the routes are derived from the tools."""
     s, e, saver = editor()
-    assert e.wire("h0", "ace0", [0, 1]).ok
-    assert e.map_default("head_major").ok
+    assert e.map_tool(0, "h0", "ace0", 0).ok
+    assert e.map_tool(1, "h0", "ace0", 1).ok
+    assert e.map_tool(2, "h1", None, None).ok                          # h1, loaded by hand
     assert s.default_map.get(0) == Destination("h0", "ace0", 0) and s.default_map.get(2) == Destination("h1")
-    assert s.config_revision == 2 and [r for _, r in saver.saved] == [1, 2]
+    assert dict(s.topology.wiring) == {("ace0", 0): "h0", ("ace0", 1): "h0"}
+    assert s.config_revision == 3 and [r for _, r in saver.saved] == [1, 2, 3]
 
 
 def test_rejected_edit_leaves_store_untouched():
     s, e, saver = editor()
-    e.wire("h0", "ace0", [0])
+    e.map_tool(0, "h0", "ace0", 0)
     before = (dict(s.topology.wiring), s.config_revision, len(saver.saved))
-    r = e.wire("h0", "ace0", [7])
+    r = e.map_tool(1, "h0", "ace0", 7)
     assert not r.ok and "out of range" in r.message
     assert (dict(s.topology.wiring), s.config_revision, len(saver.saved)) == before
 
 
 def test_persist_failure_applies_nothing_and_says_so():
     s, e, saver = editor()
-    assert e.wire("h0", "ace0", [0]).ok
-    before = (dict(s.topology.wiring), s.config_revision)
+    assert e.map_tool(0, "h0", "ace0", 0).ok
+    before = (dict(s.topology.wiring), s.config_revision, s.default_map.assigned())
     saver.fail = "No space left on device"
-    r = e.map_default()
+    r = e.map_tool(1, "h0", "ace0", 1)
     assert not r.ok and "persist failed" in r.message and "No space left" in r.message
     # The message must not promise the file survived: save_variables rewrites it in place.
     assert "the state file's contents are unknown" in r.message
     assert "will not retry on its own" in r.message
-    assert (dict(s.topology.wiring), s.config_revision) == before
-    assert s.default_map.assigned() == {}
+    assert (dict(s.topology.wiring), s.config_revision, s.default_map.assigned()) == before
     saver.fail = None
-    assert e.map_default().ok and s.config_revision == 2          # the retry succeeds at the same revision
+    assert e.map_tool(1, "h0", "ace0", 1).ok and s.config_revision == 2   # the retry succeeds
 
 
 def test_persisted_literal_is_the_candidate_not_the_live_state():
+    """The derived routing is still WRITTEN, so an older build that reads this document sees a
+    consistent wiring next to its tool map (rollback policy D1). It is never read back as authority."""
     s, e, saver = editor()
-    e.wire("h0", "ace0", [0])
+    e.map_tool(0, "h0", "ace0", 0)
     doc = ast.literal_eval(saver.saved[-1][0])
     assert doc["wiring"] == [["ace0", 0, "h0"]]
 
 
 def test_read_only_mode_refuses_every_edit():
     s, e, saver = editor(read_only=NO_PERSISTENCE)
-    for result in (e.wire("h0", "ace0", [0]), e.map_default(), e.rename_unit("ace0", "x"),
-                   e.unmap_tool(0), e.unwire("h0")):
+    for result in (e.map_tool(0, "h0", "ace0", 0), e.rename_unit("ace0", "x"), e.unmap_tool(0)):
         assert not result.ok and "save_variables" in result.message
     assert s.config_revision == 0 and saver.saved == []
 
 
 def test_a_corrupt_document_also_makes_the_store_read_only():
     s, e, saver = editor(read_only=CORRUPT_STATE)
-    r = e.wire("h0", "ace0", [0])
+    r = e.map_tool(0, "h0", "ace0", 0)
     assert not r.ok
     assert "left the stored value alone" in r.message and "OPENACE_RESET_STATE FORCE=1" in r.message
     assert s.config_revision == 0 and saver.saved == []
 
 
-def test_unwire_blocked_while_loaded_or_busy_or_job():
-    s, e, _ = editor(busy=["h0"])
-    e.wire("h0", "ace0", [0]); e.map_default()
-    r = e.unwire("h0")
+def test_removing_a_route_is_blocked_while_loaded_or_busy_or_in_a_job():
+    """With no UNWIRE, removing a route means unmapping the last tool that uses it. The guard that
+    protected wiring now protects routes: a head that is busy, a head loaded from the route, or a
+    running job all refuse the edit rather than stranding filament."""
+    busy = []
+    s, e, _ = editor(busy=busy)
+    assert e.map_tool(0, "h0", "ace0", 0).ok
+    busy.append("h0")
+    r = e.unmap_tool(0)
     assert not r.ok and "h0" in r.message
+
     s2, e2, _ = editor()
-    e2.wire("h0", "ace0", [0]); e2.map_default()
+    assert e2.map_tool(0, "h0", "ace0", 0).ok
     s2.loaded.set("h0", HeadLoad.loaded(Destination("h0", "ace0", 0), FilamentIdentity("PLA"), Evidence.BOTH))
-    assert not e2.unwire("h0").ok
-    s3, e3, _ = editor(job=True)
-    e3.wire("h0", "ace0", [0])
-    assert not e3.unwire("h0").ok
+    assert not e2.unmap_tool(0).ok, "the route a head is loaded from was removed"
+
+    job = [False]
+    s3 = make_store()
+    e3 = Editor(s3, busy_heads=lambda: [], job_active=lambda: job[0], persist=Saver())
+    assert e3.map_tool(0, "h0", "ace0", 0).ok
+    job[0] = True
+    assert not e3.unmap_tool(0).ok, "a route changed during a job"
 
 
-def test_map_tool_requires_wired_destination_and_allows_sharing():
+def test_map_tool_declares_the_route_and_allows_sharing_but_not_forking():
+    """Several tools may share one source (a slicer that emits more tools than the printer has
+    filaments); several slots may merge into one head (the hub). One slot may NOT reach two heads."""
     s, e, _ = editor()
-    e.wire("h0", "ace0", [1])
-    assert not e.map_tool(0, "h0", "ace0", 0).ok
-    assert e.map_tool(0, "h0", "ace0", 1).ok and e.map_tool(5, "h0", "ace0", 1).ok
+    assert e.map_tool(0, "h0", "ace0", 1).ok                 # no prior wiring needed
+    assert e.map_tool(5, "h0", "ace0", 1).ok                 # an alias of the same source
     assert s.default_map.tools_using(Destination("h0", "ace0", 1)) == [0, 5]
+    r = e.map_tool(6, "h1", "ace0", 1)
+    assert not r.ok and "cannot feed both" in r.message     # the slot would fork
     assert e.unmap_tool(5).ok and s.default_map.get(5) is None
+    assert s.topology.head_for_slot("ace0", 1) == "h0", "removing an alias removed a route still in use"
 
 
 def test_set_filament_normalizes_color_and_respects_rfid():
     s, e, _ = editor()
-    e.wire("h0", "ace0", [0])
     assert e.set_filament("h0", "ace0", 0, "PLA", "ff6600", 210, 60, "", None, override=False, rfid_present=False).ok
     assert s.identities["ace0:0"].color == "#FF6600" and s.identities["ace0:0"].source == "user"
     r = e.set_filament("h0", "ace0", 0, "PETG", "#00FF00AA", 240, 80, "", 3, override=False, rfid_present=True)
@@ -123,7 +140,6 @@ def test_map_tool_rejects_an_inconsistent_unit_slot_combination():
     of (HEAD alone = direct) or (HEAD + UNIT + SLOT). Before this validation, omitting SLOT with UNIT
     present reached `Destination.__str__`'s `%d` and raised a bare TypeError instead of an EditError."""
     s, e, saver = editor()
-    e.wire("h0", "ace0", [0])
     before = (s.default_map.assigned(), list(saver.saved))
     with pytest.raises(EditError, match="UNIT=ace0 given without SLOT"):
         e.map_tool(0, "h0", "ace0", None)                       # UNIT without SLOT
@@ -139,7 +155,6 @@ def test_map_tool_rejects_an_inconsistent_unit_slot_combination():
 
 def test_set_filament_rejects_an_inconsistent_unit_slot_combination():
     s, e, saver = editor()
-    e.wire("h0", "ace0", [0])
     before = (dict(s.identities), list(saver.saved))
     with pytest.raises(EditError, match="UNIT=ace0 given without SLOT"):
         e.set_filament("h0", "ace0", None, "PLA", "ff6600", 210, 60, "", None, False, False)
@@ -155,3 +170,11 @@ def test_rename_unit_is_persisted():
     assert e.rename_unit("ace0", "Left ACE").ok and s.unit_names["ace0"] == "Left ACE"
     assert ast.literal_eval(saver.saved[-1][0])["units"] == [{"id": "ace0", "name": "Left ACE"}]
     assert not e.rename_unit("ace9", "x").ok
+
+
+def test_a_named_head_beside_an_unrouted_slot_must_exist():
+    """Naming a head alongside a slot no tool uses creates no route, but a typo must not quietly pass."""
+    s, e, _ = editor()
+    assert e.set_filament(None, "ace0", 2, "PLA", "ff0000", 210, 60, "", None, False, False).ok
+    r = e.set_filament("typo", "ace0", 2, "PLA", "ff0000", 210, 60, "", None, False, False)
+    assert not r.ok and "typo" in r.message

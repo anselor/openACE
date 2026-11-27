@@ -2,10 +2,9 @@
 import hashlib
 import math
 
-from ..interfaces.types import EventKind
-from ..model.lane_data import identity_key
-
 from ..model.topology import Destination
+from .typed_failure import OutcomeClass as C, TypedFailure, classes_of, no_arrival_text
+from .unit_caps import measures_travel
 
 
 class AdaptiveFlowMixin:
@@ -13,40 +12,72 @@ class AdaptiveFlowMixin:
         if d.is_direct or not self.printer.capabilities().heads[d.head].toolhead_sensor:
             return []
         candidates = []
+        seen = set()
         for (unit, slot), head in sorted(self.topology.wiring.items()):
             if head != d.head:
                 continue
+            if (unit, slot) in seen:
+                continue
+            seen.add((unit, slot))
             driver = self.units.get(unit)
             if (driver is None or not self._buffer_required(Destination(head, unit, slot))
-                    or not getattr(driver, "supports_motion_telemetry", False)):
+                    or not measures_travel(driver)):
                 continue
             snap = driver.snapshot()
             if slot < len(snap.slots) and snap.slots[slot].present is True:
                 candidates.append(Destination(head, unit, slot))
         return candidates if d in candidates else []
 
+    def _unattributed_head_refusal(self, head, sources):
+        """Operator decision D3 ("pause for now"): the head holds filament of unresolved provenance
+        (its inlet does not read clear and no verified record names the source). Nothing retracts a
+        candidate to find out; the operator names it, empties the head or forgets the record."""
+        caps = self.printer.capabilities().heads[head]
+        present = self._presence(head, caps)
+        what = "is unreadable" if present is None else "reads present"
+        return TypedFailure(
+            {C.INSPECT} | ({C.SENSOR_UNREADABLE} if present is None else set()),
+            "head %s: inlet sensor %s but the filament in it is not attributed to a source (candidates: "
+            "%s); openACE does not retract candidates to identify it. Check the head, then OPENACE_RECOVER "
+            "HEAD=%s with CONFIRM=1 UNIT=<u> SLOT=<s> (that filament is in the head) or FORGET=1, or "
+            "remove the filament by hand and run OPENACE_RECOVER HEAD=%s; then RESUME"
+            % (head, what, ", ".join(str(s) for s in sources) or "none", head, head))
+
     def _adaptive_fingerprint_parts(self, d):
         caps = self.printer.capabilities().heads[d.head]
+        routes = sorted((unit, slot, head) for (unit, slot), head in self.topology.wiring.items()
+                        if head == d.head)
+        route_keys = {"%s:%d" % (unit, slot) for unit, slot, _head in routes}
         # Recovery pre-clear is before the inlet datum and never enters the learned distance.
         # Keep valid existing saved routes: this split does not change their reference or units.
-        return (("version", "long-rollback-v1"), ("wiring", sorted(self.topology.wiring.items())),
-                ("heads", repr(self.topology.heads)), ("units", repr(self.topology.units)),
+        parts = (("version", "long-rollback-v2-head-scoped"), ("wiring", routes),
+                ("heads", repr(self.topology.heads[d.head])),
+                ("units", tuple((unit, repr(self.topology.units[unit]))
+                                for unit in sorted({u for u, _s, _h in routes}))),
                 ("capture_mm", caps.capture_mm), ("capture_step_mm", caps.capture_step_mm),
-                ("paths", sorted(self.config.path_clear_mm.items())),
-                ("unload_modes", sorted(self.config.unload_modes.items())),
-                ("unit_identity", self._head_unit_identities(d.head) or self._unit_identity(self.units[d.unit])),
-                ("config", self.config.adaptive_config_fingerprint))
+                ("paths", sorted((key, value) for key, value in self.config.path_clear_mm.items()
+                                 if key in route_keys)),
+                ("unload_modes", sorted((key, value) for key, value in self.config.unload_modes.items()
+                                        if key in route_keys)),
+                ("unit_identity", self._head_unit_identities(d.head) or self._unit_identity(self.units[d.unit])))
+        geometry = sorted((key, sorted((name, value) for name, value in settings.items()
+                                      if name in ("feeder_hold_mm", "feeder_to_inlet_mm")))
+                          for key, settings in self.config.source_settings.items()
+                          if key in route_keys and any(name in settings for name in
+                                                      ("feeder_hold_mm", "feeder_to_inlet_mm")))
+        # No new declared geometry means exactly the deployed tuple layout/hash.
+        return parts + (("source_geometry", geometry),) if geometry else parts
 
     def _head_unit_identities(self, head):
-        """The identities of EVERY unit wired to the head (Codex review 2026-09-20: a head-keyed
-        clearance must not carry a source-specific fingerprint). One unit keeps the historical plain
-        string so existing saved entries stay valid."""
+        """The identities of every unit routed to the head. One unit uses the compact scalar form;
+        multiple units use a stable sorted tuple."""
         ids = sorted({self._unit_identity(self.units[u]) for (u, _s), h in self.topology.wiring.items()
                       if h == head and u in self.units})
         return ids[0] if len(ids) == 1 else tuple(ids)
 
     def _adaptive_fingerprint(self, d):
-        # The tuple must stay byte-identical to the original flat layout: saved fingerprints hash it.
+        # 2026-09-24 deliberately changed this to a per-head layout, invalidating the older global
+        # fingerprints once. Keep this layout stable from here on: persisted clearances hash the tuple.
         value = tuple(v for _k, v in self._adaptive_fingerprint_parts(d))
         return hashlib.sha256(repr(value).encode("utf-8")).hexdigest()
 
@@ -59,6 +90,9 @@ class AdaptiveFlowMixin:
         return {"fingerprint": self._adaptive_fingerprint(d), "parts": parts}
 
     def _adaptive_check(self, sources, frozen, op, deadline):
+        why = self._closed(op)    # I4: checked before every primitive of the flow
+        if why:
+            return why
         if self.clock.now() >= deadline:
             return "adaptive swap time budget exhausted; inspect the filament paths"
         if self._aborting(op):
@@ -126,25 +160,21 @@ class AdaptiveFlowMixin:
         clear_commanded = 0
         serial = 0
         corrections = 0
+        # Set once the occupant was pulled back beyond a SAVED clearance to let the target through
+        # (operator, 2026-09-26): success then records the longer total, because the saved one was short.
+        extended_clearance = False
         contacted = set()
         candidates = [target] + [d for d in sources if d != target]
         cursor = 0
-        # Operator rule (2026-09-20): unknown positions with the inlet reading present are the
-        # normal state after an interrupted load or a restart, not a reason to halt. The identifying
-        # pre-clear below retracts each source 50 mm in turn; the one whose retract clears the inlet
-        # IS the occupant (an inlet clear edge attributes it as surely as a trip does). Only a known
-        # occupant (old is not None) must already have a clear inlet here: its unload cleared it.
-        identify_occupant = old is None and self._presence(target.head, caps) is not False
+        # Adaptive entry needs a clear qualified inlet. A known occupant (old is not None) cleared it
+        # through its unload. Operator decision D3 ("pause for now"): filament of unresolved
+        # provenance in the head is never identified by retracting candidate sources to guess.
+        # Selection refuses that before anything moves (`_unattributed_head_refusal`); this re-check
+        # keeps the flow itself from pulling against unknown gears.
         if old is not None and self._presence(target.head, caps) is not False:
             return "adaptive entry requires a clear qualified inlet after the unload; recover unknown head attribution"
-        if identify_occupant:
-            # Whatever sits in the head may be in a cold nozzle: bring the head to the hottest of the
-            # candidates' temperatures before any source is pulled, so nothing cold-pulls.
-            temps = [float(i.nozzle_temp) for i in (self.identities.get(identity_key(s)) for s in sources)
-                     if i and i.nozzle_temp]
-            temp = max(temps) if temps else 0.0
-            if temp and not self._heater_ready(target.head, temp, op + ":identify_heat"):
-                return "head %s did not reach %.0f before identifying the filament in it" % (target.head, temp)
+        if old is None and self._presence(target.head, caps) is not False:
+            return self._unattributed_head_refusal(target.head, sources)
         def rollback_source(mm, initial=False):
             nonlocal serial, clear_commanded
             status["state"] = "initial_rollback" if initial else "clearance"
@@ -180,9 +210,9 @@ class AdaptiveFlowMixin:
 
         # The merger can translate through `hub_spring_mm` of spring travel. First withdraw EVERY
         # candidate `preclear_mm`, sequentially, and require measured reverse beyond that travel.
-        # This is ONLY unknown-position recovery. A known loaded source follows its unload
-        # recipe and saved clearance without moving any other candidate before feeding B.
-        # Unknown inlet attribution is refused above; this never pulls against unknown gears.
+        # This is ONLY unknown-position recovery, entered with a clear inlet. A known loaded source
+        # follows its unload recipe and saved clearance without moving any other candidate before
+        # feeding B. Unknown inlet attribution is refused above; this never pulls against unknown gears.
         for source in sources if old is None else []:
             why = self._adaptive_check(sources, frozen, op, deadline)
             if why:
@@ -194,19 +224,9 @@ class AdaptiveFlowMixin:
                 return "adaptive clearance budget exhausted before source pre-clear"
             serial += 1
             status["state"] = "preclear"
-            edge = None
-            if identify_occupant and occupied is None:
-                # Attribution needs a fresh, correlated inlet CLEAR transition during THIS source's
-                # retract: a level read afterwards could be anything.
-                ps = self.printer.snapshot()
-                edge = self._arm(lambda e, ps=ps: (e.source == "printer" and e.session == ps.session
-                                                   and e.seq > ps.seq and e.kind == EventKind.SENSOR_CHANGED
-                                                   and e.data.get("head") == target.head
-                                                   and e.data.get("present") is False),
-                                 self.config.retract_timeout_s, op)
             back = self._adaptive_backoff(source, op, serial, preclear,
                 frozen=frozen[(source.unit, source.slot)],
-                require_clear=not identify_occupant,
+                require_clear=True,
                 timeout_s=deadline-self.clock.now(),
                 command_budget=self.config.adaptive_clearance_mm-clear_commanded,
                 command_limit=self.config.adaptive_attempts-serial+1)
@@ -214,52 +234,26 @@ class AdaptiveFlowMixin:
             clear_commanded += back.get("commanded_mm", preclear)
             serial += back.get("command_count", 1) - 1
             actual = back.get("actual_mm")
-            cleared_by_event = False
-            if edge is not None:
-                cleared_by_event = edge.result == "event"
-                edge.cancel()
-            if (identify_occupant and occupied is None and cleared_by_event and not back["reason"]
-                    and self._presence(target.head, caps) is False):
-                # This retract cleared the inlet: this source was in the head. It sits ~50 mm behind
-                # the inlet now; it rolls back like any discovered occupant (unless it is the target).
-                status["attempts"][-1]["note"] = "inlet cleared: this source occupied the head"
-                occupied = source
-                status["state"] = "identified"
-                if source != target:
-                    recipe = dict(frozen[(source.unit, source.slot)])
-                    recipe.update(source=source, clearance_observed_mm=0.0)
-                    discovery = False
-            if (identify_occupant and occupied is None and back["reason"] and "no-progress" in back["reason"]
-                    and self._presence(target.head, caps) is not False):
-                # The ACE cannot move this source while the inlet stays present. That is NOT an
-                # attribution: spool drag, a feeder jam, a hub obstruction
-                # and extruder grip all look the same from the ACE. Stop pulling and pause for the
-                # operator to name the filament; only a correlated inlet transition attributes.
-                status["state"] = "unattributed"
-                status["attempts"][-1]["note"] = "no reverse travel while the inlet reads present"
-                return ("%s:%d would not retract while %s's inlet reads present; the filament in the head "
-                        "cannot be attributed (candidates: %s). Confirm it with OPENACE_RECOVER HEAD=%s UNIT=<u> "
-                        "SLOT=<s> CONFIRM=1, then RESUME"
-                        % (source.unit, source.slot, target.head, ", ".join(str(x) for x in sources), target.head))
-            if back["reason"] and "no-progress" in back["reason"]:
-                # A source already rolled back to its ACE park cannot retract further; that is
-                # as clear as it gets (live: green at park failed a 50 mm pre-clear).
-                status["attempts"][-1]["note"] = "no reverse travel: source already at its retract limit"
-            elif back["reason"]:
+            # Track 1 (I3): decide on the typed classes, never the reason text. NO_PROGRESS is the
+            # unit's measured verdict that this source did not move.
+            stuck = C.NO_PROGRESS in classes_of(back["reason"])
+            if stuck:
+                # Operator decision D3 (2026-10-02, catalogue L6): a source that did not move is no
+                # longer assumed to be "at its retract limit" (live: green at park failed a 50 mm
+                # pre-clear) while the next source is moved through the same hub -- it may be held
+                # IN the hub. End the pre-clear and pause, naming the slot; nothing else moves.
+                status["state"] = "preclear_stuck"
+                status["attempts"][-1]["note"] = "no reverse travel during pre-clear"
+                return TypedFailure(
+                    classes_of(back["reason"]) | {C.INSPECT},
+                    "slot %s:%d did not retract during the %d mm pre-clear; check the hub before anything "
+                    "else moves, then RESUME (%s)" % (source.unit, source.slot, preclear, back["reason"]))
+            if back["reason"]:
                 return back["reason"]
             elif actual is None or not math.isfinite(actual):
                 return ("%s:%d pre-clear %d mm has no measured reverse travel; inspect the path "
                         "before advancing another source" % (source.unit, source.slot, preclear))
             # Discovery has no inlet datum yet: do not put pre-clear into learned distance.
-
-        if identify_occupant and self._presence(target.head, caps) is not False:
-            return ("inlet still reads present after every source retracted %d mm; the sensor is stuck "
-                    "or the filament in the head is not one of the candidates; inspect the head"
-                    % int(self.config.preclear_mm))
-        if identify_occupant and occupied is not None and occupied == target:
-            # The target itself was in the head: it is 50 mm behind the inlet; a probe brings it back.
-            occupied = None
-            discovery = False
 
         # Known loaded A has already cleared the gears through the qualified unload recipe.
         # Reuse a measured path if that recipe executed it; otherwise do its normal long rollback
@@ -299,7 +293,7 @@ class AdaptiveFlowMixin:
                 if arrived:
                     self._adaptive_remember_forward(source, frozen[(source.unit, source.slot)], source_forward[source])
                     status["state"] = "arrived"
-                    if occupied is not None and recipe is not None and not saved_clearance:
+                    if occupied is not None and recipe is not None and (not saved_clearance or extended_clearance):
                         self._adaptive_pending = (occupied, recipe.get("clearance_observed_mm", 0.0))
                     return ""
                 fast_contact = contact
@@ -345,15 +339,44 @@ class AdaptiveFlowMixin:
             expected = (known + self.config.adaptive_arrival_margin_mm) if known else self.config.adaptive_arrival_cap_mm
             if not observation["arrived"] and source_forward[source] > expected:
                 serial += 1
-                self._overfeed_retract(source, op, serial, source_forward[source], frozen[(source.unit, source.slot)])
+                withdrawal = self._overfeed_retract(source, op, serial, source_forward[source],
+                                                    frozen[(source.unit, source.slot)],
+                                                    command_limit=self.config.adaptive_attempts-serial+1)
+                # Every command it issued counts against the attempt budget (Codex, 2026-09-26).
+                serial += max(0, int(withdrawal.get("command_count", 1)) - 1)
+                # The occupant moves only once the incoming filament is PROVEN out of the hub: a failed
+                # or partial withdrawal leaves it in the shared path (hub-jam rule; Codex, 2026-09-26).
+                withdrawn = not withdrawal.get("reason") and withdrawal.get("remaining_mm", 1.0) <= 0
+                if withdrawn and occupied is not None and source == target and not discovery \
+                        and corrections < self.config.adaptive_corrections \
+                        and serial < self.config.adaptive_attempts:
+                    # Operator, 2026-09-26: the incoming filament did not arrive after the occupant was
+                    # pulled back -- live, pink stopped 24 mm short in the hub and green fed past it
+                    # without reaching the head. The incoming filament is back where it started (above);
+                    # now pull the occupant back further and try again. Success records the longer total.
+                    corrections += 1
+                    why = self._extend_occupant_clearance(rollback_source, status, occupied)
+                    if why:
+                        return why
+                    extended_clearance = True
+                    source_forward[source] = 0.0
+                    continue
+                arrival = no_arrival_text(target.head, source_forward[source],
+                                          "%s:%d measured by the ACE encoder; expected arrival within %.0f mm"
+                                          % (source.unit, source.slot, expected))
+                if withdrawn:
+                    return ("%s:%d fed %.0f mm without the %s inlet tripping (expected arrival within %.0f mm); "
+                            "fed length retracted; %s" %
+                            (source.unit, source.slot, source_forward[source], target.head, expected, arrival))
                 return ("%s:%d fed %.0f mm without the %s inlet tripping (expected arrival within %.0f mm); "
-                        "fed length retracted; inspect the inlet sensor and the tube at the head" %
-                        (source.unit, source.slot, source_forward[source], target.head, expected))
+                        "only %.0f mm came back (%s), so it may still be in the hub; inspect the hub. %s" %
+                        (source.unit, source.slot, source_forward[source], target.head, expected,
+                         withdrawal.get("withdrawn_mm", 0.0), withdrawal.get("reason") or "short", arrival))
             if observation["arrived"]:
                 self._adaptive_remember_forward(source, frozen[(source.unit, source.slot)], source_forward[source])
                 if source == target:
                     status["state"] = "arrived"
-                    if occupied is not None and recipe is not None and not saved_clearance:
+                    if occupied is not None and recipe is not None and (not saved_clearance or extended_clearance):
                         self._adaptive_pending = (occupied, recipe.get("clearance_observed_mm", 0.0))
                     return ""
                 # Discovery has identified A at the inlet, ahead of the gears. Immediately
@@ -393,6 +416,25 @@ class AdaptiveFlowMixin:
             if actual is None or not math.isfinite(actual):
                 return ("%s:%d retreat of %d mm has no measured reverse travel; inspect the path"
                         % (source.unit, source.slot, retreat))
+            required = source_forward[source] + float(self.config.hub_spring_mm)
+            if occupied is not None and not discovery and actual < required:
+                # The retreat may credit up to its motion tolerance short. Before the occupant is pulled
+                # further, the incoming filament must be measured back past its approach AND the hub's
+                # spring travel, or the two can still meet in the moving hub (Codex, 2026-09-26).
+                rest = int(math.ceil(required - actual + float(self.config.hub_spring_mm)))
+                serial += 1
+                more = self._adaptive_backoff(source, op, serial, rest,
+                                              frozen=frozen[(source.unit, source.slot)], rollback=True,
+                                              timeout_s=deadline-self.clock.now(),
+                                              command_limit=self.config.adaptive_attempts-serial+1)
+                serial += more.get("command_count", 1) - 1
+                status["attempts"].append({"source": str(source), "backoff": more, "retreat_mm": rest})
+                extra = more.get("actual_mm")
+                if more["reason"] or extra is None or not math.isfinite(extra) or actual + extra < required:
+                    return ("%s:%d could not be pulled all the way back out of the hub (%.0f of %.0f mm); "
+                            "inspect the hub before anything else moves"
+                            % (source.unit, source.slot, actual + (extra or 0.0), required))
+                actual += extra
             source_forward[source] = max(0.0, source_forward[source] - actual)
             if discovery:
                 contacted.add(source)
@@ -405,15 +447,21 @@ class AdaptiveFlowMixin:
             if occupied is None:
                 return "source is not advancing to the inlet; inspect spool and filament path"
             if saved_clearance:
-                # Operator (2026-09-20): the target already retreated to where it started; try the
-                # load again up to load_retries before pausing.
+                # Operator (2026-09-26): the target has already retreated to where it started. The saved
+                # clearance may be short for THIS branch into the hub, so pull the occupant back further
+                # before each retry, up to load_retries; success records the longer total.
                 load_retries = status.get("load_retries", 0)
-                if load_retries < self.config.load_retries:
+                if load_retries < self.config.load_retries and corrections < self.config.adaptive_corrections:
                     status["load_retries"] = load_retries + 1
+                    corrections += 1
+                    why = self._extend_occupant_clearance(rollback_source, status, occupied)
+                    if why:
+                        return why
+                    extended_clearance = True
                     continue
-                return ("%s:%d stalled after %s:%d used its saved hub clearance, on %d attempts; target pulled "
-                        "back; inspect the spool and paths, then RESUME"
-                        % (target.unit, target.slot, occupied.unit, occupied.slot, load_retries + 1))
+                return ("%s:%d stalled after %s:%d used its saved hub clearance and %d longer retracts; target "
+                        "pulled back; inspect the spool and paths, then RESUME"
+                        % (target.unit, target.slot, occupied.unit, occupied.slot, load_retries))
             corrections += 1
             if corrections > self.config.adaptive_corrections:
                 return "adaptive retry limit reached; obstruction location not established; inspect both sources"
@@ -423,12 +471,29 @@ class AdaptiveFlowMixin:
                 return why
         return "adaptive attempt budget exhausted; inspect the filament paths"
 
+    def _extend_occupant_clearance(self, rollback_source, status, occupied):
+        """Pull the occupant back `clearance_extension_mm` beyond where its unload left it, so an incoming
+        filament that could not get past it in the hub can try again. The actual travel adds to the
+        recipe's observed clearance, which is what a success then saves."""
+        mm = int(getattr(self.config, "clearance_extension_mm", 100))
+        status.setdefault("extensions", []).append({"source": str(occupied), "mm": mm})
+        return rollback_source(mm)
+
     def _adaptive_save_success(self):
         pending = getattr(self, "_adaptive_pending", None)
         self._adaptive_pending = None
         if pending is None:
             return
         source, measured = pending
+        # One clearance serves every branch into the head's hub, so it has to cover the LONGEST one
+        # (live 2026-09-26: 1094 mm was measured on slot 0; slot 3 needs ~1118). Never lower it.
+        if self.config.read_learned_path is not None:
+            try:
+                saved = self.config.read_learned_path(source, self._adaptive_fingerprint(source))
+            except Exception:
+                saved = None
+            if saved is not None and float(saved) >= float(measured):
+                return
         callback = self.config.save_learned_path
         if callback is None:
             self.last_note += "; learned clearance not saved: persistence unavailable"

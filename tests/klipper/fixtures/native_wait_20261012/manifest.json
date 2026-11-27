@@ -1,0 +1,14 @@
+{
+  "gcode": {
+    "url": "https://raw.githubusercontent.com/Klipper3d/klipper/master/klippy/gcode.py",
+    "sha256": "a2bcd6949b4263f608eaa71ba1cdfb713553542b7b90de739241b624f06415ae",
+    "retrieved": "2026-10-12",
+    "qualification": "upstream evidence only; not installed fork"
+  },
+  "heaters": {
+    "url": "https://raw.githubusercontent.com/Klipper3d/klipper/master/klippy/extras/heaters.py",
+    "sha256": "a95d83be80296a7ff970ea6e1b73746d1a97a7d3e47ce621c02a89d80451ac9d",
+    "retrieved": "2026-10-12",
+    "qualification": "upstream evidence only; not installed fork"
+  }
+}

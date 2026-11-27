@@ -6,9 +6,12 @@ reservations, the overall deadline and which source to try next. No telemetry po
 import copy
 import math
 
-from ..interfaces.types import EventKind, slot_presence_refusal
+from ..interfaces.types import AssistUse, EventKind, FailureClass, slot_presence_refusal
 from ..model.lane_data import identity_key
-from .edge_feed import edge_feed, MotionProgress
+from .edge_feed import MotionProgress, UNREADABLE_SETTLE_S
+from .typed_failure import OutcomeClass as C, TypedFailure, classes_of, shortfall, slot_presence_failure
+from .operations import Commit
+from .unit_caps import assist_probe_travel, assist_required_while_loading, measures_travel
 
 
 class AdaptiveSwapMixin:
@@ -19,46 +22,65 @@ class AdaptiveSwapMixin:
                 'identity': self.identities.get(identity_key(d)),
                 'configuration_revision': getattr(self, 'configuration_revision', 0), 'driver': unit}
 
-    def _adaptive_guard(self, d, op, frozen, clear=False, settle=False, require_park=True):
+    def _adaptive_guard(self, d, op, frozen, clear=False, settle=False, require_park=True, reread=False):
+        """'' or a TypedFailure (track 1, I3): callers decide on its classes, never its text.
+
+        `reread` (I5, review F8): only where nothing of this source is moving -- before a probe's first
+        command, or after its confirmed stop -- an unreadable inlet gets ONE re-read after a bounded
+        settle, and the whole guard runs again across that wait. Motion never continues on None."""
+        why = self._closed(op)    # I4: a finished operation issues nothing, not even a barrier
+        if why:
+            return why
         if settle:
             barrier = getattr(self.printer, 'settle_motion', None)
             if barrier is None:
-                self._raise_motion_hold(op, op+':adaptive:barrier', 'no printer motion barrier')
-                return 'no printer motion barrier'
+                self.operation_manager.ensure(op).hold_motion(
+                    op+':adaptive:barrier', 'no printer motion barrier')
+                return TypedFailure({C.TARGET_ACTION_FAILED}, 'no printer motion barrier')
             try:
                 ok, why = barrier()
             except Exception as exc:
                 ok, why = False, str(exc)
             if not ok:
-                self._raise_motion_hold(op, op+':adaptive:barrier', why)
-                return 'printer motion barrier unconfirmed: '+why
+                self.operation_manager.ensure(op).hold_motion(op+':adaptive:barrier', why)
+                return TypedFailure({C.TARGET_ACTION_FAILED}, 'printer motion barrier unconfirmed: '+why)
+            why = self._closed(op)    # the barrier pumps the reactor: a callback abort may have run
+            if why:
+                return why
         if self._aborting(op):
-            return 'aborted: '+self._aborting(op)
+            return TypedFailure({C.OPERATOR_ABORT}, 'aborted: '+self._aborting(op))
         unit = self.units.get(d.unit)
         if unit is None or unit is not frozen.get('driver', unit):
-            return 'source driver changed'
+            return TypedFailure({C.SESSION_OR_DEVICE_CHANGED}, 'source driver changed')
         us, ps = unit.snapshot(), self.printer.snapshot()
         if (not us.connected or us.session != frozen['session'] or us.fault
                 or self._unit_identity(unit) != frozen['unit_identity']):
-            return 'source disconnected or session/identity/fault changed'
+            return TypedFailure({C.SESSION_OR_DEVICE_CHANGED} | ({C.DEVICE_ERROR} if us.fault else set()),
+                                'source disconnected or session/identity/fault changed')
         if (self.topology.head_for_slot(d.unit, d.slot) != d.head
                 or self.identities.get(identity_key(d)) != frozen['identity']
                 or getattr(self, 'configuration_revision', 0) != frozen.get('configuration_revision', 0)):
-            return 'source wiring/configuration/filament identity changed'
-        why = self._unit_stop_refusal(d.unit) or slot_presence_refusal(d.unit, d.slot, us.slots)
+            return TypedFailure({C.SESSION_OR_DEVICE_CHANGED}, 'source wiring/configuration/filament identity changed')
+        why = self._unit_stop_refusal(d.unit)
+        if why:
+            return TypedFailure({C.STOP_UNCONFIRMED}, why)
+        why = slot_presence_failure(d.unit, d.slot, us.slots)
         if why:
             return why
         if ps.session != frozen['printer_session'] or ps.active_head != d.head or not ps.mounted.get(d.head,False):
-            return 'head session or mounted state changed'
+            return TypedFailure({C.SESSION_OR_DEVICE_CHANGED}, 'head session or mounted state changed')
         park = getattr(self.printer, 'at_park', None)
         if require_park and (park is None or not park(d.head)[0]):
-            return 'head not verified at purge position'
+            return TypedFailure({C.TARGET_ACTION_FAILED}, 'head not verified at purge position')
         caps = self.printer.capabilities().heads[d.head]
         if not caps.toolhead_sensor:
-            return 'qualified inlet sensor required'
+            return TypedFailure({C.INTERNAL_ERROR}, 'qualified inlet sensor required')
         present = self._presence(d.head,caps)
+        if present is None and reread:
+            self._settle(self._arm(lambda _e: False, UNREADABLE_SETTLE_S, op+':adaptive:inlet_reread'))
+            return self._adaptive_guard(d, op, frozen, clear=clear, settle=settle, require_park=require_park)
         if present is None or (clear and present is not False):
-            return 'inlet unavailable or not clear'
+            return TypedFailure({C.SENSOR_UNREADABLE if present is None else C.INSPECT}, 'inlet unavailable or not clear')
         return ''
 
     def _adaptive_event(self, ev, driver=None):
@@ -83,73 +105,30 @@ class AdaptiveSwapMixin:
             return
         watch['stopped']=True
         watch['stop_reason']=reason
-        watch['owner']['edge_stop']=True
+        watch['owner'].edge_stop_issued=True
         try:
-            cancel=getattr(watch['unit'],'cancel_pending',None)
-            if cancel:
-                cancel(watch['op'])
-            reply=watch['unit'].stop(watch['d'].slot,watch['sub']+':urgent-stop')
-            if not reply.ok:
-                self.stop_pending[watch['d'].unit]=True
+            watch['unit'].cancel_pending(watch['owner'].owner_id)
+            ticket = self.motion_executor.begin_stop(
+                watch['unit'], watch['d'].slot, watch['sub']+':urgent-stop',
+                timeout_s=self.config.stop_confirm_s)
+            self._edge_stops = getattr(self, '_edge_stops', {})
+            self._edge_stops[watch['owner'].owner_id] = ticket
+            if not ticket.accepted:
+                self._mark_stop_pending(watch['d'].unit, watch['op'], watch['d'].slot)
         except Exception:
-            self.stop_pending[watch['d'].unit]=True
+            self._mark_stop_pending(watch['d'].unit, watch['op'], watch['d'].slot)
 
-    def _adaptive_generation(self, unit):
-        report=getattr(unit,'slot_report',None)
-        if not report:
-            return -1
-        try:
-            values=[r.get('telemetry',{}).get('generation') for r in report()]
-            return max([-1]+[x for x in values if isinstance(x,int) and not isinstance(x,bool)])
-        except (AttributeError,TypeError):
-            return -1
-
-    def _adaptive_observation(self,d,sub,frozen,before,started,assist,requested=None):
-        unit=self.units[d.unit]
-        try:
-            row=unit.slot_report()[d.slot]
-            record=copy.deepcopy(row.get('telemetry'))
-            if row.get('index')!=d.slot or not isinstance(record,dict):
-                return None,'telemetry slot unavailable',record
-        except (AttributeError,IndexError,KeyError,TypeError):
-            return None,'telemetry unavailable',None
-        uid=getattr(getattr(unit,'identity',None),'uid',None)
-        gen=record.get('generation')
-        if (record.get('unit')!=d.unit or record.get('op_id')!=sub or record.get('session')!=frozen['session']
-                or uid is None or record.get('identity')!=list(uid)
-                or not isinstance(gen,int) or isinstance(gen,bool) or gen<=before):
-            return None,'telemetry operation/session/identity/generation mismatch',record
-        if (record.get('valid') is not True or record.get('stale') is not False
-                or record.get('attribution_failed') or record.get('padded')
-                or record.get('completion') not in (EventKind.MOTION_DONE,EventKind.MOTION_STOPPED)
-                or record.get('kind')!=('assisting' if assist else 'rollback')
-                or record.get('direction')!=('feed' if assist else 'rollback')
-                or record.get('requested_mm')!=(None if assist else requested)):
-            return None,'invalid completed directional telemetry',record
-        keys=('decoder_mm','motor_length_mm','motor_steps','start_written_at','read_requested_at','received_at')
-        if any(isinstance(record.get(k),bool) or not isinstance(record.get(k),(int,float))
-               or not math.isfinite(record[k]) for k in keys):
-            return None,'invalid telemetry siblings/timestamps',record
-        if (record.get('start_handle') is None or not started<=record['start_written_at']<=record['read_requested_at']
-                <=record['received_at']<=self.clock.now()):
-            return None,'telemetry write/read attribution unavailable',record
-        fields=record.get('fields_valid')
-        if not isinstance(fields,dict) or any(fields.get(k) is not True for k in ('steps','length','decoder')):
-            return None,'invalid wire telemetry fields',record
-        dec,motor,steps=record['decoder_mm'],record['motor_length_mm'],record['motor_steps']
-        # Live: a 900 mm rollback read decoder 906 / motor 896; the encoder can read a few percent
-        # over the command on long moves, so the plausibility limit allows 5 % + 3 mm.
-        # Operator rule: any movement counts. This limit only rejects garbage reads (torn values
-        # such as 80883), never a real shortfall or overshoot.
-        limit=(record['read_requested_at']-record['start_written_at'])*100+50 if assist else requested*2+50
-        if abs(dec)>limit or abs(motor)>limit or abs(steps)>limit*12.34855+6:
-            return None,'telemetry outside plausible motion envelope',record
-        # Live ACE 2 (V1.1.31) reports motor length/steps as magnitudes on a reverse move and signs
-        # only the decoder (e.g. requested 5: motor 4, steps 51, decoder -3). Direction is judged
-        # from the decoder; motor/steps remain nonnegative magnitudes in both directions.
-        if motor<0 or steps<0 or (assist and dec<0) or (not assist and dec>0):
+    def _adaptive_observation(self,d,sub,frozen,assist,requested=None):
+        """(travel_mm, why, record) for move `sub`: the unit's own verdict on THIS move's travel. The
+        unit checked the reading's integrity; the direction is the only thing asked here, because the
+        adaptive flow's arithmetic depends on it."""
+        travel,why,observation=self._measured_travel(d.unit,frozen['session'],sub)
+        record=self._observation_record(observation)
+        if why:
+            return None,why,record
+        if (assist and travel<0) or (not assist and travel>0):
             return None,'wrong telemetry direction',record
-        return dec,'',record
+        return travel,'',record
 
     def _adaptive_assist_probe(self,d,op,index,time_s=20,frozen=None,require_park=True,**_ignored):
         """Operator's probe: the ACE's own auto-advance (feed assist). It pushes until the filament
@@ -163,13 +142,13 @@ class AdaptiveSwapMixin:
             return result
         frozen=frozen or self._adaptive_freeze(d)
         unit=self.units[d.unit]
-        why=self._adaptive_guard(d,op,frozen,clear=True,settle=True,require_park=require_park)
-        if not why and (not self._buffer_mode(unit) or not getattr(unit,'requires_buffer_assist',False)):
+        why=self._adaptive_guard(d,op,frozen,clear=True,settle=True,require_park=require_park,reread=True)
+        if not why and (not self._buffer_mode(unit) or not assist_required_while_loading(unit)):
             why='ACE2 buffer assist required'
         if not why:
             why=self._buffer_preflight(d)
-        if not why and not getattr(unit,'supports_motion_telemetry',False):
-            why='motion telemetry unavailable'
+        if not why and not assist_probe_travel(unit):
+            why='assist probe travel is not qualified; use finite-feed probing'
         if not why and d.head in self.buffer_owners:
             why='previous assist owner remains'
         if why:
@@ -177,12 +156,17 @@ class AdaptiveSwapMixin:
             return result
         ps,us=self.printer.snapshot(),unit.snapshot()
         started=self.clock.now()
-        before=self._adaptive_generation(unit)
-        owner=dict(id=sub.rsplit(':',1)[0],parent=op,head=d.head,unit=d.unit,slot=d.slot,session=us.session,
-                   state='starting',reason='',destination=d,qualification=False,mode='buffer',direction='feed',
-                   regulation='buffer regulated; no distance bound')
-        self.buffer_owners[d.head]=owner
-        self._track_slot(op,d.unit,d.slot)
+        owner=self.buffer_owners.create(
+            owner_id=self._op('buffer'),abort_scope=op,head=d.head,unit=d.unit,slot=d.slot,
+            session=us.session,state='starting',reason='',destination=d,qualification=False,
+            mode='buffer',direction='feed',regulation='buffer regulated; no distance bound')
+        owner_operation=self.operation_manager.ensure(owner.owner_id,None,'assist')
+        owner_operation.track_slot(d.unit,d.slot)
+        parent_operation=self.operation_manager.handle(op)
+        if parent_operation is not None:
+            parent_operation.track_slot(d.unit,d.slot)
+        sub=owner.owner_id+':start'
+        result['sub']=sub
         watch=dict(active=True,stopped=False,arrived=False,failure='',unit=unit,d=d,owner=owner,op=op,sub=sub,
                    printer_session=ps.session,printer_seq=ps.seq,session=us.session)
         self._adaptive_watch=watch
@@ -211,7 +195,7 @@ class AdaptiveSwapMixin:
             if why or watch['stopped']:
                 watch['failure']=why or 'stop requested before assist submission'
             else:
-                reply=unit.assist(d.slot,True,sub)
+                reply=unit.assist(d.slot,True,sub,purpose=AssistUse.UNLOADED_PROBE)
                 if not reply.ok:
                     watch['failure']='assist rejected: '+reply.reason
                 if ack.result=='event' and ack.event.kind==EventKind.ASSIST_READY:
@@ -226,7 +210,7 @@ class AdaptiveSwapMixin:
                             watch['failure']=str(ack.event.data.get('reason','assist fault'))
                             break
                         acknowledged=True
-                        owner['state']='enabled'
+                        owner.state='enabled'
                     if self.clock.now()>=started+time_s:
                         expire()
                         break
@@ -243,20 +227,31 @@ class AdaptiveSwapMixin:
                 stopped=self._stop_buffer(d.head)
             except Exception as exc:
                 watch['failure']='assist stop exception: '+str(exc)
-                self.stop_pending[d.unit]=True
-                self._unresolved.setdefault(op,set()).add(d.unit)
+                self._mark_stop_pending(d.unit, op, d.slot)
+                self.operation_manager.add_unresolved(op,d.unit)
             finally:
                 self._adaptive_watch=None
         result['arrived']=watch['arrived']
-        why=watch['failure'] or ('' if stopped else 'assist stop unconfirmed') or self._adaptive_guard(d,op,frozen,require_park=require_park)
+        why=(watch['failure'] or ('' if stopped else 'assist stop unconfirmed')
+             or self._adaptive_guard(d,op,frozen,require_park=require_park,reread=True))   # stop confirmed
         if not why:
+            # The fresh post-stop reading decides arrival (live 2026-09-28: a tip that reached the
+            # switch point triggered the inlet event, then relaxed off it once assist stopped; failing
+            # on that disagreement paused a print). The inlet was verified clear before this probe, so a
+            # present reading is a fresh edge even if its event was missed, and a clear reading after
+            # an event means "not there yet": the load loop probes again, within its own budgets. Only
+            # an unreadable sensor is a failure -- there is then no evidence either way.
             reading=self._presence(d.head,self.printer.capabilities().heads[d.head])
-            if reading is None or bool(reading)!=watch['arrived']:
-                why='inlet event and fresh post-stop observation disagree'
+            if reading is None:
+                why='inlet reading unavailable after the assist stop'
+            elif bool(reading)!=watch['arrived']:
+                result['inlet_disagreement']={'event':watch['arrived'],'reading':bool(reading)}
+                watch['arrived']=bool(reading)
+                result['arrived']=watch['arrived']
         if not why and not acknowledged:
             why='assist start ACK unavailable'
         if not why:
-            travel,why,record=self._adaptive_observation(d,sub,frozen,before,started,True)
+            travel,why,record=self._adaptive_observation(d,sub,frozen,True)
             result.update(travel_mm=travel,telemetry=record)
         result['reason']=why
         if not why and not result['arrived']:
@@ -266,39 +261,51 @@ class AdaptiveSwapMixin:
             result['contact']=travel is not None and travel < 5.0
         return result
 
-    def _adaptive_probe(self,d,op,index,time_s=20,frozen=None,command_limit=None):
-        if getattr(self.config,'adaptive_probe_mode','assist')=='assist':
-            return self._adaptive_assist_probe(d,op,index,time_s=time_s,frozen=frozen)
+    def _adaptive_probe(self,d,op,index,time_s=20,frozen=None,command_limit=None,require_park=True):
+        unit=self.units[d.unit]
+        if (getattr(self.config,'adaptive_probe_mode','assist')=='assist'
+                and assist_probe_travel(unit)):
+            return self._adaptive_assist_probe(d,op,index,time_s=time_s,frozen=frozen,
+                                               require_park=require_park)
         sub='%s:adaptive:%s:probe:start' % (op,index)
         result={'arrived':False,'contact':False,'travel_mm':None,
-                'reason':'','sub':sub,'telemetry':None}
+                'reason':'','sub':sub,'telemetry':None,'classes':[]}
         if (isinstance(time_s,bool) or not isinstance(time_s,(int,float)) or not math.isfinite(time_s)
                 or not 0<time_s<=240):
-            result['reason']='probe host deadline must be finite in (0,240] seconds'
+            result['reason']=TypedFailure({C.INTERNAL_ERROR},'probe host deadline must be finite in (0,240] seconds')
+            result['classes']=sorted(result['reason'].classes)
             return result
         frozen=frozen or self._adaptive_freeze(d)
-        unit=self.units[d.unit]
-        why=self._adaptive_guard(d,op,frozen,clear=True,settle=True)
-        if not why and not getattr(unit,'supports_motion_telemetry',False):
-            why='motion telemetry unavailable'
+        why=self._adaptive_guard(d,op,frozen,clear=True,settle=True,require_park=require_park,reread=True)
+        if not why and not measures_travel(unit):
+            why=TypedFailure({C.INTERNAL_ERROR},'motion telemetry unavailable')
         if why:
             result['reason']=why
+            result['classes']=sorted(classes_of(why))
             return result
-        self._track_slot(op,d.unit,d.slot)
-        feed=edge_feed(self,d,sub,total_override=50,tail_override=0,
-                       timeout_override=time_s,command_limit=command_limit)
-        result['attempts']=feed.attempts
+        operation=self.operation_manager.handle(op)
+        if operation is not None:
+            operation.track_slot(d.unit,d.slot)
+        feed=self._edge_feed(d,sub,total_override=50,tail_override=0,
+                       timeout_override=time_s,command_limit=command_limit,operation=operation)
+        result['attempts']=[attempt.status() for attempt in feed.attempts]
         result['command_count']=len(feed.attempts)
         result['arrived']=feed.ok
         result['contact']=feed.contact
         result['travel_mm']=feed.travel_mm
         if feed.attempts:
-            result['telemetry']=feed.attempts[-1].get('telemetry')
-        # A probe that stops making progress (no-progress stop or its catch-up budget) has met
-        # something: that is contact, handled by the flow (retreat first), never an abort.
-        if not feed.ok and not feed.contact and ('no-progress' in feed.reason or 'catch-up budget' in feed.reason):
-            result['contact']=True
-        elif not feed.ok and not feed.contact and 'distance budget exhausted' not in feed.reason:
+            result['telemetry']=feed.attempts[-1].telemetry
+        # Track 1 (I3): typed, never the text. A probe whose last command measured no progress has met
+        # something: that is contact, handled by the flow (retreat first), never an abort. A spent
+        # command limit/budget after moves that did progress, or an envelope fed without arrival, is a
+        # shortfall: its travel is credited and the flow decides within its own budgets. Anything else
+        # (session, stop, telemetry, sensor, fault) ends the load.
+        classes=feed.classes
+        result['classes']=sorted(classes)
+        if not feed.ok and shortfall(classes):
+            if feed.contact or C.NO_PROGRESS in classes:
+                result['contact']=True
+        elif not feed.ok:
             result['reason']=feed.reason
             result['travel_mm']=None
         return result
@@ -316,10 +323,10 @@ class AdaptiveSwapMixin:
         unit = self.units.get(unit_id)
         if unit is None or not self._whole(slot) or not 0 <= slot < unit.capabilities().slots:
             return refuse("unknown unit or invalid slot")
-        cap = int(getattr(unit.capabilities(), "max_feed_mm", 0) or 0) or 1500
+        cap = int(unit.capabilities().max_feed_mm or 0) or 1500
         if not self._whole(mm) or not 1 <= mm <= cap:
             return refuse("MM must be an integer in 1..%d" % cap)
-        if self._head_for_op or self.current_trial() is not None:
+        if self.operation_manager.has_workflows() or self.current_trial() is not None:
             return refuse("an operation or qualification trial is in progress")
         snap = unit.snapshot()
         why = self._unit_stop_refusal(unit_id)
@@ -328,27 +335,29 @@ class AdaptiveSwapMixin:
         if not snap.connected or snap.fault or not snap.slots[slot].known_idle:
             return refuse("unit disconnected, faulted or slot not idle; stop assist/recover first")
         why = slot_presence_refusal(unit_id, slot, snap.slots)
-        if why or not getattr(unit, "supports_motion_telemetry", False):
+        if why or not measures_travel(unit):
             return refuse(why or "attributable motion telemetry is required")
         prefix = "unit:%s" % unit_id
         keys = unit_keys(unit_id, slot, unit.capabilities())
         if any(k == prefix or k == prefix + ":slot:%d" % slot
                or (not unit.capabilities().concurrent_slots and k.startswith(prefix + ":"))
-               for k in self.reservations.all()):
+               for k in self.operation_manager.reservation_keys()):
             return refuse("unit/slot is reserved; stop assist or recover first")
         op = self._op("ace-retract")
-        if not self.reservations.acquire(keys, op):
-            return refuse("unit/slot is reserved")
         head = self.topology.head_for_slot(unit_id, slot)
+        operation = self.operation_manager.open(op, head, "ace-retract", keys)
+        if operation is None:
+            return refuse("unit/slot is reserved")
         d = Destination(head or "", unit_id, slot)
-        self._begin_op(op, head)
-        self._track_slot(op, unit_id, slot)
+        operation.track_slot(unit_id, slot)
         # Any movement of this source invalidates a loaded record; no inlet or mounted-head
         # prerequisite is imposed on a command intended to free a jam at the hub.
         if head is not None:
             self.loaded.mark_unknown(head)
             self._head_tool.pop(head, None)
-        progress = MotionProgress(mm, mm)
+        # Maintenance MM authorizes commanded travel, not an encoder-distance target.
+        # A short or zero reading must not turn a supervised pull into extra motion.
+        progress = MotionProgress(mm, mm, command_budget=mm, command_limit=1)
         deadline = self.clock.now() + self.config.retract_timeout_s
         frozen = {"session": snap.session, "unit_identity": self._unit_identity(unit)}
         result["attempts"] = []
@@ -362,21 +371,22 @@ class AdaptiveSwapMixin:
                 why = slot_presence_refusal(unit_id, slot, after.slots)
                 if (not after.connected or after.session != snap.session or after.fault
                         or self._unit_identity(unit) != frozen["unit_identity"] or self._aborting(op)
-                        or why or self._unit_stop_refusal(unit_id)):
-                    result["reason"] = why or "unit/session changed, stop pending or operation aborted"
+                        or self._closed(op) or why or self._unit_stop_refusal(unit_id)):
+                    result["reason"] = (why or self._closed(op)
+                                        or "unit/session changed, stop pending or operation aborted")
                     break
                 left = deadline - self.clock.now()
                 if left <= 0:
                     result["reason"] = "ACE retract absolute deadline expired"
                     break
                 sub = op + ":retract" + ("" if progress.commands == 1 else ":catchup:%d" % progress.commands)
-                before, started = self._adaptive_generation(unit), self.clock.now()
                 completed = False
                 try:
-                    completed = self._motion(unit, slot, sub,
+                    motion = self._motion(unit, slot, sub,
                         lambda token: unit.retract(slot, amount, left, token), left)
+                    completed = motion.ok
                     if not completed:
-                        result["reason"] = "ACE retract failed: " + str(self.last_motion_reason)
+                        result["reason"] = "ACE retract failed: " + str(motion.reason)
                 finally:
                     stopped = self._adaptive_stop_completed(
                         unit, slot, sub + ":stop", op, snap.session, completed, result)
@@ -388,8 +398,7 @@ class AdaptiveSwapMixin:
                     result["reason"] = result["reason"] or "unit/session changed or operation aborted"
                 if result["reason"]:
                     break
-                decoded, why, record = self._adaptive_observation(
-                    d, sub, frozen, before, started, False, amount)
+                decoded, why, record = self._adaptive_observation(d, sub, frozen, False, amount)
                 result["telemetry"] = record
                 result["reason"] = why
                 result["attempts"].append(dict(requested_mm=amount, telemetry=record))
@@ -401,8 +410,7 @@ class AdaptiveSwapMixin:
             if result["reason"]:
                 self.abort(op, result["reason"], head)
                 return result
-            self.reservations.release(op)
-            self._end_op(op)
+            operation.finish(Commit())
             result["ok"] = True
             return result
         except Exception as exc:
@@ -421,12 +429,12 @@ class AdaptiveSwapMixin:
         if self._confirmed_stop(unit, slot, sub):
             return True
         snap = unit.snapshot()
-        obligations = getattr(unit, "stop_obligations", lambda: ())()
+        obligations = unit.stop_obligations()
         if (not completed or self._aborting(op) or not snap.connected
                 or snap.session != session or snap.fault
                 or not snap.slots[slot].known_idle
                 or any(s != slot for s in obligations)
-                or any(unit.unit_id in units for units in self._unresolved.values())):
+                or self.operation_manager.unit_pending(unit.unit_id, excluding_scope=op)):
             return False
         result["stop_attempts"] = 2
         if not self._confirmed_stop(unit, slot, sub + ":retry"):
@@ -435,7 +443,6 @@ class AdaptiveSwapMixin:
         if (not after.connected or after.session != session or after.fault
                 or self._aborting(op)):
             return False
-        self._reconcile_stop_pending(unit.unit_id)
         # The retry confirms only this slot. Preserve any concurrent driver-side obligations.
         return not self._unit_stop_refusal(unit.unit_id)
 
@@ -444,7 +451,8 @@ class AdaptiveSwapMixin:
                           command_budget=None, command_limit=None):
         maximum = self.units[d.unit].capabilities().max_feed_mm if rollback else 50
         if not self._whole(mm) or not 1 <= mm <= maximum:
-            return dict(actual_mm=None, reason="backoff MM must be an integer in 1..%d" % maximum)
+            return dict(actual_mm=None, classes=[C.INTERNAL_ERROR],
+                        reason=TypedFailure({C.INTERNAL_ERROR}, "backoff MM must be an integer in 1..%d" % maximum))
         frozen = frozen or self._adaptive_freeze(d)
         progress = MotionProgress(mm, mm, command_budget, command_limit)
         deadline = self.clock.now() + (self.config.retract_timeout_s if timeout_s is None else timeout_s)
@@ -466,7 +474,8 @@ class AdaptiveSwapMixin:
                 break
             progress.record(amount, move["actual_mm"])
             result["actual_mm"] = progress.observed
-        result.update(commanded_mm=progress.commanded, command_count=progress.commands)
+        result.update(commanded_mm=progress.commanded, command_count=progress.commands,
+                      classes=sorted(classes_of(result["reason"])))
         return result
 
     def _adaptive_backoff_once(self,d,op,index,mm,frozen=None,require_clear=True,
@@ -475,7 +484,7 @@ class AdaptiveSwapMixin:
         result={'actual_mm':None,'reason':'','sub':sub,'telemetry':None,'endpoint':False}
         maximum=self.units[d.unit].capabilities().max_feed_mm if rollback else 50
         if not self._whole(mm) or not 1<=mm<=maximum:
-            result['reason']='backoff MM must be an integer in 1..%d' % maximum
+            result['reason']=TypedFailure({C.INTERNAL_ERROR},'backoff MM must be an integer in 1..%d' % maximum)
             return result
         frozen=frozen or self._adaptive_freeze(d)
         why=self._adaptive_guard(d,op,frozen,clear=require_clear,settle=True)
@@ -483,16 +492,16 @@ class AdaptiveSwapMixin:
             result['reason']=why
             return result
         unit=self.units[d.unit]
-        if not getattr(unit,'supports_motion_telemetry',False):
-            result['reason']='backoff requires motion telemetry'
+        if not measures_travel(unit):
+            result['reason']=TypedFailure({C.INTERNAL_ERROR},'backoff requires motion telemetry')
             return result
-        before=self._adaptive_generation(unit)
-        started=self.clock.now()
-        self._track_slot(op,d.unit,d.slot)
+        operation=self.operation_manager.handle(op)
+        if operation is not None:
+            operation.track_slot(d.unit,d.slot)
         snap=unit.snapshot()
         timeout_s=min(self.config.retract_timeout_s, timeout_s) if timeout_s is not None else self.config.retract_timeout_s
         if timeout_s <= 0:
-            result["reason"]="rollback deadline exhausted"
+            result["reason"]=TypedFailure({C.DEADLINE_EXPIRED},"rollback deadline exhausted")
             return result
         waiter=self._arm(lambda e:e.source==d.unit and e.session==snap.session and e.op_id==sub
                          and e.kind in (EventKind.MOTION_DONE,EventKind.MOTION_FAULT),
@@ -505,40 +514,53 @@ class AdaptiveSwapMixin:
                 issued=True
                 reply=unit.retract(d.slot,mm,timeout_s,sub)
                 if not reply.ok:
-                    why='backoff rejected: '+reply.reason
+                    why=TypedFailure({C.NOT_SUBMITTED},'backoff rejected: '+reply.reason)
                 else:
                     while waiter.result is None:
                         why=self._adaptive_guard(d,op,frozen,clear=require_clear)
                         if why:
+                            why=why.amended(why, C.POSSIBLY_EXECUTED)   # the reverse may still run
                             break
                         self.config.pump()
                     if not why and (waiter.result!='event' or waiter.event.kind!=EventKind.MOTION_DONE):
-                        why='backoff motion did not complete'
+                        kind=(waiter.event.data.get('failure_class') if waiter.result=='event'
+                              and waiter.event.kind==EventKind.MOTION_FAULT else FailureClass.POSSIBLY_EXECUTED)
+                        why=TypedFailure({C.NOT_SUBMITTED if kind==FailureClass.NOT_SUBMITTED
+                                          else C.DEVICE_ERROR if kind is None else C.POSSIBLY_EXECUTED},
+                                         'backoff motion did not complete')
                     completed=not why
         except Exception as exc:
-            why='backoff exception: '+str(exc)
+            why=TypedFailure({C.INTERNAL_ERROR}|({C.POSSIBLY_EXECUTED} if issued else set()),
+                             'backoff exception: '+str(exc))
         finally:
             waiter.cancel()
-            if issued:
+            # I4: an abort that finished this operation confirmed its own stops on this slot; a
+            # finished operation issues nothing more, not even another stop.
+            if issued and not self._closed(op):
                 try:
-                    cancel=getattr(unit,'cancel_pending',None)
-                    if why and cancel:
-                        cancel(op)
+                    if why:
+                        unit.cancel_pending(op)
                     # The finite rollback has already completed.  Reuse the coordinator's shared
                     # stop path, whose driver-side guard confirms an already-idle unit from fresh
                     # post-command samples.  The former adaptive-only waiter expected another
                     # motion transition and rejected the real ACE 2's guarded idle confirmation.
                     if not self._adaptive_stop_completed(unit,d.slot,sub+':stop',op,
                                                          snap.session,completed,result):
-                        why=why or 'backoff stop unconfirmed'
+                        # Track 1: an earlier reason must never mask the unconfirmed stop (00 §5
+                        # order: the stop leads; the original cause stays in the message).
+                        why=TypedFailure(classes_of(why)|{C.STOP_UNCONFIRMED},
+                                         'backoff stop unconfirmed' + ('; '+why if why else ''))
                 except Exception as exc:
-                    self.stop_pending[d.unit]=True
-                    why=why or 'backoff stop exception: '+str(exc)
+                    self._mark_stop_pending(d.unit, op, d.slot)
+                    why=TypedFailure(classes_of(why)|{C.STOP_UNCONFIRMED,C.INTERNAL_ERROR},
+                                     'backoff stop exception: '+str(exc) + ('; '+why if why else ''))
         why=why or self._adaptive_guard(d,op,frozen,clear=require_clear)
         if not why:
-            decoded,why,record=self._adaptive_observation(d,sub,frozen,before,started,False,mm)
+            decoded,why,record=self._adaptive_observation(d,sub,frozen,False,mm)
             result['telemetry']=record
-            if not why:
+            if why:
+                why=TypedFailure({C.INSPECT},why)
+            else:
                 actual=abs(decoded)
                 result['actual_mm']=actual
         result['reason']=why

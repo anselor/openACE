@@ -64,7 +64,9 @@ def test_cache_survives_reconstructed_extra_and_a_map_edit_keeps_it(rig):
     assert repr(c2.topology) == repr(r.obj.coordinator.topology)
     assert c2._adaptive_fingerprint(source) == fingerprint
     assert c2.config.read_learned_path(source, fingerprint) == 125
-    r2.run('OPENACE_MAP_DEFAULT')
+    # An ALIAS -- another tool naming a source that already has one -- changes no hardware, so it must
+    # not throw the learned clearance away (Codex, 2026-09-24: aliases are excluded from the fingerprint).
+    r2.run('OPENACE_MAP_TOOL TOOL=7 HEAD=%s UNIT=%s SLOT=%d' % (source.head, source.unit, source.slot))
     assert c2.config.read_learned_path(source, fingerprint) == 125
     r2.run('OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=1 MATERIAL=PLA TEMP=215 COLOR=112233')
     assert c2.config.read_learned_path(source, fingerprint) == 125
@@ -110,10 +112,10 @@ def test_adaptive_status_is_top_level_live_and_retained_after_operation_end(rig)
     live = r.obj.get_status(0)
     assert live['adaptive_swap'] == c.adaptive_status
     assert live['devices']['adaptive_swap'] == c.adaptive_status
-    c._begin_op('status-test', 'h0')
+    c.operation_manager.ensure('status-test', 'h0')
     c.adaptive_status['state'] = 'failed'
     c.adaptive_status['reason'] = 'two sources meet at the merger'
-    c._end_op('status-test')
+    c.operation_manager.resolve('status-test')
     retained = r.obj.get_status(0)['adaptive_swap']
     assert retained['state'] == 'failed'
     assert retained['attempts'] == [{'source': 'ace0:1'}]
@@ -145,10 +147,13 @@ def test_the_route_fingerprint_hashes_the_historical_head_repr_while_extruder_in
     """Batch C follow-up (live 2026-09-22): the saved clearance's fingerprint hashes repr(topology.heads);
     the new Head field must not appear in that repr unless declared, or every learned distance is lost."""
     from openace.model.topology import Head
-    assert repr(Head("h0", "extruder", "ace", "filament_switch_sensor filament0")) == \
-        "Head(id='h0', extruder='extruder', feed='ace', toolhead_sensor='filament_switch_sensor filament0')"
-    assert repr(Head("h1", "extruder1", "direct")) == "Head(id='h1', extruder='extruder1', feed='direct', toolhead_sensor=None)"
-    assert repr(Head("h2", "left", "ace", None, 2)).endswith(", physical_index=2)")
+    # 2026-09-24: `feed` left this repr when it stopped being a property of the head at all -- the
+    # wiring says how a head is fed now. That changes every stored clearance's fingerprint ONCE, which
+    # is the honest outcome: the fingerprint describes the route, and its description changed.
+    assert repr(Head("h0", "extruder", "filament_switch_sensor filament0")) == \
+        "Head(id='h0', extruder='extruder', toolhead_sensor='filament_switch_sensor filament0')"
+    assert repr(Head("h1", "extruder1")) == "Head(id='h1', extruder='extruder1', toolhead_sensor=None)"
+    assert repr(Head("h2", "left", None, 2)).endswith(", physical_index=2)")
     r = rig()
     from openace.model.topology import Destination
     parts = dict(r.obj.coordinator._adaptive_fingerprint_parts(Destination("h0", "ace0", 0)))

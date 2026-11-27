@@ -37,9 +37,9 @@ def test_unresolved_operation_blocks_configuration_edits(rig):
     r = rig()
     r.setup_map()
     c = r.obj.coordinator
-    c.reservations.acquire(['head:h0', 'unit:ace0', 'printer:motion'], 'failed-op')
-    c._unresolved['failed-op'] = {'ace0'}
-    c.stop_pending['ace0'] = True
+    c.operation_manager.reservations.acquire(['head:h0', 'unit:ace0', 'printer:motion'], 'failed-op')
+    c.operation_manager.add_unresolved('failed-op', 'ace0')
+    c._mark_stop_pending('ace0')
     r.obj.store.loaded.mark_unknown('h0')
     before = r.obj.store.config_revision
     try:
@@ -59,7 +59,8 @@ def test_macro_error_after_queued_motion_still_waits(tmp_path):
     r['printer'].lookup_object('gcode').run_script_from_command = failing_macro
     r['printer'].lookup_object('toolhead').wait_moves = lambda: order.append('barrier')
     try:
-        r['adapter']._run_script('_OPENACE_ZRU_PARK', 'park', 'h0', 'op')
+        with pytest.raises(RuntimeError):
+            r['adapter']._run_script('_OPENACE_ZRU_PARK', 'park', 'h0', 'op')
         assert order == ['queued motion', 'barrier']
     finally:
         r['adapter'].stop()
@@ -109,9 +110,9 @@ def test_reset_state_is_refused_while_a_stop_is_unresolved(rig):
     r = rig()
     r.setup_map()
     c = r.obj.coordinator
-    c.reservations.acquire(['head:h0', 'unit:ace0', 'printer:motion'], 'failed-op')
-    c._unresolved['failed-op'] = {'ace0'}
-    c.stop_pending['ace0'] = True
+    c.operation_manager.reservations.acquire(['head:h0', 'unit:ace0', 'printer:motion'], 'failed-op')
+    c.operation_manager.add_unresolved('failed-op', 'ace0')
+    c._mark_stop_pending('ace0')
     before = r.obj.store.config_revision
     with pytest.raises(Exception) as excinfo:
         r.run('OPENACE_RESET_STATE FORCE=1')
@@ -124,13 +125,13 @@ def test_a_reservation_alone_blocks_an_edit_and_releasing_it_unblocks_one(rig):
     r = rig()
     r.setup_map()
     c = r.obj.coordinator
-    c.reservations.acquire(['head:h0'], 'op-1')
+    c.operation_manager.reservations.acquire(['head:h0'], 'op-1')
     assert [h for h, _reason in r.obj._busy_heads()] == ['h0']
     before = r.obj.store.config_revision
     with pytest.raises(Exception):
         r.run('OPENACE_UNMAP_TOOL TOOL=0')
     assert r.obj.store.config_revision == before
-    c.reservations.release('op-1')
+    c.operation_manager.reservations.release('op-1')
     assert r.obj._busy_heads() == []
     r.run('OPENACE_UNMAP_TOOL TOOL=0')
     assert r.obj.store.config_revision == before + 1
@@ -145,7 +146,8 @@ def test_a_failed_motion_barrier_leaves_the_outcome_uncertain_never_done(tmp_pat
         def broken():
             raise RuntimeError('toolhead lost communication')
         r['printer'].lookup_object('toolhead').wait_moves = broken
-        assert r['adapter']._run_script('_OPENACE_ZRU_PARK', 'park', 'h0', 'op') is False
+        with pytest.raises(RuntimeError):
+            r['adapter']._run_script('_OPENACE_ZRU_PARK', 'park', 'h0', 'op')
         kinds = [e.kind for e in r['events']]
         from openace.interfaces.types import EventKind
         assert EventKind.ACTION_DONE not in kinds
@@ -167,7 +169,8 @@ def test_the_original_macro_error_survives_a_failed_barrier(tmp_path):
         def broken():
             raise RuntimeError('toolhead lost communication')
         r['printer'].lookup_object('toolhead').wait_moves = broken
-        assert r['adapter']._run_script('_OPENACE_ZRU_PARK', 'park', 'h0', 'op') is False
+        with pytest.raises(RuntimeError):
+            r['adapter']._run_script('_OPENACE_ZRU_PARK', 'park', 'h0', 'op')
         from openace.interfaces.types import EventKind
         failed = [e for e in r['events'] if e.kind == EventKind.ACTION_FAILED]
         reason = failed[-1].data['reason']
@@ -250,10 +253,10 @@ def test_a_macro_error_with_a_failed_barrier_keeps_the_printer_reserved(rig):
     with pytest.raises(Exception):
         r.run('OPENACE_SELECT TOOL=0')
     c = r.obj.coordinator
-    assert c.reservations.holder('printer:motion') is not None
-    assert c.reservations.holder('head:h0') is not None
+    assert c.operation_manager.reservations.holder('printer:motion') is not None
+    assert c.operation_manager.reservations.holder('head:h0') is not None
     # The ORIGINAL error is what the operation reported, and the hold records it too.
-    held = list(c._motion_uncertain.values())
+    held = list(c.operation_manager.motion_hold_reasons().values())
     assert held and held[0].startswith('park macro failed')
     assert 'toolhead lost communication' in held[0]
     # A second selection cannot take the printer while the first one's hold stands.
@@ -271,9 +274,9 @@ def test_a_macro_error_with_a_clean_barrier_releases_the_printer(rig):
     with pytest.raises(Exception):
         r.run('OPENACE_SELECT TOOL=0')
     c = r.obj.coordinator
-    assert c.reservations.holder('printer:motion') is None
-    assert c.reservations.holder('head:h0') is None
-    assert c._motion_uncertain == {}
+    assert c.operation_manager.reservations.holder('printer:motion') is None
+    assert c.operation_manager.reservations.holder('head:h0') is None
+    assert c.operation_manager.motion_hold_reasons() == {}
 
 
 def test_recover_releases_the_printer_only_when_a_barrier_returns(rig):
@@ -290,13 +293,13 @@ def test_recover_releases_the_printer_only_when_a_barrier_returns(rig):
         r.run('OPENACE_SELECT TOOL=0')
     c = r.obj.coordinator
     report = c.recover()
-    assert c.reservations.holder('printer:motion') is not None
+    assert c.operation_manager.reservations.holder('printer:motion') is not None
     assert any('stays reserved' in q for q in report.questions)
     state['fail'] = False
     report = c.recover()
     assert any('toolhead is idle' in a for a in report.applied)
-    assert c.reservations.holder('printer:motion') is None
-    assert c.reservations.holder('head:h0') is None
+    assert c.operation_manager.reservations.holder('printer:motion') is None
+    assert c.operation_manager.reservations.holder('head:h0') is None
 
 
 def test_an_edit_is_refused_while_the_printer_hold_stands(rig):
@@ -348,8 +351,8 @@ def test_late_failed_barrier_keeps_reservations(rig, invalidate):
     r.printer.lookup_object('toolhead').wait_moves = fail_barrier
     with pytest.raises(Exception):
         r.run('OPENACE_SELECT TOOL=0')
-    assert c.reservations.holder('printer:motion') is not None
-    assert c._motion_uncertain
+    assert c.operation_manager.reservations.holder('printer:motion') is not None
+    assert c.operation_manager.motion_hold_reasons()
 
 
 def test_a_late_completed_barrier_clears_the_hold_and_releases(rig):
@@ -365,14 +368,14 @@ def test_a_late_completed_barrier_clears_the_hold_and_releases(rig):
     with pytest.raises(Exception):
         r.run('OPENACE_SELECT TOOL=0')
     c = r.obj.coordinator
-    op = list(c._motion_uncertain)[0]
-    sub = [s for s, known in c._printer_subs.items() if known[0] == op][0]
-    assert c.reservations.holder('printer:motion') == op
+    op = list(c.operation_manager.motion_hold_reasons())[0]
+    sub = [s for s, known in c.operation_manager.submissions_status().items() if known[0] == op][0]
+    assert c.operation_manager.reservations.holder('printer:motion') == op
     # The adapter's barrier returned, late, for that same submission. Nothing is waiting on it.
     r.obj.printer_actions._emit(EventKind.ACTION_DONE, sub, {'op': 'park', 'head': 'h0'})
-    assert c._motion_uncertain == {}
-    assert c.reservations.holder('printer:motion') is None
-    assert c.reservations.holder('head:h0') is None
+    assert c.operation_manager.motion_hold_reasons() == {}
+    assert c.operation_manager.reservations.holder('printer:motion') is None
+    assert c.operation_manager.reservations.holder('head:h0') is None
 
 
 def test_a_late_event_never_releases_an_operation_that_is_still_running(rig):
@@ -383,14 +386,14 @@ def test_a_late_event_never_releases_an_operation_that_is_still_running(rig):
     r = rig()
     r.setup_map()
     c = r.obj.coordinator
-    c.reservations.acquire(['head:h0', 'printer:motion'], 'op-live')
-    c._begin_op('op-live', 'h0')
+    c.operation_manager.reservations.acquire(['head:h0', 'printer:motion'], 'op-live')
+    c.operation_manager.ensure('op-live', 'h0')
     c._register_submission('op-live:park', 'op-live', r.obj.printer_actions._session)
-    c._raise_motion_hold('op-live', 'op-live:park', 'barrier state unknown')   # while it still runs
+    c.operation_manager.hold_motion('op-live', 'op-live:park', 'barrier state unknown')   # while it still runs
     r.obj.printer_actions._emit(EventKind.ACTION_DONE, 'op-live:park', {'op': 'park', 'head': 'h0'})
-    assert c._motion_uncertain == {}                          # the evidence is recorded
-    assert c.reservations.holder('printer:motion') == 'op-live'   # the resources are not handed back
-    assert c.reservations.holder('head:h0') == 'op-live'
+    assert c.operation_manager.motion_hold_reasons() == {}                          # the evidence is recorded
+    assert c.operation_manager.reservations.holder('printer:motion') == 'op-live'   # the resources are not handed back
+    assert c.operation_manager.reservations.holder('head:h0') == 'op-live'
 
 
 def test_shutdown_during_barrier_is_not_stop_evidence(tmp_path):
@@ -423,7 +426,8 @@ def test_a_shutdown_after_a_macro_error_is_still_motion_unknown(tmp_path):
         def interrupted_barrier():
             r['printer']._shutdown = True
         r['printer'].lookup_object('toolhead').wait_moves = interrupted_barrier
-        assert r['adapter']._run_script('_OPENACE_ZRU_PARK', 'park', 'h0', 'op') is False
+        with pytest.raises(RuntimeError):
+            r['adapter']._run_script('_OPENACE_ZRU_PARK', 'park', 'h0', 'op')
         failure = [e for e in r['events'] if e.kind == EventKind.ACTION_FAILED][-1]
         assert failure.data['motion'] == 'unknown'
         assert failure.data['reason'].startswith('vendor macro refused')
@@ -444,24 +448,24 @@ def test_a_stale_stopped_from_an_earlier_operation_leaves_the_running_one_alone(
     c = r.obj.coordinator
     session = r.obj.printer_actions._session
     # Operation A: aborted, held, its hold still standing.
-    c.reservations.acquire(['head:h1'], 'op-a')
-    c._begin_op('op-a', 'h1')
+    c.operation_manager.reservations.acquire(['head:h1'], 'op-a')
+    c.operation_manager.ensure('op-a', 'h1')
     c._register_submission('op-a:park', 'op-a', session)
-    c._raise_motion_hold('op-a', 'op-a:park', 'barrier state unknown')
-    c._held_after_abort.add('op-a')
+    c.operation_manager.hold_motion('op-a', 'op-a:park', 'barrier state unknown')
+    c.operation_manager.hold('op-a')
     # Operation B: running now, holding the printer and h0.
-    c.reservations.acquire(['head:h0', 'printer:motion'], 'op-b')
-    c._begin_op('op-b', 'h0')
+    c.operation_manager.reservations.acquire(['head:h0', 'printer:motion'], 'op-b')
+    c.operation_manager.ensure('op-b', 'h0')
     c._register_submission('op-b:park', 'op-b', session)
-    c._raise_motion_hold('op-b', 'op-b:park', 'barrier state unknown')
+    c.operation_manager.hold_motion('op-b', 'op-b:park', 'barrier state unknown')
     c.on_printer_event(Event(EventKind.ACTION_DONE, 'printer', session, 99, 'op-a:park',
                              {'op': 'park', 'head': 'h1'}))
     # A's hold cleared and A released; B untouched in every respect.
-    assert 'op-a' not in c._motion_uncertain
-    assert c.reservations.holder('head:h1') is None
-    assert c._motion_uncertain.get('op-b') == 'barrier state unknown'
-    assert c.reservations.holder('printer:motion') == 'op-b'
-    assert c.reservations.holder('head:h0') == 'op-b'
+    assert 'op-a' not in c.operation_manager.motion_hold_reasons()
+    assert c.operation_manager.reservations.holder('head:h1') is None
+    assert c.operation_manager.motion_hold_reasons().get('op-b') == 'barrier state unknown'
+    assert c.operation_manager.reservations.holder('printer:motion') == 'op-b'
+    assert c.operation_manager.reservations.holder('head:h0') == 'op-b'
 
 
 def test_a_stopped_event_keeps_reservations_while_an_ace_stop_is_unresolved(rig):
@@ -472,18 +476,18 @@ def test_a_stopped_event_keeps_reservations_while_an_ace_stop_is_unresolved(rig)
     r.setup_map()
     c = r.obj.coordinator
     session = r.obj.printer_actions._session
-    c.reservations.acquire(['head:h0', 'unit:ace0', 'printer:motion'], 'op-x')
-    c._begin_op('op-x', 'h0')
-    c._track_slot('op-x', 'ace0', 0)
+    c.operation_manager.reservations.acquire(['head:h0', 'unit:ace0', 'printer:motion'], 'op-x')
+    c.operation_manager.ensure('op-x', 'h0')
+    c.operation_manager.track_slot('op-x', 'ace0', 0)
     c._register_submission('op-x:park', 'op-x', session)
-    c._raise_motion_hold('op-x', 'op-x:park', 'barrier state unknown')
-    c._held_after_abort.add('op-x')
-    c.stop_pending['ace0'] = True
+    c.operation_manager.hold_motion('op-x', 'op-x:park', 'barrier state unknown')
+    c.operation_manager.hold('op-x')
+    c._mark_stop_pending('ace0')
     c.on_printer_event(Event(EventKind.ACTION_DONE, 'printer', session, 99, 'op-x:park',
                              {'op': 'park', 'head': 'h0'}))
-    assert 'op-x' not in c._motion_uncertain          # the toolhead evidence is recorded
-    assert c.reservations.holder('printer:motion') == 'op-x'   # and nothing is released
-    assert c.reservations.holder('unit:ace0') == 'op-x'
+    assert 'op-x' not in c.operation_manager.motion_hold_reasons()          # the toolhead evidence is recorded
+    assert c.operation_manager.reservations.holder('printer:motion') == 'op-x'   # and nothing is released
+    assert c.operation_manager.reservations.holder('unit:ace0') == 'op-x'
 
 
 def test_an_event_from_a_previous_printer_session_is_ignored(rig):
@@ -494,20 +498,20 @@ def test_an_event_from_a_previous_printer_session_is_ignored(rig):
     r.setup_map()
     c = r.obj.coordinator
     session = r.obj.printer_actions._session
-    c.reservations.acquire(['head:h0', 'printer:motion'], 'op-y')
-    c._begin_op('op-y', 'h0')
+    c.operation_manager.reservations.acquire(['head:h0', 'printer:motion'], 'op-y')
+    c.operation_manager.ensure('op-y', 'h0')
     c._register_submission('op-y:park', 'op-y', session)
-    c._raise_motion_hold('op-y', 'op-y:park', 'barrier state unknown')
-    c._held_after_abort.add('op-y')
+    c.operation_manager.hold_motion('op-y', 'op-y:park', 'barrier state unknown')
+    c.operation_manager.hold('op-y')
     c.on_printer_event(Event(EventKind.ACTION_DONE, 'printer', session - 1, 99, 'op-y:park',
                              {'op': 'park', 'head': 'h0'}))
-    assert c._motion_uncertain.get('op-y') == 'barrier state unknown'
-    assert c.reservations.holder('printer:motion') == 'op-y'
+    assert c.operation_manager.motion_hold_reasons().get('op-y') == 'barrier state unknown'
+    assert c.operation_manager.reservations.holder('printer:motion') == 'op-y'
     # Nor may a stale failure raise a hold on an operation that has none.
-    c._motion_uncertain.pop('op-y')
+    c.operation_manager.resolve_motion_hold('op-y')
     c.on_printer_event(Event(EventKind.ACTION_FAILED, 'printer', session - 1, 100, 'op-y:park',
                              {'op': 'park', 'head': 'h0', 'motion': 'unknown', 'reason': 'stale'}))
-    assert c._motion_uncertain == {}
+    assert c.operation_manager.motion_hold_reasons() == {}
 
 
 # ------------------------------------------------- the partner's third pass on cbc1a25
@@ -523,9 +527,8 @@ def test_submission_records_are_dropped_when_the_operation_ends(rig):
     r.setup_map()
     c = r.obj.coordinator
     r.run('OPENACE_SELECT TOOL=0')
-    assert c._printer_subs == {}
-    assert c._sub_index == {}
-    assert c._motion_at == {}
+    assert c.operation_manager.submissions_status() == {}
+    assert c.operation_manager.submissions_status() == {}
 
 
 def test_an_earlier_completion_does_not_clear_a_later_submissions_uncertainty(rig):
@@ -540,8 +543,8 @@ def test_an_earlier_completion_does_not_clear_a_later_submissions_uncertainty(ri
     r.setup_map()
     c = r.obj.coordinator
     session = r.obj.printer_actions._session
-    c.reservations.acquire(['head:h0', 'printer:motion'], 'op-multi')
-    c._begin_op('op-multi', 'h0')
+    c.operation_manager.reservations.acquire(['head:h0', 'printer:motion'], 'op-multi')
+    c.operation_manager.ensure('op-multi', 'h0')
     park = c._register_submission('op-multi:park', 'op-multi', session)
     purge = c._register_submission('op-multi:finish_load', 'op-multi', session)
     assert purge > park
@@ -551,19 +554,19 @@ def test_an_earlier_completion_does_not_clear_a_later_submissions_uncertainty(ri
     c.on_printer_event(Event(EventKind.ACTION_FAILED, 'printer', session, 11, 'op-multi:finish_load',
                              {'op': 'finish_load', 'head': 'h0', 'motion': 'unknown',
                               'reason': 'the motion barrier failed'}))
-    c._held_after_abort.add('op-multi')
-    assert c._motion_uncertain['op-multi'] == 'the motion barrier failed'
+    c.operation_manager.hold('op-multi')
+    assert c.operation_manager.motion_hold_reasons()['op-multi'] == 'the motion barrier failed'
     # The park's completion, replayed. It is older than the failure and clears nothing.
     c.on_printer_event(Event(EventKind.ACTION_DONE, 'printer', session, 12, 'op-multi:park',
                              {'op': 'park', 'head': 'h0'}))
-    assert c._motion_uncertain['op-multi'] == 'the motion barrier failed'
-    assert c.reservations.holder('printer:motion') == 'op-multi'
-    assert c.reservations.holder('head:h0') == 'op-multi'
+    assert c.operation_manager.motion_hold_reasons()['op-multi'] == 'the motion barrier failed'
+    assert c.operation_manager.reservations.holder('printer:motion') == 'op-multi'
+    assert c.operation_manager.reservations.holder('head:h0') == 'op-multi'
     # The purge's own barrier returning is what clears it.
     c.on_printer_event(Event(EventKind.ACTION_DONE, 'printer', session, 13, 'op-multi:finish_load',
                              {'op': 'finish_load', 'head': 'h0'}))
-    assert c._motion_uncertain == {}
-    assert c.reservations.holder('printer:motion') is None
+    assert c.operation_manager.motion_hold_reasons() == {}
+    assert c.operation_manager.reservations.holder('printer:motion') is None
 
 
 # The partner's own reproductions for the two defects above, kept as written (only the imports are
@@ -574,7 +577,7 @@ def test_completed_operation_discards_printer_correlations(rig):
     r = rig()
     r.setup_map()
     r.run('OPENACE_SELECT TOOL=0')
-    assert r.obj.coordinator._printer_subs == {}
+    assert r.obj.coordinator.operation_manager.submissions_status() == {}
 
 
 def test_completed_operation_ignores_late_failure(rig):
@@ -585,7 +588,7 @@ def test_completed_operation_ignores_late_failure(rig):
     c = r.obj.coordinator
     c.on_printer_event(Event(EventKind.ACTION_FAILED, 'printer', r.obj.printer_actions._session, 999,
                              'select-1:park', {'motion': 'unknown', 'reason': 'old failure'}))
-    assert c._motion_uncertain == {}
+    assert c.operation_manager.motion_hold_reasons() == {}
 
 
 def test_old_park_completion_cannot_clear_later_purge_barrier_failure(rig):
@@ -611,12 +614,12 @@ def test_old_park_completion_cannot_clear_later_purge_barrier_failure(rig):
     with pytest.raises(Exception):
         r.run('OPENACE_SELECT TOOL=0')
     c = r.obj.coordinator
-    assert c._motion_uncertain
-    assert c.reservations.holder('printer:motion')
+    assert c.operation_manager.motion_hold_reasons()
+    assert c.operation_manager.reservations.holder('printer:motion')
     old = next(e for e in events if e.kind == EventKind.ACTION_DONE and e.op_id.endswith(':park'))
     c.on_printer_event(old)
-    assert c.reservations.holder('printer:motion'), 'old park completion released printer after failed purge barrier'
-    assert c._motion_uncertain
+    assert c.operation_manager.reservations.holder('printer:motion'), 'old park completion released printer after failed purge barrier'
+    assert c.operation_manager.motion_hold_reasons()
 
 
 # ------------------------------------------------- one submission answers once
@@ -628,10 +631,10 @@ def _hold_rig(rig):
     r.setup_map()
     c = r.obj.coordinator
     session = r.obj.printer_actions._session
-    c.reservations.acquire(['head:h0', 'printer:motion'], 'op-s')
-    c._begin_op('op-s', 'h0')
+    c.operation_manager.reservations.acquire(['head:h0', 'printer:motion'], 'op-s')
+    c.operation_manager.ensure('op-s', 'h0')
     c._register_submission('op-s:park', 'op-s', session)
-    c._held_after_abort.add('op-s')
+    c.operation_manager.hold('op-s')
     return r, c, session
 
 
@@ -642,23 +645,23 @@ def test_a_replayed_stopped_cannot_take_a_later_hold_away(rig):
     r, c, session = _hold_rig(rig)
     c.on_printer_event(Event(EventKind.ACTION_FAILED, 'printer', session, 10, 'op-s:park',
                              {'op': 'park', 'head': 'h0', 'motion': 'unknown', 'reason': 'first'}))
-    assert c._motion_uncertain['op-s'] == 'first'
+    assert c.operation_manager.motion_hold_reasons()['op-s'] == 'first'
     stopped = Event(EventKind.ACTION_DONE, 'printer', session, 11, 'op-s:park',
                     {'op': 'park', 'head': 'h0'})
     c.on_printer_event(stopped)
-    assert c._motion_uncertain == {}
-    assert c.reservations.holder('printer:motion') is None
+    assert c.operation_manager.motion_hold_reasons() == {}
+    assert c.operation_manager.reservations.holder('printer:motion') is None
     # The barrier fails again, on a fresh submission of the same operation.
-    c.reservations.acquire(['head:h0', 'printer:motion'], 'op-s')
-    c._begin_op('op-s', 'h0')
-    c._held_after_abort.add('op-s')
+    c.operation_manager.reservations.acquire(['head:h0', 'printer:motion'], 'op-s')
+    c.operation_manager.ensure('op-s', 'h0')
+    c.operation_manager.hold('op-s')
     c._register_submission('op-s:purge', 'op-s', session)
     c.on_printer_event(Event(EventKind.ACTION_FAILED, 'printer', session, 12, 'op-s:purge',
                              {'op': 'purge', 'head': 'h0', 'motion': 'unknown', 'reason': 'second'}))
-    assert c._motion_uncertain['op-s'] == 'second'
+    assert c.operation_manager.motion_hold_reasons()['op-s'] == 'second'
     c.on_printer_event(stopped)                       # the very same event object, replayed
-    assert c._motion_uncertain['op-s'] == 'second'
-    assert c.reservations.holder('printer:motion') == 'op-s'
+    assert c.operation_manager.motion_hold_reasons()['op-s'] == 'second'
+    assert c.operation_manager.reservations.holder('printer:motion') == 'op-s'
 
 
 def test_an_out_of_order_event_for_a_submission_is_ignored(rig):
@@ -670,8 +673,8 @@ def test_an_out_of_order_event_for_a_submission_is_ignored(rig):
                              {'op': 'park', 'head': 'h0'}))
     c.on_printer_event(Event(EventKind.ACTION_FAILED, 'printer', session, 15, 'op-s:park',
                              {'op': 'park', 'head': 'h0', 'motion': 'unknown', 'reason': 'stale'}))
-    assert c._motion_uncertain == {}
-    assert c.reservations.holder('printer:motion') == 'op-s'   # nothing was released either
+    assert c.operation_manager.motion_hold_reasons() == {}
+    assert c.operation_manager.reservations.holder('printer:motion') == 'op-s'   # nothing was released either
 
 
 def test_a_later_actions_completion_is_not_evidence_about_an_outstanding_barrier(rig):
@@ -684,8 +687,8 @@ def test_a_later_actions_completion_is_not_evidence_about_an_outstanding_barrier
     c._register_submission('op-s:purge', 'op-s', session)
     c.on_printer_event(Event(EventKind.ACTION_DONE, 'printer', session, 11, 'op-s:purge',
                              {'op': 'purge', 'head': 'h0'}))
-    assert c._motion_uncertain['op-s'] == 'park'
-    assert c.reservations.holder('printer:motion') == 'op-s'
+    assert c.operation_manager.motion_hold_reasons()['op-s'] == 'park'
+    assert c.operation_manager.reservations.holder('printer:motion') == 'op-s'
 
 
 def test_a_late_failure_still_lands_with_no_waiter_left(rig):
@@ -696,8 +699,8 @@ def test_a_late_failure_still_lands_with_no_waiter_left(rig):
     assert c.scheduler._waiters == []          # nothing is waiting on anything
     c.on_printer_event(Event(EventKind.ACTION_FAILED, 'printer', session, 30, 'op-s:park',
                              {'op': 'park', 'head': 'h0', 'motion': 'unknown', 'reason': 'no waiter'}))
-    assert c._motion_uncertain['op-s'] == 'no waiter'
-    assert c.reservations.holder('printer:motion') == 'op-s'
+    assert c.operation_manager.motion_hold_reasons()['op-s'] == 'no waiter'
+    assert c.operation_manager.reservations.holder('printer:motion') == 'op-s'
 
 
 def test_a_second_completion_from_one_submission_is_a_duplicate_not_new_evidence(rig):
@@ -714,8 +717,8 @@ def test_a_second_completion_from_one_submission_is_a_duplicate_not_new_evidence
                              {'op': 'park', 'head': 'h0'}))
     c.on_printer_event(Event(EventKind.ACTION_FAILED, 'printer', session, 11, 'op-s:park',
                              {'op': 'park', 'head': 'h0', 'motion': 'unknown', 'reason': 'barrier'}))
-    assert c._motion_uncertain['op-s'] == 'barrier'
+    assert c.operation_manager.motion_hold_reasons()['op-s'] == 'barrier'
     c.on_printer_event(Event(EventKind.ACTION_DONE, 'printer', session, 12, 'op-s:park',
                              {'op': 'park', 'head': 'h0'}))
-    assert c._motion_uncertain['op-s'] == 'barrier'
-    assert c.reservations.holder('printer:motion') == 'op-s'
+    assert c.operation_manager.motion_hold_reasons()['op-s'] == 'barrier'
+    assert c.operation_manager.reservations.holder('printer:motion') == 'op-s'

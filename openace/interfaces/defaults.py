@@ -42,3 +42,6 @@ FAST_LOAD_FRACTION = 0.85
 
 #: How close a heater must be to its target before openACE treats it as ready, in degrees.
 TEMP_TOLERANCE = 10
+
+#: Default bounded extruder step used during inlet-to-nip capture.
+CAPTURE_STEP_DEFAULT_MM = 5

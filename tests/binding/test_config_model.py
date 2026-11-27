@@ -4,8 +4,8 @@ from openace.binding.config_model import ConfigError, OpenACEConfig, build_topol
 
 def base():
     return ({"printer_adapter": "zr_ultra"},
-            {"h0": {"extruder": "extruder", "feed": "ace", "toolhead_sensor": "filament_switch_sensor filament0"},
-             "h1": {"extruder": "extruder1", "feed": "direct"}},
+            {"h0": {"extruder": "extruder", "toolhead_sensor": "filament_switch_sensor filament0"},
+             "h1": {"extruder": "extruder1"}},
             {"ace0": {"generation": "ace2", "usb_serial": "ABC"}})
 
 
@@ -14,7 +14,10 @@ def test_defaults_and_parsing():
     assert cfg.max_virtual_tools == 32 and cfg.temp_tolerance == 10 and cfg.job_poll_interval == 2.0
     # Ownership defaults to `auto`: recognised vendor tool commands are taken over unless the target declines.
     assert cfg.own_tool_commands == "auto"
-    assert heads[0].toolhead_sensor == "filament_switch_sensor filament0" and heads[1].feed == "direct"
+    assert heads[0].toolhead_sensor == "filament_switch_sensor filament0"
+    # 2026-09-24: heads no longer declare how they are fed; the wiring says, and an unwired head is
+    # external. A config that still declares it is refused by name rather than quietly ignored.
+    assert not hasattr(heads[0], "feed")
     assert units[0].generation == "ace2" and units[0].slots == 4
     topo = build_topology(heads, units)
     assert set(topo.heads) == {"h0", "h1"} and "ace0" in topo.units
@@ -148,3 +151,12 @@ def test_physical_extruder_index_is_declared_or_derived_and_must_be_a_permutatio
     with pytest.raises(ConfigError, match="exactly 0..1"):
         parse_config({"printer_adapter": "zr_ultra"},
                      {"h0": {"extruder": "extruder"}, "h1": {"extruder": "extruder3"}}, base()[2])
+
+
+def test_declaring_how_a_head_is_fed_is_refused_by_name():
+    """Operator, 2026-09-24: "either the head has at least 1 slot assigned and is ACE fed or it's
+    external. There's no unassigned ACE as a concept." A head declared ace-fed with nothing wired to it
+    had NO destination at all -- it could not be selected or loaded, and nothing said why."""
+    with pytest.raises(ConfigError, match="feed no longer exists"):
+        parse_config({"printer_adapter": "zr_ultra"},
+                     {"h0": {"extruder": "extruder", "feed": "ace"}}, base()[2])

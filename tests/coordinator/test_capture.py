@@ -69,6 +69,35 @@ def test_capture_steps_are_whole_millimetres_with_the_remainder_last_and_never_z
     assert sum(steps) == capture_mm and 0 not in steps and max(steps) <= step
 
 
+def test_unmeasured_capture_uses_one_bounded_command_and_semantic_completion(rig):
+    unit, coord = rig['unit'], rig['coord']
+    unit.declare(measures_travel=False)
+    destination = rig['default'].get(0)
+    coord.operation_manager.ensure('capture-unmeasured', destination.head, 'capture-test')
+    before = len(unit.moves)
+    result = coord._capture_feed(unit, destination, 'capture-unmeasured', 5)
+    assert result.ok and result.reason == '' and len(result.attempts) == 1
+    assert unit.moves[before:] == [('feed', 0, 5, 'capture-unmeasured')]
+
+
+def test_capture_stop_uses_live_stop_confirm_timeout(rig, monkeypatch):
+    coord, unit = rig["coord"], rig["unit"]
+    coord.config.stop_confirm_s = .41
+    original = coord.motion_executor.stop
+    seen = []
+
+    def stop(source, slot, token, **kwargs):
+        seen.append(kwargs.get("timeout_s"))
+        return original(source, slot, token, **kwargs)
+
+    monkeypatch.setattr(coord.motion_executor, "stop", stop)
+    destination = rig["default"].get(0)
+    coord.operation_manager.ensure("capture-live-timeout", destination.head, "capture-test")
+    result = coord._capture_feed(unit, destination, "capture-live-timeout", 5)
+    assert result.ok, result.reason
+    assert seen and set(seen) == {.41}
+
+
 def test_capture_alternates_ace_step_confirmed_stop_extruder_step_with_the_remainder_last(rig, monkeypatch):
     """23 mm in 5 mm steps: ACE 5, stop, extruder 5 ... ACE 3, stop, extruder 3. Both motors are
     commanded the SAME integer each step, every half-step carries its own submission id, and the
@@ -105,7 +134,7 @@ def test_the_encoded_lengths_on_the_emulators_wire_are_the_steps(runtime_rig):
     assert [e[1] for e in r["printer"].extrudes] == [5, 5, 5, 5, 3]
     assert [e[2] for e in r["printer"].extrudes] == ["select-1:capture:%d:ext" % i for i in range(5)]
     assert r["loaded"].get("h0").state == "loaded" and r["loaded"].get("h0").verified
-    assert r["coordinator"].reservations.held_by(out.op_id) == []
+    assert r["coordinator"].operation_manager.reservations.held_by(out.op_id) == []
 
 
 def test_readiness_is_rechecked_before_the_first_step(rig, monkeypatch):
@@ -177,7 +206,7 @@ def test_ace_rejection_of_a_middle_step_fails_at_capture_with_no_extrusion(rig, 
     out = coord.select_tool(0)
     assert_failed_at_capture(rig, out, extrudes_issued=2)
     assert "ACE half" in out.reason and "unit refused" in out.reason
-    assert coord.reservations.held_by(out.op_id) == []                  # stop confirmed by abort
+    assert coord.operation_manager.reservations.held_by(out.op_id) == []                  # stop confirmed by abort
 
 
 def test_ace_fault_on_a_middle_step_fails_at_capture(rig, monkeypatch):
@@ -192,7 +221,7 @@ def test_ace_fault_on_a_middle_step_fails_at_capture(rig, monkeypatch):
     out = coord.select_tool(0)
     assert_failed_at_capture(rig, out, extrudes_issued=2)
     assert "stuck_error" in out.reason
-    assert unit.snapshot().slots[0].motion == "idle" and coord.reservations.held_by(out.op_id) == []
+    assert unit.snapshot().slots[0].motion == "idle" and coord.operation_manager.reservations.held_by(out.op_id) == []
 
 
 def test_ace_timeout_on_a_middle_step_fails_at_capture_within_the_step_bound(rig, monkeypatch):
@@ -226,7 +255,7 @@ def test_disconnect_on_a_middle_step_fails_at_capture_and_keeps_the_reservation(
     out = coord.select_tool(0)
     assert_failed_at_capture(rig, out, extrudes_issued=2)
     assert coord.stop_pending.get("ace0") is True
-    assert "unit:ace0" in coord.reservations.held_by(out.op_id)
+    assert "unit:ace0" in coord.operation_manager.reservations.held_by(out.op_id)
 
 
 def test_extruder_action_failed_on_a_middle_step_keeps_printer_motion_reserved(rig, monkeypatch):
@@ -244,13 +273,13 @@ def test_extruder_action_failed_on_a_middle_step_keeps_printer_motion_reserved(r
     out = coord.select_tool(0)
     assert_failed_at_capture(rig, out, extrudes_issued=3)
     assert "extruder half" in out.reason and "motion barrier failed" in out.reason
-    held = coord.reservations.held_by(out.op_id)
+    held = coord.operation_manager.reservations.held_by(out.op_id)
     assert "printer:motion" in held and "head:h0" in held
-    assert out.op_id in coord._motion_uncertain
+    assert out.op_id in coord.operation_manager.motion_hold_reasons()
     assert coord.stop_pending.get("ace0") is False                       # the ACE itself was confirmed stopped
     report = coord.recover("h0")
     assert not report.ok and any("verify that motion stopped" in q for q in report.questions)
-    assert "printer:motion" in coord.reservations.held_by(out.op_id)
+    assert "printer:motion" in coord.operation_manager.reservations.held_by(out.op_id)
 
 
 def test_an_extruder_failure_with_a_completed_barrier_releases_the_printer(rig, monkeypatch):
@@ -265,7 +294,7 @@ def test_an_extruder_failure_with_a_completed_barrier_releases_the_printer(rig, 
     out = coord.select_tool(0)
     assert_failed_at_capture(rig, out, extrudes_issued=3)
     assert "Move exceeds maximum extrusion" in out.reason
-    assert coord.reservations.held_by(out.op_id) == []
+    assert coord.operation_manager.reservations.held_by(out.op_id) == []
 
 
 def test_an_abort_between_half_steps_is_seen_before_the_next_one_is_issued(rig, monkeypatch):
@@ -288,7 +317,7 @@ def test_an_abort_between_half_steps_is_seen_before_the_next_one_is_issued(rig, 
     assert not any(m[3] == "select-1:capture:2:ace" for m in unit.moves)
     assert not any(c[0] == "finish_load" for c in printer.calls)
     assert rig["loaded"].get("h0").state == "unknown"
-    assert coord.abort_requested == "" and coord.reservations.held_by(out.op_id) == []
+    assert coord.operation_manager.abort_reason() == "" and coord.operation_manager.reservations.held_by(out.op_id) == []
     assert printer.sensor_calls[-1] == ("restore", "h0")
 
 
@@ -318,7 +347,7 @@ def assert_refused_before_selection(rig, out, *fragments):
         assert fragment in out.reason, (fragment, out.reason)
     assert not any(c[0] in ("select_head", "park", "set_temp") for c in rig["printer"].calls)
     assert rig["unit"].calls == []
-    assert rig["coord"].reservations.held_by(out.op_id) == []
+    assert rig["coord"].operation_manager.reservations.held_by(out.op_id) == []
 
 
 def test_capture_mm_unset_is_refused_at_preflight_naming_the_option(rig):
@@ -537,9 +566,9 @@ def test_capture_measured_target_finishes_before_extruder_or_stops(rig,monkeypat
     u.observed_feed=[dict(decoder_mm=n,motor_length_mm=m,motor_steps=int(m*12.34855))
                      for n,m in zip(observations,requests)]
     caps=with_caps(rig,capture_mm=5,capture_step_mm=5)
-    c._heater_ready=lambda *args:True
-    c._begin_op('capture-progress','h0')
-    c._track_slot('capture-progress','ace0',0)
+    p._temps['h0'] = [210., 210.]
+    c.operation_manager.ensure('capture-progress','h0')
+    c.operation_manager.track_slot('capture-progress','ace0',0)
     timeline=timeline_of(rig,monkeypatch)
     result=c._capture(u,Destination('h0','ace0',0),caps,210,'capture-progress')
     assert (result is None)==success

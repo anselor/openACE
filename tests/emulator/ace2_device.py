@@ -58,12 +58,15 @@ class Slot:
         self.telemetry = (0, 0, 0)
         self.telemetry_override = None  # independent synthetic motor/filament readings
         self.next_error = None           # the *_error the next move ends in
+        self.assist_counter_samples = [] # one burst-local tuple consumed by each GET_FEED_INFO
 
 
 class Ace2Device:
     """`on_bytes(data) -> [frames]`, plus a small test-control surface."""
 
-    FIRMWARE = "2.0.9-sim"
+    # The production profile qualifies unloaded-probe counters only on the firmware proven by the
+    # hardware experiment. Tests that exercise degradation override this with a newer-style value.
+    FIRMWARE = "V1.1.31"
     BOOT = "1.0.1-sim"
 
     def __init__(self, uid=(0x11111111, 0x22222222, 0x33333333), slots=4, speed_scale=20.0):
@@ -79,6 +82,8 @@ class Ace2Device:
         self.setup_delay_s = 0.0
         self.stop_times = []
         self.offline = False             # answer nothing at all, as a wedged unit would
+        self.silent_stops = 0            # this many STOPs get no acknowledgement (live ACE2 on an idle slot)
+        self.silent_moves = 0            # this many moves are carried out but never acknowledged
 
     # ---------------------------------------------------------------- test controls
     def insert(self, index, material="PLA", sku="SKU-1", rgb=(255, 102, 0)):
@@ -103,6 +108,11 @@ class Ace2Device:
         with self.lock:
             self.slots[index].stall = stall
 
+    def queue_assist_counter_samples(self, index, samples):
+        """Test control: successive reads see independent burst-local counter tuples."""
+        with self.lock:
+            self.slots[index].assist_counter_samples = list(samples)
+
     def is_moving(self, index):
         with self.lock:
             return self._state(self.slots[index]) in ("feeding", "rollback")
@@ -115,7 +125,18 @@ class Ace2Device:
             self.requests.append((seq, cmd))
             if self.offline:
                 continue
-            out.append(encode_v2_response(seq, cmd, self._handle(cmd, payload)))
+            reply = self._handle(cmd, payload)
+            if cmd == p2.Cmd.STOP_FEED_OR_ROLLBACK and self.silent_stops > 0:
+                # The live V1.1.31 behaviour on an already-idle slot (2026-09-26..28): the stop is
+                # carried out -- or needs nothing -- but no acknowledgement ever comes back.
+                self.silent_stops -= 1
+                continue
+            if cmd == p2.Cmd.FEED_OR_ROLLBACK and self.silent_moves > 0:
+                # The command was written and runs, but its acknowledgement is lost: the host can only
+                # say the move POSSIBLY executed.
+                self.silent_moves -= 1
+                continue
+            out.append(encode_v2_response(seq, cmd, reply))
         return out
 
     def _handle(self, cmd, payload):
@@ -127,6 +148,9 @@ class Ace2Device:
             if cmd == p2.Cmd.GET_INFO:
                 return pb_string(1, self.FIRMWARE) + pb_string(2, self.BOOT)
             if cmd == p2.Cmd.GET_FEED_INFO:
+                for slot in self.slots:
+                    if slot.assist and slot.assist_counter_samples:
+                        slot.telemetry = tuple(slot.assist_counter_samples.pop(0))
                 return b"".join(pb_bytes(1, b"".join(p2.pb_uint32(i + 1, value & ((1 << 64) - 1))
                                   for i, value in enumerate(slot.telemetry_override or slot.telemetry)))
                                  for slot in self.slots)
@@ -188,8 +212,17 @@ class Ace2Device:
         slot.assist = False
         slot.stall = False
         slot.next_error = None
-        slot.state = "ready"
+        # V1.1.31 (ace2-pro-firmware-research docs/09 section 5): a stop does NOT clear an error
+        # state -- it stops the motor at most and leaves the status as it is. Only a new move does.
+        if not slot.state.endswith("_error"):
+            slot.state = "ready"
         return b""
+
+    def latch_error(self, index, error="assist_error"):
+        """Put a slot into a latched error state, as the real unit does after a buffer double-assert."""
+        slot = self.slots[index]
+        slot.busy_until, slot.assist = 0.0, False
+        slot.state = error
 
     def _state(self, slot):
         """Resolve a move that has run out its simulated time (S1)."""

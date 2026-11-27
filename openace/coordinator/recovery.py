@@ -7,6 +7,10 @@ from ..interfaces.types import slot_presence_refusal
 from ..model.lane_data import identity_key
 from ..model.loaded import Evidence, FilamentIdentity, HeadLoad
 from ..model.topology import Destination
+from .operations import Abort, HoldForOperator, OperationManager
+from .reservations import unit_keys
+from .scheduler import WaitPurpose
+from .typed_failure import DEVICE_ERROR_CAUSES, slot_reading
 
 
 @dataclass
@@ -17,58 +21,40 @@ class RecoveryReport:
 
 
 class RecoveryMixin:
+    def hold_external_printer_motion(self, op_id: str, reason: str) -> None:
+        """A vendor handoff may have queued moves before raising, outside an operation body."""
+        self.operation_manager.adopt_hold(op_id, None, reason=reason)
+        self.operation_manager.ensure_lease(op_id, ("printer:motion",))
+
     def _init_recovery(self) -> None:
         self.last_error = None  # type: Optional[str]
-        self.last_motion_reason = ""
-        self.stop_pending = {}  # type: Dict[str, bool]
-        self._op_slots = {}     # type: Dict[str, List[Tuple[str, int]]]
-        self._head_for_op = {}  # type: Dict[str, str]
-        self._assist_tokens = {}  # type: Dict[Tuple[str, int], str]
-        self._assist_failed = {}  # type: Dict[str, str]   # op_id -> reason when assist expiry stopped/failed
-        self._unresolved = {}   # type: Dict[str, Set[str]]   # op_id -> units whose stop is unconfirmed
+        self.operation_manager = OperationManager(self.printer)
         self._unexpected_observations = {}  # latest event per configured unit/slot, not an event log
-        # op_id -> why the PRINTER's motion state is unknown. An ACE's stop is confirmed by a status
-        # sample; the toolhead's is confirmed by a motion barrier that returns, and when that barrier
-        # is the thing that failed there is no such evidence. Marking the head unknown is not enough:
-        # the reservation is what stops the NEXT operation issuing motion into a machine that may
-        # still be moving, so it is held until a barrier completes (sign-off finding 3, the
-        # binding's qualification).
-        self._motion_uncertain = {}  # type: Dict[str, str]
-        # Operations whose reservations `abort()` deliberately KEPT. Only one of these may be released
-        # by a late event: an operation that is still running holds its own resources, and handing
-        # them back from an event callback would take the printer away from work in progress.
-        self._held_after_abort = set()  # type: Set[str]
-        # sub-request id -> (operation, printer session, submission index), recorded ONCE at
-        # submission and matched by EQUALITY afterwards (R46). A late event arrives with no waiter
-        # left to ask, so this is the only way to know what its motion evidence is about -- and
-        # re-deriving the parent by pattern-matching the id would make `select-1` match `select-10`.
-        #
-        # All three parts are needed. The SESSION: an adapter that restarted has a new one, and an
-        # event from the old one describes a machine state that no longer exists. The INDEX: one
-        # operation issues several actions, so "this operation's motion" is not a single fact -- a
-        # park that completed cleanly says nothing about the purge barrier that failed after it, and
-        # without the index that park's completion would clear the purge's hold.
-        self._printer_subs = {}   # type: Dict[str, Tuple[str, int, int]]
-        self._sub_index = {}      # type: Dict[str, int]   # op_id -> next submission index
-        self._motion_at = {}      # type: Dict[str, int]   # op_id -> index of the last evidence applied
-        # Per SUBMISSION: the highest event sequence accepted for it, and whether its stop evidence
-        # has already been consumed. A submission answers once. A replayed event, or one arriving
-        # behind an event already accounted for, describes nothing new -- and a second "stopped" for a
-        # submission whose stop was already recorded is not a second piece of evidence, it is the same
-        # one arriving twice.
-        self._sub_seq_seen = {}   # type: Dict[str, int]
-        self._sub_stopped = set()  # type: Set[str]
-        # op_id -> the submission whose barrier is OUTSTANDING. Only that submission's own completion
-        # clears it: a later action completing says the toolhead is idle NOW, which is an ordering
-        # fact, not evidence about the barrier that never answered.
-        self._motion_sub = {}     # type: Dict[str, str]
-        # What the last printer action said when it did not complete (the adapter's reason on an
-        # ACTION_FAILED, or the waiter's result), for the failure message.
-        self.last_action_reason = ""
-        # op_id -> the head whose runout sensor this operation quieted (R-runout). Restored on EVERY
-        # exit of the operation: success, `_fail`, abort, the internal-error path -- all of which
-        # end in `abort()` or in `_change_filament`'s success return.
-        self._quieted = {}        # type: Dict[str, str]
+
+    @property
+    def stop_pending(self):
+        """Read-only derived unit-stop view retained as public status schema."""
+        return {unit_id: self.operation_manager.unit_pending(unit_id)
+                for unit_id in self.units}
+
+    def _mark_stop_pending(self, unit_id: str, op_id: Optional[str] = None, slot: Optional[int] = None):
+        key = (self.operation_manager.owner_for_scope(op_id) if op_id else None) \
+            or op_id or "stop:%s" % unit_id
+        existed = self.operation_manager.handle(key) is not None
+        operation = self.operation_manager.ensure(key, None, "stop-hold")
+        if slot is not None:
+            operation.track_slot(unit_id, slot)
+        unit = self.units.get(unit_id)
+        if unit is not None:
+            lease_slot = slot if slot is not None else 0
+            self.operation_manager.ensure_lease(
+                key, unit_keys(unit_id, lease_slot, unit.capabilities()))
+        self.operation_manager.add_unresolved(key, unit_id)
+        # A synthetic stop owner has no workflow body that will later choose HoldForOperator. It is
+        # a recovery obligation from birth, not an active workflow. Existing workflow owners remain
+        # active until their own terminal decision incorporates this obligation.
+        if not existed:
+            self.operation_manager.hold(key, (unit_id,))
 
     def _unit_stop_refusal(self, *unit_ids) -> str:
         """Unify coordinator and driver's obligations BEFORE admitting any action.
@@ -83,11 +69,11 @@ class RecoveryMixin:
             if unit is None:
                 blocked.append("unit %s is no longer configured" % unit_id)
                 continue
-            slots = getattr(unit, "stop_obligations", lambda: ())()
-            unresolved = any(unit_id in units for units in self._unresolved.values())
+            slots = unit.stop_obligations()
+            unresolved = self.operation_manager.unit_pending(unit_id)
             if slots or unresolved:
-                self.stop_pending[unit_id] = True
-            if self.stop_pending.get(unit_id):
+                self._mark_stop_pending(unit_id, slot=slots[0] if slots else None)
+            if self.operation_manager.unit_pending(unit_id):
                 blocked.append("unit %s has an unresolved stop%s; run OPENACE_RECOVER" % (
                     unit_id, " on slots %s" % (list(slots),) if slots else ""))
         return "; ".join(blocked)
@@ -98,69 +84,52 @@ class RecoveryMixin:
         A resolved observation remains historical diagnostics; it does not keep the abort latched.
         Independent head-assessment questions are not stop or motion obligations.
         """
-        return {"requested": bool(self.abort_requested), "reason": self.abort_requested,
-                "scopes": sorted(self._aborting_ops),
+        reason = self.operation_manager.abort_reason()
+        return {"requested": bool(reason), "reason": reason,
+                "scopes": sorted(self.operation_manager.aborting_operations()),
                 "observations": [dict(value) for _, value in sorted(self._unexpected_observations.items())]}
 
+    def abort_reason(self) -> str:
+        return self.operation_manager.abort_reason()
+
+    def preserve_unit_stop_obligations(self, *unit_ids) -> str:
+        """Import driver-owned stop obligations before a reconnect replaces the unit object."""
+        return self._unit_stop_refusal(*unit_ids)
+
     # ----- operation registry -----
-    def _begin_op(self, op_id: str, head: str) -> None:
-        self._head_for_op[op_id] = head
+    def active_operations(self):
+        """Typed operation summaries for shutdown and status checks."""
+        return self.operation_manager.active_statuses()
 
-    def _end_op(self, op_id: str) -> None:
-        """Centralized cleanup after successful completion or a fully resolved abort."""
-        self._op_slots.pop(op_id, None)
-        self._head_for_op.pop(op_id, None)
-        self._unresolved.pop(op_id, None)
-        self._motion_uncertain.pop(op_id, None)
-        self._held_after_abort.discard(op_id)
-        # Drop this operation's submission records. Comparing the stored TUPLE to the op id matched
-        # nothing, so every entry leaked: the table grew for the life of the session and a finished
-        # operation's id could still be matched by an event arriving afterwards.
-        for sub in [s for s, known in self._printer_subs.items() if known[0] == op_id]:
-            self._printer_subs.pop(sub, None)
-            self._sub_seq_seen.pop(sub, None)
-            self._sub_stopped.discard(sub)
-        self._sub_index.pop(op_id, None)
-        self._motion_at.pop(op_id, None)
-        self._motion_sub.pop(op_id, None)
-        self._assist_failed.pop(op_id, None)
-        self._quieted.pop(op_id, None)
-        for key in [k for k, o in self._assist_tokens.items() if o == op_id]:
-            self._assist_tokens.pop(key, None)
+    def has_unconfirmed_printer_motion(self) -> bool:
+        """Printer barriers can be unresolved even with zero unit-stop obligations.
 
-    def _restore_quieted(self, op_id: str) -> str:
-        """Put back the runout sensor this operation quieted, if it did (R-runout). Returns a note
-        for the reported reason when the restore itself failed, "" otherwise; never raises."""
-        head = self._quieted.pop(op_id, None)
-        if head is None:
-            return ""
-        restore = getattr(self.printer, "restore_sensor", None)
-        if restore is None:
-            return ""
-        try:
-            ok, why = restore(head)
-        except Exception as exc:                                  # the adapter promises not to; belt and braces
-            ok, why = False, "%s: %s" % (type(exc).__name__, exc)
-        return "" if ok else "runout sensor of head %s was not restored: %s" % (head, why)
+        Expose this evidence query without making status readers inspect operation records.
+        """
+        return bool(self.operation_manager.motion_holds())
 
-    def _reconcile_stop_pending(self, unit_id: str) -> None:
-        """stop_pending reflects OUTSTANDING obligations only: true iff some operation still lists the unit as unresolved."""
-        self.stop_pending[unit_id] = any(unit_id in units for units in self._unresolved.values())
+    def operation_statuses(self):
+        return self.operation_manager.statuses()
 
-    def _track_slot(self, op_id: str, unit_id: str, slot: int) -> None:
-        slots = self._op_slots.setdefault(op_id, [])
-        if (unit_id, slot) not in slots:
-            slots.append((unit_id, slot))
+    def operation_sources(self):
+        return self.operation_manager.tracked_slots()
+
+    def has_active_operations(self):
+        return bool(self.operation_manager.active_statuses())
+
+    def register_shutdown_obligation(self, op_id, unit_id):
+        self._mark_stop_pending(unit_id, op_id)
 
     # ----- abort -----
     def abort(self, op_id: str, reason: str, head: Optional[str] = None) -> str:
         """Stop what can be stopped and confirm it. Returns the reason as reported: a sensor restore
         that failed on the way out is appended to it (R-runout), never raised."""
-        note = self._restore_quieted(op_id)
+        plan = self.operation_manager.mark_aborting(op_id, head)
+        note = self.operation_manager.restore_quieted(op_id)
         if note:
             reason = "%s; %s" % (reason, note)
         self.last_error = reason
-        self._end_printer_operation()   # an abort ends the operation for the printer adapter too (R34)
+        self.operation_manager.end_printer(op_id)
         # This operation is now DOING its abort, so the abort no longer applies to it (R37): the stop
         # confirmations below must be allowed to wait, and the flag clears when the last aborted
         # operation reaches its terminal state rather than lingering into the next one.
@@ -170,16 +139,13 @@ class RecoveryMixin:
             # cannot resurrect the previous load.
             self.loaded.mark_unknown(head, interrupted=True)
             self._head_tool.pop(head, None)
-        self.scheduler.cancel_all(reason)
+        self.scheduler.cancel_operation(op_id)
         for h, owner in list(self.buffer_owners.items()):
-            if owner["parent"] == op_id or h == head:
+            if owner.abort_scope == op_id or h == head:
                 self._stop_buffer(h)
-        for key in [k for k, o in self._assist_tokens.items() if o == op_id]:   # invalidate this op's assist timers
-            self._assist_tokens.pop(key, None)
+        self.operation_manager.clear_assist_tokens(op_id)
         unresolved = set()  # type: Set[str]
-        touched = set()     # type: Set[str]
-        for unit_id, slot in self._op_slots.get(op_id, []):
-            touched.add(unit_id)
+        for unit_id, slot in plan.slots:
             unit = self.units[unit_id]
             if not unit.snapshot().connected:
                 unresolved.add(unit_id)
@@ -191,34 +157,27 @@ class RecoveryMixin:
                     not self._confirmed_stop(unit, slot, op_id + ":abort_assist_off", assist=True):
                 unresolved.add(unit_id)
         if unresolved:
-            self._unresolved[op_id] = unresolved      # reservations kept until recover() confirms every unit
-        if unresolved or op_id in self._motion_uncertain:
+            for unit_id in unresolved:
+                self.operation_manager.add_unresolved(op_id, unit_id)
+        motion_holds = self.operation_manager.motion_holds(op_id)
+        if unresolved or motion_holds:
             # Held, not released. An unconfirmed ACE stop and an unconfirmed toolhead are the same kind
             # of obligation: openACE is still waiting for evidence, and until it has it the resources
             # this operation was using are not available to anything else.
-            self._held_after_abort.add(op_id)
+            motion_reason = motion_holds[0][1] if motion_holds else ""
+            self.operation_manager.finish(
+                op_id, HoldForOperator(reason, tuple(sorted(unresolved)), motion_reason))
         else:
-            self.reservations.release(op_id)
-            self._end_op(op_id)
+            self.operation_manager.finish(op_id, Abort(reason))
+        if self.operation_manager.ready_to_resolve(op_id):
+            self.operation_manager.resolve(op_id, reason)
         self._finish_abort(op_id)  # an abort arriving during the stop wait ends here too
-        for u in touched:
-            self._reconcile_stop_pending(u)           # a rejected first stop that abort later confirmed is no longer pending
         return reason
 
     # ----- printer submissions -----
-    def _raise_motion_hold(self, op_id: str, sub: str, reason: str) -> None:
-        """This operation's toolhead state is unknown, and THIS submission is the one that owes the
-        answer. Only its own completion may clear it."""
-        self._motion_uncertain[op_id] = reason
-        self._motion_sub[op_id] = sub
-
-
     def _register_submission(self, sub: str, op_id: str, session: int) -> int:
         """Record what a printer request belongs to, ONCE, at submission (R46). Returns its index."""
-        index = self._sub_index.get(op_id, 0)
-        self._sub_index[op_id] = index + 1
-        self._printer_subs[sub] = (op_id, session, index)
-        return index
+        return self.operation_manager.register_submission(op_id, sub, session)
 
     # ----- printer events -----
     def on_printer_event(self, ev: Event) -> None:
@@ -235,52 +194,17 @@ class RecoveryMixin:
         self.scheduler.deliver(ev)
 
     def _note_motion_event(self, ev: Event) -> None:
-        if ev.source != "printer" or ev.kind not in (EventKind.ACTION_DONE, EventKind.ACTION_FAILED):
-            return
-        known = self._printer_subs.get(ev.op_id)      # by equality, never by pattern (R46)
-        if known is None:
-            return
-        op_id, session, index = known
-        if ev.session != session:
-            # A different printer session: this event describes a machine state that no longer exists,
-            # and the operation it names is not the one running now. Neither a hold nor a release may
-            # be built on it.
-            return
-        data = ev.data or {}
-        # An adapter that says nothing about motion on a DONE has completed its barrier -- that is what
-        # DONE means (R3). Silence on a FAILED says nothing either way, so it changes nothing.
-        motion = data.get("motion", "stopped" if ev.kind == EventKind.ACTION_DONE else None)
-        if motion is None:
-            return
-        if ev.seq <= self._sub_seq_seen.get(ev.op_id, -1):
-            # Replayed, or arriving behind an event already accounted for FOR THIS SUBMISSION. Either
-            # way it carries nothing the submission has not already said.
-            return
-        self._sub_seq_seen[ev.op_id] = ev.seq
-        if index < self._motion_at.get(op_id, -1):
-            # An EARLIER action of the same operation, answering late. Whatever it says is about the
-            # machine as it was before the submission that has already been accounted for, so it can
-            # neither raise a hold nor clear one (third pass, 2).
-            return
-        self._motion_at[op_id] = index
-        if motion == "unknown":
-            self._raise_motion_hold(op_id, ev.op_id,
-                                    data.get("reason", "the motion barrier did not complete"))
-            return
-        if ev.op_id in self._sub_stopped:
-            return                              # this submission's stop evidence was consumed already
-        self._sub_stopped.add(ev.op_id)
-        if self._motion_sub.get(op_id) == ev.op_id and op_id in self._motion_uncertain:
-            self._motion_uncertain.pop(op_id, None)
-            self._motion_sub.pop(op_id, None)
+        op_id = self.operation_manager.submission_owner(ev.op_id)
+        result = self.operation_manager.note_printer_event(
+            ev, EventKind.ACTION_DONE, EventKind.ACTION_FAILED)
+        if result == "cleared" and op_id is not None:
             # Release only what is already held AFTER an abort, and only when nothing else holds it --
             # an unconfirmed ACE stop on this operation keeps every one of its reservations, because
             # the toolhead being idle says nothing about a unit that may still be feeding.
-            touched = set(unit for unit, _slot in self._op_slots.get(op_id, []))
-            if op_id in self._held_after_abort and not self._unresolved.get(op_id) \
-                    and not any(self.stop_pending.get(unit) for unit in touched):
-                self.reservations.release(op_id)
-                self._end_op(op_id)
+            touched = {unit for unit, _slot in self.operation_manager.slots(op_id)}
+            if self.operation_manager.ready_to_resolve(op_id) \
+                    and not any(self.operation_manager.unit_pending(unit) for unit in touched):
+                self.operation_manager.resolve(op_id)
 
     # ----- unit events -----
     def on_unit_event(self, ev: Event) -> None:
@@ -295,11 +219,10 @@ class RecoveryMixin:
                 self._unexpected_observations[(ev.source, slot)] = {
                     "source": ev.source, "slot": slot, "session": ev.session, "seq": ev.seq,
                     "reason": ev.data["reason"], "owner": key, "resolved": False}
-            self._unresolved.setdefault(key, set()).add(ev.source)
-            self._track_slot(key, ev.source, slot)
-            self.stop_pending[ev.source] = True
-            from .reservations import unit_keys
-            self.reservations.acquire(unit_keys(ev.source, slot, unit.capabilities()), key)
+            self.operation_manager.adopt_hold(
+                key, None, ((ev.source, slot),), (ev.source,))
+            self.operation_manager.ensure_lease(
+                key, unit_keys(ev.source, slot, unit.capabilities()))
             self.loaded.mark_unit_unknown(ev.source)
             self.request_abort(ev.data["reason"])
             if self.config.assist_fault is not None:
@@ -309,9 +232,8 @@ class RecoveryMixin:
             # historical records for recovery to corroborate by the sensor (operator, 2026-09-20).
             # Provenance stays too, so the purge after the reconnect is the slicer's volume.
             self.loaded.demote_unit_to_persisted(ev.source)
-            for op_id, slots in self._op_slots.items():
-                if any(u == ev.source for u, _ in slots):
-                    self.stop_pending[ev.source] = True
+            for op_id in self.operation_manager.operations_for_unit(ev.source):
+                self.operation_manager.add_unresolved(op_id, ev.source)
             self.scheduler.cancel_all("unit %s disconnected" % ev.source)
         elif ev.kind == EventKind.SLOT_INSERTED:
             snap = self.units[ev.source].snapshot()
@@ -328,12 +250,16 @@ class RecoveryMixin:
             active = getattr(self.config, "job_active", None) or getattr(self.config, "print_active", None)
             if not (active is not None and active()):
                 self.identities.pop("%s:%d" % (ev.source, ev.data["slot"]), None)
-            for op_id, slots in list(self._op_slots.items()):      # _op_slots holds tracked slots for ops not yet ended
-                if op_id in {o["id"] for o in self.buffer_owners.values()}:
+            for op_id in self.operation_manager.operations_for_slot(ev.source, ev.data["slot"]):
+                if op_id in {o.owner_id for o in self.buffer_owners.values()}:
                     continue  # persistent owners retain their obligation until explicit assist-off
-                if (ev.source, ev.data["slot"]) in slots:
-                    self.abort(op_id, "slot %s:%d removed mid-operation" % (ev.source, ev.data["slot"]),
-                               self._head_for_op.get(op_id))
+                if (self.operation_manager.head(op_id) is None
+                        and self.operation_manager.is_held(op_id)):
+                    # Synthetic recovery holds have no executing workflow body.  Keep their unit
+                    # obligation for RECOVER without cancelling waits owned by another operation.
+                    continue
+                self.abort(op_id, "slot %s:%d removed mid-operation" % (ev.source, ev.data["slot"]),
+                           self.operation_manager.head(op_id))
 
     # ----- recover -----
     def recover(self, head: Optional[str] = None, confirm: Optional[Destination] = None) -> RecoveryReport:
@@ -342,24 +268,65 @@ class RecoveryMixin:
         self._recover_heads(report, head, confirm)
         return report
 
+    def _recovery_motion(self, unit, slot, sub, issue, timeout_s):
+        """The single recovery-motion wait primitive; its waiter is never subject to a workflow guard."""
+        return self._motion(unit, slot, sub, issue, timeout_s, wait_purpose=WaitPurpose.RECOVERY)
+
     def _recover_obligations(self, report: RecoveryReport) -> None:
         """Steps 1, 1b and 2: pending stops, the motion barrier, and the releases they earn. Split from
         the head assessment so a qualification trial (`QualifyMixin.recover`) can be closed between
         the two with its obligations already resolved and its head not yet assessed."""
         self._unit_stop_refusal(*self.units)
+        # 0. clear latched device errors first (live 2026-09-26). A slot the unit REPORTS in error cannot
+        # have a stop confirmed -- a stop does not clear an ACE error -- so without this, recovery waits
+        # on a confirmation that never comes and only a power cycle gets out.
+        uncleared = set()   # units with a slot still in error: a stop there can never confirm (Codex)
+        for unit_id, unit in self.units.items():
+            snap = unit.snapshot()
+            recovers = unit.capabilities().recovers_errors
+            if not snap.connected:
+                continue
+            for slot in [s.index for s in snap.slots if s.motion == "error"]:
+                if not recovers:
+                    # A unit that cannot clear its own errors gets the stop pass below as before; for
+                    # those, a stop is what ends an error.
+                    self._mark_stop_pending(unit_id, "recover:error:%s" % unit_id, slot)
+                    continue
+                sub = "recover:clear_error:%s:%d" % (unit_id, slot)
+                motion = self._recovery_motion(
+                    unit, slot, sub,
+                    lambda s, slot=slot, unit=unit: unit.recover_error(slot, s),
+                    self.config.stop_confirm_s + 10)
+                if motion.ok:
+                    report.applied.append("cleared the error on %s:%d" % (unit_id, slot))
+                    self._mark_stop_pending(unit_id, "recover:error:%s" % unit_id, slot)
+                else:
+                    report.ok = False
+                    uncleared.add(unit_id)
+                    self._mark_stop_pending(unit_id, "recover:error:%s" % unit_id, slot)
+                    entry = next((s for s in unit.snapshot().slots if s.index == slot), None)
+                    report.questions.append("%s:%d error could not be cleared (%s); power-cycle the unit "
+                                            "(unit fault %r, %s; possible causes: %s)"
+                                            % (unit_id, slot, motion.reason, unit.snapshot().fault,
+                                               slot_reading(entry), DEVICE_ERROR_CAUSES))
         for h, owner in list(self.buffer_owners.items()):
-            if owner["state"] == "uncertain":
+            # A unit whose error could not be cleared keeps its uncertain owner until the power cycle: a
+            # stop sent into that error can never confirm (Codex, 2026-09-27).
+            if owner.state == "uncertain" and owner.unit not in uncleared:
                 self._stop_buffer(h)
         for uid in self.units:
             if self._buffer_mode(self.units[uid]) and self.units[uid].snapshot().connected \
-                    and not self.stop_pending.get(uid) \
-                    and not any(o["unit"] == uid for o in self.buffer_owners.values()):
+                    and uid not in uncleared and not self.operation_manager.unit_pending(uid) \
+                    and not any(o.unit == uid for o in self.buffer_owners.values()):
                 if not self._reconcile_buffer_unit(uid):
                     report.ok = False
                     report.questions.append("unit %s: buffer assist reconciliation failed" % uid)
         # 1. resolve pending stops with correlated/fresh evidence, per unit
-        for unit_id, pending in list(self.stop_pending.items()):
-            if not pending:
+        pending_units = self.operation_manager.pending_units() | {
+            unit_id for unit_id, unit in self.units.items() if unit.stop_obligations()}
+        cleared = set()   # operations whose last evidence obligation was cleared in this pass
+        for unit_id in sorted(pending_units):
+            if unit_id in uncleared:
                 continue
             unit = self.units[unit_id]
             if not unit.snapshot().connected:
@@ -368,28 +335,30 @@ class RecoveryMixin:
                 continue
             # Attempt every slot -- do not short-circuit on the first failure, since each slot needs its
             # own stop command issued regardless of whether an earlier slot's stop was confirmed.
+            affected = self.operation_manager.pending_unit_versions(unit_id)
             results = [self._confirmed_stop(unit, slot, "recover:stop:%s:%d" % (unit_id, slot),
                                             assist=False)
                        for slot in range(unit.capabilities().slots)]
             if all(results):
-                for units in self._unresolved.values():
-                    units.discard(unit_id)
+                cleared.update(self.operation_manager.clear_unit_evidence(unit_id, affected))
                 for h, owner in list(self.buffer_owners.items()):
-                    if owner["unit"] == unit_id and owner["state"] != "enabled":
-                        self.buffer_owners.pop(h, None)
-                        self.reservations.release(owner["id"])
+                    if owner.unit == unit_id and owner.state != "enabled":
+                        self._drop_buffer_owner(h)
+                        self.operation_manager.resolve(owner.owner_id)
                 if self._buffer_mode(unit):
                     self._buffer_sessions[unit_id] = unit.snapshot().session
                 report.applied.append("confirmed all slots stopped on %s" % unit_id)
-                self._reconcile_stop_pending(unit_id)
             else:
                 report.ok = False
                 report.questions.append("unit %s: could not confirm stop" % unit_id)
-                self.stop_pending[unit_id] = True   # a failed confirmation must not be reconciled away
+                self._mark_stop_pending(unit_id, "recover:stop:%s" % unit_id)
         # 1b. re-run the motion barrier for any operation whose toolhead state is unknown. Only a
         # barrier that RETURNS is evidence that the machine is idle, so nothing else may clear this.
-        cleared = set()   # type: Set[str]
-        for op_id, why in sorted(self._motion_uncertain.items()):
+        obligations = self.operation_manager.recovery_obligations()
+        for item in obligations:
+            op_id, why = item.op_id, item.motion_reason
+            if not why:
+                continue
             verify = getattr(self.printer, "verify_motion_stopped", None)
             if verify is None:
                 report.ok = False
@@ -398,17 +367,17 @@ class RecoveryMixin:
                 continue
             ok, reason = verify()
             if ok:
-                self._motion_uncertain.pop(op_id, None)
+                self.operation_manager.resolve_motion_hold(op_id)
                 cleared.add(op_id)
                 report.applied.append("confirmed the toolhead is idle after %s" % op_id)
             else:
                 report.ok = False
                 report.questions.append("%s: %s (%s); the printer stays reserved" % (op_id, reason, why))
         # 2. release operations only when EVERY involved unit AND the printer itself is resolved
-        for op_id in sorted(set(list(self._unresolved)) | cleared):
-            if self._unresolved.get(op_id) or op_id in self._motion_uncertain:
+        candidates = {item.op_id for item in self.operation_manager.recovery_obligations()} | cleared
+        for op_id in sorted(candidates):
+            if not self.operation_manager.ready_to_resolve(op_id):
                 continue
-            self.reservations.release(op_id)
             # Synthetic unexpected-motion owners enter request_abort's scope just like operations,
             # but only recovery can end them. Finish THIS resolved scope, never clear another running
             # operation's abort or wait for unrelated heads to acquire filament identity evidence.
@@ -416,8 +385,24 @@ class RecoveryMixin:
             for observation in self._unexpected_observations.values():
                 if observation["owner"] == op_id:
                     observation["resolved"] = True
-            self._end_op(op_id)
+            self.operation_manager.resolve(op_id)
             report.applied.append("released reservations of %s" % op_id)
+        # A new fault may have arrived while the confirmed-stop loop yielded. It was deliberately
+        # excluded from `affected`, so protect it after the old holder releases its lease and make the
+        # caller rerun recovery rather than reporting a clean result.
+        remaining = self.operation_manager.recovery_obligations()
+        for item in remaining:
+            for unit_id in item.unresolved_units:
+                unit = self.units.get(unit_id)
+                if unit is None:
+                    continue
+                slot = next((slot for uid, slot in item.slots if uid == unit_id), 0)
+                self.operation_manager.ensure_lease(
+                    item.op_id, unit_keys(unit_id, slot, unit.capabilities()))
+        if remaining and report.ok:
+            report.ok = False
+            report.questions.append(
+                "a new recovery obligation arrived while recovery was running; rerun OPENACE_RECOVER")
 
     def _recover_heads(self, report: RecoveryReport, head: Optional[str], confirm: Optional[Destination],
                        skip: Iterable[str] = ()) -> None:
@@ -438,14 +423,25 @@ class RecoveryMixin:
             # `_presence` answers it for an unqualified sensor too (D2, ruling 6).
             has_sensor = caps.toolhead_sensor
             present = self._presence(h, caps)
-            if confirm is not None and confirm.head == h:
+            confirming = confirm is not None and confirm.head == h
+            if confirming and has_sensor and present is None:
+                # Track 1 I7 (review F4): a declared presence sensor that cannot be read is a pause, never
+                # "sensorless". Confirming WHICH filament does not waive WHETHER filament is there, so the
+                # confirmation is refused and the head is judged by the I7 matrix below as if none came.
+                confirming = False
+                report.ok = False
+                report.questions.append(
+                    "head %s: confirmation of %s rejected -- %s, and a configured presence sensor that "
+                    "cannot be read is not the same as no sensor; restore the sensor and confirm again"
+                    % (h, confirm, self._why_unverified(h, caps, present)))
+            if confirming:
                 if not self.topology.has_destination(confirm):
                     report.ok = False
                     report.questions.append("%s is not a destination of %s" % (confirm, h))
                     continue
                 if not confirm.is_direct:
                     usnap = self.units[confirm.unit].snapshot()
-                    if not usnap.connected or self.stop_pending.get(confirm.unit):
+                    if not usnap.connected or self.operation_manager.unit_pending(confirm.unit):
                         report.ok = False
                         report.questions.append("%s: unit %s is disconnected or has an unresolved stop; cannot confirm" % (confirm, confirm.unit))
                         continue
@@ -464,21 +460,59 @@ class RecoveryMixin:
                     report.ok = False
                     report.questions.append("head %s: sensor shows no filament; confirmation of %s rejected" % (h, confirm))
                 else:
-                    # Recorded on the OPERATOR's word alone. An unqualified sensor's reading is shown
-                    # beside it because it is what the operator can act on, and it is never what the
-                    # record rests on: promoting it here is exactly the promotion ruling 6 forbids.
+                    # Recorded on the OPERATOR's word alone: operator confirmation, not sensor
+                    # corroboration (track 1 I7 exception, review narrowing 2). This is a declared
+                    # sensorless head or one whose sensor is intentionally unqualified -- including one
+                    # that cannot be read right now, which is still a configured sensor, not "sensorless".
+                    # Its reading is shown beside the record because it is what the operator can act on,
+                    # and it is never what the record rests on: promoting it here is exactly the
+                    # promotion ruling 6 forbids.
                     self.loaded.set(h, HeadLoad.loaded(confirm, ident, Evidence.USER_CONFIRMED))
-                    report.applied.append("%s: recorded %s as loaded on user confirmation, %s"
-                                          % (h, confirm, self._sensor_note(caps, present)))
+                    report.applied.append("%s: recorded %s as loaded on operator confirmation (not sensor "
+                                          "corroboration); %s" % (h, confirm, self._sensor_note(caps, present)))
                 continue
             if load.destination is not None and not load.destination.is_direct \
                     and not self.units[load.destination.unit].snapshot().connected:
                 report.ok = False
                 report.questions.append("head %s: unit %s disconnected; cannot verify" % (h, load.destination.unit))
                 continue
+            # Track 1 I7, as amended by the operator (2026-10-04: "trust the head sensor"). A qualified
+            # sensor's presence reading is trusted in both directions: a clear reading records the head
+            # empty whatever the record said -- a verified or restored load, or an unknown held on
+            # purpose. An unreadable sensor is not a reading and settles nothing. Presence never says
+            # WHICH filament is there, so a present reading still never relabels a record (F5, R1).
+            # The clear reading speaks only for the head: stop obligations were judged above, and
+            # nothing here claims the hub or tube is clear.
+            if has_sensor and load.verified and present is None:
+                # N2: never accepted on an unreadable sensor. The source stays as history.
+                self.loaded.mark_continuity_unestablished(h, load.destination, load.identity)
+                report.ok = False
+                report.questions.append(
+                    "head %s: recorded as loaded from %s but its sensor is unreadable -- nothing confirms "
+                    "the load; the record is kept as history. %s"
+                    % (h, load.destination, self._head_options(h, caps)))
+                continue
+            if has_sensor and load.verified_empty and present is not False:
+                if present is True:
+                    self.loaded.mark_unknown(h, interrupted=True)   # contradictory: held, not settled
+                report.ok = False
+                report.questions.append(
+                    "head %s: recorded as empty but its sensor %s%s. %s"
+                    % (h, "reads filament" if present is True else "is unreadable",
+                       " -- the record and the sensor contradict each other" if present is True else "",
+                       self._head_options(h, caps)))
+                continue
             if has_sensor and present is False:
+                held = self.loaded.is_held_unknown(h)
+                was = ("recorded loaded from %s" % load.destination if load.state == "loaded"
+                       else "held unknown%s" % ("; last source %s" % load.destination
+                                                if load.destination is not None else "") if held else "")
                 self.loaded.set(h, HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
-                report.applied.append("%s: sensor clear -> empty" % h)
+                if was:
+                    report.applied.append("%s recorded empty: head sensor reads clear (was %s)" % (h, was))
+                else:
+                    # Never recorded, or a previously established empty: the established empty-head policy.
+                    report.applied.append("%s: sensor clear -> empty" % h)
             elif load.state == "loaded" and load.verified:
                 continue
             elif load.state == "empty" and load.verified_empty:
@@ -502,6 +536,19 @@ class RecoveryMixin:
                 hint = "; ".join("OPENACE_RECOVER HEAD=%s%s CONFIRM=1" % (h, "" if d.is_direct else " UNIT=%s SLOT=%d" % (d.unit, d.slot)) for d in cands)
                 why = self._why_unverified(h, caps, present)
                 report.questions.append("head %s: %s; candidates %s. Confirm with one of: %s" % (h, why, [str(d) for d in cands], hint))
+
+    def _head_options(self, head: str, caps) -> str:
+        """The operator's ways out of a head openACE will not settle on its own (I7). An empty head with
+        a qualified sensor is settled by a plain RECOVER once that sensor reads clear (operator,
+        2026-10-04); EMPTY=1 is the way for a head without one."""
+        confirms = " or ".join(
+            "OPENACE_RECOVER HEAD=%s%s CONFIRM=1" % (head, "" if d.is_direct else " UNIT=%s SLOT=%d" % (d.unit, d.slot))
+            for d in self.topology.destinations() if d.head == head)
+        empty = ("OPENACE_RECOVER HEAD=%s once the head sensor reads clear" % head if caps.toolhead_sensor
+                 else "OPENACE_RECOVER HEAD=%s EMPTY=1" % head)
+        return ("Check the head, then: %s if that filament is in the head; %s if it is empty; or "
+                "OPENACE_RECOVER HEAD=%s FORGET=1 to leave it unknown"
+                % (confirms or "OPENACE_RECOVER HEAD=%s CONFIRM=1" % head, empty, head))
 
     # ----- presence -----
     def _presence(self, head: str, caps) -> Optional[bool]:

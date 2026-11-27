@@ -2,13 +2,14 @@
 import copy
 import math
 
+from ..interfaces.types import AssistUse, EventKind, Observation, OBS_MEASURED, OBS_REJECTED, OBS_UNMEASURED
+
 QUANTUM_MM = 1.2342
+STEPS_PER_MM = 12.34855
 CAPTURE_S = .5
 
 
 class TelemetryMixin:
-    supports_motion_telemetry = True
-
     def _init_telemetry(self):
         self._telemetry = {}
         self._captures = {}
@@ -19,13 +20,13 @@ class TelemetryMixin:
         record = self._telemetry.get(slot)
         if record is None:
             return {"classification": "indeterminate", "valid": False,
-                    "reason": "no captured move" if self.supports_motion_telemetry else "unsupported"}
+                    "reason": "no captured move" if self.profile.measures_travel else "unsupported"}
         out = copy.deepcopy(record)
         out["last_completed"] = copy.deepcopy(self._telemetry_last.get(slot))
         return out
 
     def _telemetry_start(self, slot, move, length, handle):
-        if not self.supports_motion_telemetry:
+        if not self.profile.measures_travel:
             return
         previous = self._telemetry.get(slot)
         if previous is not None and previous["completion"] is not None:
@@ -35,8 +36,8 @@ class TelemetryMixin:
             "unit": self.unit_id, "session": self.session.session,
             "firmware": self.identity.firmware if self.identity else None,
             "identity": list(self.identity.uid) if self.identity else None,
-            "generation": self._telemetry_generation, "op_id": move.op_id,
-            "kind": move.kind, "direction": move.direction,
+            "generation": self._telemetry_generation, "op_id": move.op_id, "submitted_at": self._now(),
+            "kind": move.kind, "direction": move.direction, "assist_use": move.assist_use,
             "requested_mm": length, "start_handle": handle,
             "start_written_at": None, "read_requested_at": None,
             "received_at": None, "completion": None, "stale": False,
@@ -45,7 +46,7 @@ class TelemetryMixin:
         move.telemetry_record = self._telemetry[slot]
 
     def _telemetry_submitted(self, slot, move, handle):
-        if not self.supports_motion_telemetry:
+        if not self.profile.measures_travel:
             return True
         record = self._telemetry.get(slot)
         if record is not getattr(move, "telemetry_record", None):
@@ -77,12 +78,15 @@ class TelemetryMixin:
             record.update(stale=True, valid=False, classification="indeterminate",
                           reason="session changed; historical observation")
 
-    def _complete_motion(self, kind, op_id, data, deadline):
+    def _complete_motion(self, kind, op_id, data, deadline, origin=None):
+        """Emit a completion once its telemetry is read. `origin` is the motion operation this ends:
+        `op_id` itself for MOTION_DONE, the stopped move for MOTION_STOPPED (None: nothing was moving)."""
         slot = data["slot"]
         record = self._telemetry.get(slot)
-        if (not self.supports_motion_telemetry or record is None or record["stale"]
+        emit = lambda: self._emit_completion(kind, op_id, data, record, origin)
+        if (not self.profile.measures_travel or record is None or record["stale"]
                 or record["completion"] is not None):
-            self._emit(kind, op_id, data)
+            emit()
             return
         record.update(completion=kind, read_requested_at=self._now(),
                       start_written_at=getattr(self.session, "delivery_time", lambda h: None)(
@@ -90,7 +94,7 @@ class TelemetryMixin:
         remaining = min(CAPTURE_S, deadline - self._now())
         if remaining <= 0:
             record["reason"] = "no diagnostic time remains"
-            self._emit(kind, op_id, data)
+            emit()
             return
         capture = (record, kind, op_id, data)
         self._captures[slot] = capture
@@ -109,7 +113,7 @@ class TelemetryMixin:
                 record["reason"] = "telemetry unavailable: %s" % (refusal or getattr(result, "error", "read failed"))
             else:
                 self._telemetry_values(record, result.response.result, slot)
-            self._emit(kind, op_id, data)
+            emit()
         accepted = self.session.send("get_feed_info", {}, remaining, finish,
                                      op_id=op_id, parent_op=self.parent_of(op_id))
         if not accepted.ok:
@@ -150,7 +154,7 @@ class TelemetryMixin:
         # Generous diagnostic envelope, NOT a mechanical travel allowance. Keep raw outliers.
         envelope = requested + max(4 * QUANTUM_MM, requested * .25)
         if (abs(record["decoder_mm"]) > envelope or abs(record["motor_length_mm"]) > envelope
-                or abs(record["motor_steps"]) > envelope * 12.34855 + 6):
+                or abs(record["motor_steps"]) > envelope * STEPS_PER_MM + 6):
             record["valid"] = False
             record["reason"] = "outside commanded envelope; attribution or counter value uncertain"
             return
@@ -164,3 +168,92 @@ class TelemetryMixin:
             record.update(classification="insufficient_movement", reason="less than one encoder quantum observed")
         else:
             record["reason"] = "integer-mm rounding or command too small for observational threshold"
+
+    # ------------------------------------------------------------------ the unit contract's Observation
+    def _emit_completion(self, kind, op_id, data, record, origin):
+        if origin is not None:
+            data = dict(data, observation=self._observation(data["slot"], origin, record))
+            if origin != op_id:
+                data["stop_op_id"] = op_id
+        self._emit(kind, op_id, data)
+
+    def _observation(self, slot, origin, record):
+        """This driver's integrity verdict on the travel of motion `origin` (the unit contract).
+
+        `measured` means every check the coordinator's two telemetry validators made passed, except
+        the workflow's own bounds (such as a measurement's PROBE_LIMIT), which stay in the core.
+        """
+        session = self.session.session
+        if not self.profile.measures_travel:
+            return Observation(self.unit_id, session, slot, origin, OBS_UNMEASURED,
+                               reason="this unit does not measure travel")
+        if not isinstance(record, dict) or record.get("op_id") != origin:
+            return Observation(self.unit_id, session, slot, origin, OBS_REJECTED,
+                               reason="no telemetry was captured for this move")
+        detail = _json_detail(record)
+        if record.get("kind") == "assisting":
+            if record.get("assist_use") == AssistUse.REGULATED_PULL:
+                return Observation(self.unit_id, session, slot, origin, OBS_REJECTED,
+                    reason="regulated assist uses burst-local counters; stop-time travel is not a session measurement",
+                    detail=detail)
+            if not self._probe_counters_qualified():
+                return Observation(self.unit_id, session, slot, origin, OBS_UNMEASURED,
+                                   reason=self._probe_counter_status()["reason"], detail=detail)
+        why = self._observation_refusal(record, session)
+        if why:
+            return Observation(self.unit_id, session, slot, origin, OBS_REJECTED, reason=why, detail=detail)
+        return Observation(self.unit_id, session, slot, origin, OBS_MEASURED,
+                           travel_mm=float(record["decoder_mm"]), detail=detail)
+
+    def _observation_refusal(self, record, session):
+        uid = getattr(self.identity, "uid", None)
+        if (record.get("unit") != self.unit_id or record.get("session") != session
+                or uid is None or record.get("identity") != list(uid)):
+            return "telemetry unit/session/identity attribution mismatch"
+        assist = record.get("kind") == "assisting"
+        if assist and record.get("assist_use") != AssistUse.UNLOADED_PROBE:
+            return "assist purpose is not an unloaded probe"
+        rollback = record.get("direction") == "rollback"
+        requested = record.get("requested_mm")
+        if (record.get("valid") is not True or record.get("stale") is not False
+                or record.get("attribution_failed") or record.get("padded")
+                or record.get("completion") not in (EventKind.MOTION_DONE, EventKind.MOTION_STOPPED)
+                or record.get("kind") not in ("feeding", "rollback", "assisting")
+                or record.get("direction") not in ("feed", "rollback")
+                or (record.get("kind") == "feeding" and rollback)
+                or (record.get("kind") == "rollback" and not rollback)
+                or isinstance(requested, bool)
+                or (requested is None) != assist):
+            return "invalid completed directional telemetry"
+        keys = ("decoder_mm", "motor_length_mm", "motor_steps", "start_written_at",
+                "read_requested_at", "received_at", "submitted_at")
+        if any(isinstance(record.get(k), bool) or not isinstance(record.get(k), (int, float))
+               or not math.isfinite(record[k]) for k in keys):
+            return "invalid telemetry siblings/timestamps"
+        if (record.get("start_handle") is None
+                or not (record["submitted_at"] <= record["start_written_at"] <= record["read_requested_at"]
+                        <= record["received_at"] <= self._now())):
+            return "telemetry write/read attribution unavailable"
+        fields = record.get("fields_valid")
+        if not isinstance(fields, dict) or any(fields.get(k) is not True for k in ("steps", "length", "decoder")):
+            return "invalid wire telemetry fields"
+        dec, motor, steps = record["decoder_mm"], record["motor_length_mm"], record["motor_steps"]
+        # Only rejects garbage (torn) reads, never a real shortfall or overshoot (operator rule: any
+        # movement counts). Finite moves are also held to the driver's own `valid` envelope above.
+        limit = ((record["read_requested_at"] - record["start_written_at"]) * 100 + 50 if assist
+                 else requested * 2 + 50)
+        if abs(dec) > limit or abs(motor) > limit or abs(steps) > limit * STEPS_PER_MM + 6:
+            return "telemetry outside plausible motion envelope"
+        # ACE 2 (V1.1.31) reports motor length and steps as magnitudes in both directions and signs
+        # only the decoder (requested 5: motor 4, steps 51, decoder -3).
+        if motor < 0 or steps < 0 or (rollback and dec > 0) or (not rollback and dec < 0):
+            return "wrong telemetry direction"
+        return ""
+
+
+def _json_detail(record):
+    """Plain evidence for diagnostics and the supervised worksheet; never read by core logic."""
+    keys = ("generation", "kind", "direction", "assist_use", "requested_mm", "decoder_mm", "motor_length_mm",
+            "motor_steps", "classification", "reason", "motor_encoder_pattern", "firmware")
+    return dict((k, record.get(k)) for k in keys
+                if isinstance(record.get(k), (str, int, float, type(None))))

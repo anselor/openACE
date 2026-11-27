@@ -13,7 +13,7 @@ def test_all_or_nothing_acquire_and_release():
 
 
 def test_unit_keys_follow_capabilities():
-    serial = UnitCapabilities(True, True, True, 3000, 120.0, concurrent_slots=False, stop_survives_disconnect=False, assist_device_bounded=True)
-    conc = UnitCapabilities(True, True, True, 3000, 120.0, concurrent_slots=True, stop_survives_disconnect=False, assist_device_bounded=True)
+    serial = UnitCapabilities(True, True, 3000, 120.0, concurrent_slots=False, stop_survives_disconnect=False)
+    conc = UnitCapabilities(True, True, 3000, 120.0, concurrent_slots=True, stop_survives_disconnect=False)
     assert unit_keys("ace0", 2, serial) == ["unit:ace0"]
     assert unit_keys("ace0", 2, conc) == ["unit:ace0:slot:2"]

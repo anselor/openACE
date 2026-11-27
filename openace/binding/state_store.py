@@ -7,19 +7,28 @@ import copy
 from typing import Dict, List, Optional
 
 from ..model.loaded import FilamentIdentity, LoadedRegistry
-from ..model.maps import DefaultToolMap
+from ..model.maps import DefaultToolMap, MapError
 from ..model.persistence import (FEATURE_LEVEL, PersistenceError, RuntimeState, document_feature_level,
                                  from_document, to_document, unrecognized_document_paths,
                                  validated_learned_path)
-from ..model.topology import Topology, TopologyError
+from ..model.topology import Topology, TopologyError, Unit
+from ..model.unit_settings import (DEFAULT_FEEDER_HOLD_MM, validated_registrations,
+                                  validated_sources)
 
 
 class StateStore:
     """(phase 3) also remembers, per unit, the identity last observed on its binding, so a replacement
     can be recognised after a restart rather than only within one session (R9)."""
 
-    def __init__(self, topology: Topology, max_tools: int) -> None:
+    def __init__(self, topology: Topology, max_tools: int, registration_overrides=None,
+                 source_overrides=None) -> None:
         self.topology = topology
+        self._legacy_units = dict(topology.units) if registration_overrides is None else {}
+        self.registration_overrides = validated_registrations(
+            {} if registration_overrides is None else registration_overrides)
+        self.source_overrides = validated_sources({} if source_overrides is None else source_overrides)
+        self.registrations = {}
+        self.source_settings = {}
         self.default_map = DefaultToolMap(max_tools)
         self.identities = {}  # type: Dict[str, FilamentIdentity]
         self.unit_names = {}  # type: Dict[str, str]
@@ -30,6 +39,123 @@ class StateStore:
         self.config_revision = 0
         self.document_status = "empty"      # "empty" | "ok" | "corrupt" | "incompatible"
         self._write_loss_warning = None  # type: Optional[str]
+
+    def _registrations_with_overrides(self, records):
+        effective = {}
+        for uid, unit in self._legacy_units.items():
+            kind, value = unit.binding.split(":", 1)
+            effective[uid] = {"generation": unit.generation, "slots": unit.slots, kind: value}
+        for uid, values in records.items():
+            effective.setdefault(uid, {}).update(values)
+        for uid, values in self.registration_overrides.items():
+            effective.setdefault(uid, {}).update(values)
+        return validated_registrations(effective)
+
+    def _sources_with_overrides(self, records):
+        effective = copy.deepcopy(records)
+        for key, values in self.source_overrides.items():
+            effective.setdefault(key, {}).update(values)
+        result = validated_sources(effective)
+        for values in result.values():
+            if ("feeder_to_inlet_mm" in values and values["feeder_to_inlet_mm"] <=
+                    values.get("feeder_hold_mm", DEFAULT_FEEDER_HOLD_MM)):
+                raise PersistenceError("feeder_to_inlet_mm must exceed effective feeder_hold_mm")
+        return result
+
+    def effective_registrations(self):
+        """Detached sparse configuration; absent fields are binding-owned defaults."""
+        return self._registrations_with_overrides(self.registrations)
+
+    def effective_source_settings(self, key=None):
+        result = self._sources_with_overrides(self.source_settings)
+        return result if key is None else result.get(key, {})
+
+    def setting_origins(self, kind, key):
+        if kind == "registration":
+            stored, overrides = self.registrations, self.registration_overrides
+            origins = {name: "config" for name in self._registrations_with_overrides({}).get(key, {})}
+        elif kind == "source":
+            stored, overrides = self.source_settings, self.source_overrides
+            origins = {}
+        else:
+            raise ValueError("setting kind must be registration or source")
+        origins.update({name: "persisted" for name in stored.get(key, {})})
+        origins.update({name: "config" for name in overrides.get(key, {})})
+        return origins
+
+    def _config_topology(self, registrations, sources):
+        effective = self._registrations_with_overrides(registrations)
+        units = {}
+        for uid, record in effective.items():
+            generation = record.get("generation", "ace2")
+            assist = record.get("assist_mode", "buffer" if generation == "ace2" else "disabled")
+            if generation == "ace" and assist == "buffer":
+                raise PersistenceError("ace does not support buffer assist")
+            if assist == "buffer" and record.get("stop_survives_disconnect"):
+                raise PersistenceError("buffer regulation does not establish stop_survives_disconnect")
+            bindings = [(kind, record[kind]) for kind in ("usb_serial", "usb_path") if record.get(kind)]
+            if len(bindings) != 1:
+                raise PersistenceError("unit %s requires exactly one USB binding" % uid)
+            kind, value = bindings[0]
+            units[uid] = Unit(uid, generation, "%s:%s" % (kind, value), record.get("slots", 4))
+        for key in self._sources_with_overrides(sources):
+            uid, slot = key.rsplit(":", 1)
+            if uid not in units or int(slot) >= units[uid].slots:
+                raise PersistenceError("source %s is outside registered inventory" % key)
+        return Topology(dict(self.topology.heads), units)
+
+    def candidate_config(self, registrations, source_settings):
+        """Prepare complete declared authority; caller owns guards, persistence and activation."""
+        if self.document_status in ("corrupt", "incompatible"):
+            raise PersistenceError("cannot edit configuration while openace_state is %s" % self.document_status)
+        registrations = validated_registrations(registrations)
+        source_settings = validated_sources(source_settings)
+        topology = self._config_topology(registrations, source_settings)
+        try:
+            topology.rebuild_routes(self.default_map.assigned().values())
+        except TopologyError as error:
+            raise PersistenceError("configuration leaves dangling tools: %s" % error)
+        candidate = self.snapshot()
+        candidate.registrations = registrations
+        candidate.source_settings = source_settings
+        candidate.wiring = dict(topology.wiring)
+        candidate.unit_names = {uid: name for uid, name in candidate.unit_names.items() if uid in topology.units}
+        candidate.unit_identities = {uid: value for uid, value in candidate.unit_identities.items() if uid in topology.units}
+        candidate._config_base_revision = self.config_revision
+        return candidate
+
+    def candidate_config_literal(self, candidate):
+        self._validate_config_candidate(candidate)
+        return repr(to_document(candidate))
+
+    def _validate_config_candidate(self, candidate):
+        if (self.document_status in ("corrupt", "incompatible")
+                or getattr(candidate, "_config_base_revision", None) != self.config_revision):
+            raise PersistenceError("configuration candidate is stale or state is not writable")
+        topology = self._config_topology(validated_registrations(candidate.registrations),
+                                         validated_sources(candidate.source_settings))
+        try:
+            topology.rebuild_routes(candidate.default_map.values())
+        except TopologyError as error:
+            raise PersistenceError("configuration leaves dangling tools: %s" % error)
+        if candidate.default_map != self.default_map.assigned() or candidate.wiring != topology.wiring:
+            raise PersistenceError("configuration candidate changed tool routes")
+        return topology
+
+    def configuration_topology(self, candidate):
+        """Detached validated inventory/routes for binding-owned passive checks before save."""
+        return self._validate_config_candidate(candidate)
+
+    def apply_config(self, candidate, revision):
+        """Apply after successful persistence; no I/O or runtime activation lives here."""
+        topology = self._validate_config_candidate(candidate)
+        self.topology = topology
+        self.registrations = copy.deepcopy(candidate.registrations)
+        self.source_settings = copy.deepcopy(candidate.source_settings)
+        self.unit_names = dict(candidate.unit_names)
+        self.unit_identities = copy.deepcopy(candidate.unit_identities)
+        self.config_revision = revision
+        self.document_status = "ok"
 
     # ----- persistence -----
     def load_document(self, doc: Optional[dict]) -> List[str]:
@@ -44,10 +170,12 @@ class StateStore:
         self._write_loss_warning = None
         warnings = []  # type: List[str]
         if doc is None:
+            self.topology = self._config_topology(self.registrations, self.source_settings)
             self.document_status = "empty"
             return warnings
         try:
             st = from_document(doc)
+            restored_topology = self._config_topology(st.registrations, st.source_settings)
         except PersistenceError as e:
             self.document_status = "corrupt"
             evidence = repr(doc)
@@ -82,20 +210,30 @@ class StateStore:
                     "defaults instead; the stored document is left untouched): raise max_virtual_tools to "
                     "cover %s, or run OPENACE_RESET_STATE FORCE=1 to discard the stored assignments"
                     % (offending, max_tools, offending)]
-        for (unit, slot), head in sorted(st.wiring.items()):
-            if unit not in self.topology.units or head not in self.topology.heads:
-                warnings.append("dropped wiring %s:%d -> %s (not in config)" % (unit, slot, head))
-                continue
-            try:
-                current = [s for (u, s), h in self.topology.wiring.items() if u == unit and h == head]
-                self.topology.wire(head, unit, current + [slot])
-            except TopologyError as e:
-                warnings.append("dropped wiring %s:%d -> %s: %s" % (unit, slot, head, e))
+        self.topology = restored_topology
+        self.registrations = copy.deepcopy(st.registrations)
+        self.source_settings = copy.deepcopy(st.source_settings)
+        restored = DefaultToolMap(max_tools)
         for tool, d in sorted(st.default_map.items()):
-            if self.topology.has_destination(d):
-                self.default_map.assign(tool, d, self.topology)
-            else:
-                warnings.append("dropped default map T%d -> %s (destination no longer wired)" % (tool, d))
+            try:
+                restored.assign(tool, d, self.topology)
+            except (MapError, TopologyError) as e:
+                warnings.append("dropped default map T%d -> %s: %s" % (tool, d, e))
+        self.default_map = restored
+        derived = dict(self.topology.wiring)
+        stored = dict(st.wiring)
+        if stored != derived:
+            for key, head in sorted(stored.items()):
+                if key not in derived:
+                    warnings.append("dropped stored wiring %s:%d -> %s (no tool declares that route)"
+                                    % (key[0], key[1], head))
+                elif derived[key] != head:
+                    warnings.append("ignored stored wiring %s:%d -> %s (tool table declares %s)"
+                                    % (key[0], key[1], head, derived[key]))
+            for key, head in sorted(derived.items()):
+                if key not in stored:
+                    warnings.append("derived route %s:%d -> %s from the tool table (stored wiring was absent)"
+                                    % (key[0], key[1], head))
         self.identities = dict(st.identities)
         self.unit_names = {u: n for u, n in st.unit_names.items() if u in self.topology.units}
         self.unit_identities = {u: dict(v) for u, v in st.unit_identities.items()
@@ -105,6 +243,9 @@ class StateStore:
         for head, load in st.loads.items():
             if head in self.topology.heads:
                 self.loaded.set(head, load)
+                self.loaded.hold_unknown(head)     # a SAVED unknown was deliberate; keep it that way
+            else:
+                warnings.append("dropped loaded record for unknown head %s" % head)
         self.learned_paths = {}
         raw_cache = doc.get("learned_paths", {})
         if not isinstance(raw_cache, dict):
@@ -134,8 +275,9 @@ class StateStore:
 
     def snapshot(self) -> RuntimeState:
         return RuntimeState(dict(self.topology.wiring), self.default_map.assigned(), dict(self.identities),
-                            self.loaded.all(), self.layout, dict(self.unit_names),
-                            dict(self.unit_identities), copy.deepcopy(self.learned_paths))
+                            self.loaded.persistable(), self.layout, dict(self.unit_names),
+                            dict(self.unit_identities), copy.deepcopy(self.learned_paths),
+                            copy.deepcopy(self.registrations), copy.deepcopy(self.source_settings))
 
     # ----- learned clearance observations (persist first, then cache-only apply) -----
     def _learned_path_wired(self, key, entry) -> bool:
@@ -204,13 +346,16 @@ class StateStore:
                 dict(self.unit_names), self.layout)
 
     def candidate_literal(self, topology, default_map, identities, unit_names, layout) -> str:
+        topology.rebuild_routes(default_map.assigned().values())
         # An edit's document keeps the learned clearances of heads that still exist (2026-09-20).
         kept = {k: copy.deepcopy(v) for k, v in self.learned_paths.items() if k in topology.heads}
         return repr(to_document(RuntimeState(dict(topology.wiring), default_map.assigned(), dict(identities),
-                                             self.loaded.all(), layout, dict(unit_names),
-                                             dict(self.unit_identities), kept)))
+                                             self.loaded.persistable(), layout, dict(unit_names),
+                                             dict(self.unit_identities), kept,
+                                             copy.deepcopy(self.registrations), copy.deepcopy(self.source_settings))))
 
     def apply(self, topology, default_map, identities, unit_names, layout, revision: int) -> None:
+        topology.rebuild_routes(default_map.assigned().values())
         self.topology = topology
         self.default_map = default_map
         self.identities = identities

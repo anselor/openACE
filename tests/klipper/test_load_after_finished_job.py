@@ -9,7 +9,8 @@ from openace.coordinator.select import Outcome
 
 def test_finished_job_load_still_respects_physical_head(rig):
     r = booted(rig)
-    r.run('OPENACE_WIRE HEAD=h1 UNIT=ace0 SLOTS=2')
+    # 2026-09-24: a tool IS the route, so moving T2 from h1-by-hand to ace0:2 is ONE command that
+    # replaces its source. The earlier unmap-then-wire-then-map dance existed only because wiring did.
     r.run('OPENACE_MAP_TOOL TOOL=2 HEAD=h1 UNIT=ace0 SLOT=2')
     g = r.printer.lookup_object('gcode')
     g.register_command('LOAD_FILAMENT', lambda c: None)

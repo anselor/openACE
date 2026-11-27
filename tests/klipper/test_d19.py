@@ -38,8 +38,8 @@ def test_shutdown_followup_completed_before_wait_is_written_not_timed_out(rig):
     assert result.op_id not in runtime.driver.stop_request_ids
     r.obj.config.shutdown_stop_deadline = 0
     r.obj._await_shutdown_delivery([('ace0', 0, runtime.session, result)], 'late reporter')
-    assert r.obj.shutdown_stop_delivery['ace0'][result.op_id + ':followup'] == 'written'
-    assert r.obj.shutdown_stop_delivery['ace0'][result.op_id] == 'written'
+    # One answer per stop, covering its follow-up too (the unit contract's StopStatus.delivery).
+    assert r.obj.shutdown_stop_delivery['ace0'] == {result.op_id: 'written'}
 
 
 def test_recovery_imports_driver_only_stop_obligation_and_confirms_every_slot(rig):
@@ -70,8 +70,8 @@ def test_recovery_clears_only_resolved_unexpected_motion_abort_scope(rig):
     reason = 'motion/error observed after confirmed stop; recovery required'
     driver._emit(EventKind.MOTION_FAULT, 'previous-stop',
                  {'slot': 2, 'unexpected_motion': True, 'stop_confirmed': False, 'reason': reason})
-    assert c.abort_requested == reason
-    assert 'unexpected:ace0:2' in c._aborting_ops
+    assert c.operation_manager.abort_reason() == reason
+    assert 'unexpected:ace0:2' in c.operation_manager.aborting_operations()
     observed = r.obj.get_status(0)['devices']['abort']['observations']
     assert len(observed) == 1 and not observed[0]['resolved']
     assert observed[0]['source'] == 'ace0' and observed[0]['slot'] == 2
@@ -82,8 +82,8 @@ def test_recovery_clears_only_resolved_unexpected_motion_abort_scope(rig):
     refused(r, 'OPENACE_RECOVER UNIT=ace0', 'recovery incomplete')
     r.run('OPENACE_RECOVER HEAD=h0')
     assert not c.stop_pending.get('ace0')
-    assert not c._unresolved and not c.reservations.all()
-    assert not c.abort_requested, c._aborting_ops
+    assert not c.operation_manager.unresolved_status() and not c.operation_manager.reservations.all()
+    assert not c.operation_manager.abort_reason(), c.operation_manager.aborting_operations()
     assert not c.abort_status()['scopes']
     assert c.abort_status()['observations'][0]['resolved']
     assert c.abort_status()['observations'][0]['reason'] == reason
@@ -100,14 +100,14 @@ def test_recovery_of_unexpected_owner_does_not_clear_another_running_abort(rig):
     from openace.interfaces.types import EventKind
     r = booted(rig)
     c = r.obj.coordinator
-    c._begin_op('still-running', 'h1')
+    c.operation_manager.ensure('still-running', 'h1')
     driver = r.obj.units['ace0'].driver
     reason = 'motion/error observed after confirmed stop; recovery required'
     driver._emit(EventKind.MOTION_FAULT, 'previous-stop',
                  {'slot': 2, 'unexpected_motion': True, 'stop_confirmed': False, 'reason': reason})
     r.run('OPENACE_RECOVER UNIT=ace0')
-    assert c._aborting_ops == {'still-running'}
-    assert c.abort_requested == reason
+    assert set(c.operation_manager.aborting_operations()) == {'still-running'}
+    assert c.operation_manager.abort_reason() == reason
 
 
 def test_recovery_keeps_unexpected_abort_with_unresolved_stop(rig):
@@ -120,8 +120,8 @@ def test_recovery_keeps_unexpected_abort_with_unresolved_stop(rig):
                   'reason': 'motion/error observed after confirmed stop; recovery required'})
     c._confirmed_stop = lambda *args, **kwargs: False
     refused(r, 'OPENACE_RECOVER UNIT=ace0', 'could not confirm stop')
-    assert c.abort_requested and 'unexpected:ace0:2' in c._aborting_ops
-    assert c.stop_pending['ace0'] and c.reservations.all()
+    assert c.operation_manager.abort_reason() and 'unexpected:ace0:2' in c.operation_manager.aborting_operations()
+    assert c.stop_pending['ace0'] and c.operation_manager.reservations.all()
 
 
 def test_recovery_keeps_unexpected_abort_with_unresolved_printer_barrier(rig):
@@ -132,12 +132,12 @@ def test_recovery_keeps_unexpected_abort_with_unresolved_printer_barrier(rig):
     driver._emit(EventKind.MOTION_FAULT, 'previous-stop',
                  {'slot': 2, 'unexpected_motion': True, 'stop_confirmed': False,
                   'reason': 'motion/error observed after confirmed stop; recovery required'})
-    c._motion_uncertain['unexpected:ace0:2'] = 'barrier unresolved'
+    c.operation_manager.hold_motion('unexpected:ace0:2', '', 'barrier unresolved')
     c.printer.verify_motion_stopped = lambda: (False, 'still unconfirmed')
     refused(r, 'OPENACE_RECOVER UNIT=ace0', 'still unconfirmed')
     assert not c.stop_pending.get('ace0')
-    assert c.abort_requested and 'unexpected:ace0:2' in c._aborting_ops
-    assert c.reservations.all() and c._motion_uncertain
+    assert c.operation_manager.abort_reason() and 'unexpected:ace0:2' in c.operation_manager.aborting_operations()
+    assert c.operation_manager.reservations.all() and c.operation_manager.motion_hold_reasons()
 
 
 @pytest.mark.parametrize("new_error", [False, True])

@@ -20,24 +20,28 @@ START_LINE = "START_PRINT EXTRUDER=220 BED=55 INITIAL_TOOL=0"
 
 
 class FakePauseResume:
-    """klippy/extras/pause_resume.py as openACE relies on it: PAUSE saves PAUSE_STATE, suspends the
-    stream (print_stats paused) and sets is_paused; RESUME restores the state with MOVE=1."""
+    """klippy/extras/pause_resume.py as it runs on the ZR-Ultra (read 2026-09-25). The native suspend,
+    `send_pause_command`, only stops the reader and sets `pause_command_sent`; it never sets
+    `is_paused` -- only PAUSE does, and PAUSE is a no-op while `is_paused` is set. The earlier fake set
+    `is_paused` from the suspend, which hid the latch-to-checkpoint transition (Codex, 2026-09-25)."""
     def __init__(self, printer):
         self.printer = printer
         self.is_paused = False
+        self.pause_command_sent = False
+        self.suspended = False           # the reader stopped (virtual_sdcard do_pause)
         self.pauses = 0
 
     def send_pause_command(self):
-        """Upstream's native suspend: no vendor macro, just stop dispatching file lines."""
-        if not self.is_paused:
-            self.is_paused = True
-            self.pauses += 1
-            self.printer.lookup_object("print_stats").note_pause()
+        if not self.pause_command_sent:
+            self.suspended = True
+            self.pause_command_sent = True
+            self.printer.lookup_object("virtual_sdcard").do_pause()
 
     def cmd_PAUSE(self, gcmd):
         if self.is_paused:
             gcmd.respond_info("Print already paused")
             return
+        self.send_pause_command()
         self.printer.lookup_object("gcode").run_script_from_command("SAVE_GCODE_STATE NAME=PAUSE_STATE")
         self.is_paused = True
         self.pauses += 1
@@ -48,8 +52,14 @@ class FakePauseResume:
             gcmd.respond_info("Print is not paused, resume aborted")
             return
         self.printer.lookup_object("gcode").run_script_from_command("RESTORE_GCODE_STATE NAME=PAUSE_STATE MOVE=1")
+        self.suspended = False
+        self.pause_command_sent = False
         self.is_paused = False
+        self.printer.lookup_object("virtual_sdcard").do_resume()
         self.printer.lookup_object("print_stats").note_start()
+
+    def cmd_CLEAR_PAUSE(self, gcmd):
+        self.is_paused = self.pause_command_sent = False
 
 
 def vendor_printer(r, tmp_path, initial_tool=0):
@@ -91,9 +101,7 @@ def vendor_printer(r, tmp_path, initial_tool=0):
         gcode.run_script_from_command("RESTORE_GCODE_STATE NAME=PAUSE MOVE=1")
         pr.cmd_RESUME(g)
     def resume(g):                                    # the openACE RESUME wrapper, as _install_lifecycle_hooks builds it
-        if not r.obj._prepare_resume(g):
-            return
-        return vendor_resume(g)
+        return r.obj.resume_transaction.run(g, vendor_resume)
     gcode.register_command("RESUME", resume)
     path = tmp_path / "model.gcode"
     path.write_text("; sliced\n%s\nG1 X1 Y1\n" % START_LINE.replace("INITIAL_TOOL=0", "INITIAL_TOOL=%d" % initial_tool))
@@ -253,7 +261,8 @@ def test_status_publishes_the_tool_to_extruder_lookup_a_vendor_macro_needs(rig, 
     from openace.model.maps import JobMap
     r = rig()
     r.setup_map()
-    r.run("OPENACE_WIRE HEAD=h1 UNIT=ace0 SLOTS=2")
+    # 2026-09-24: a tool IS the route. Defining T5 is all it takes to say slot 2 reaches h1; T2 (h1 by
+    # hand) stays alongside it, since one head may offer both kinds of source.
     r.run("OPENACE_MAP_TOOL TOOL=5 HEAD=h1 UNIT=ace0 SLOT=2")
     st = r.obj.get_status(0.0)
     assert (st["tool_extruder_index"]["0"], st["tool_head"]["0"]) == (0, "h0")      # default map: T0 is h0
@@ -296,19 +305,24 @@ def test_a_nested_protected_macro_does_not_let_the_outer_one_continue(rig, tmp_p
     r.printer.add_object("gcode_macro START_OUTER", outer)
     gcode.register_command("START_OUTER", outer.cmd)
 
+    # The adapter object is cached per process, so this mutation leaks into every later test unless it
+    # is put back. It did, and it quietly made an unrelated test order-dependent.
+    original = r.obj.adapter.VENDOR_START_MACROS
     r.obj.adapter.VENDOR_START_MACROS = ("START_PRINT", "START_OUTER", "START_INNER")
-    r.obj._install_start_macro_boundaries()
-
-    r.run('SDCARD_PRINT_FILE FILENAME="%s" OPENACE_MAP="[[0,0]]"' % name)
-    r.device.remove(0)                                          # the failure arrives AFTER submission
-    assert r.wait(lambda: r.obj.units["ace0"].driver.snapshot().slots[0].present is False)
     try:
-        r.run("START_OUTER")
-    except FakeCommandError:
-        pass
-    assert "outer_begin" in events
-    assert "outer_continued" not in events, "the inner boundary swallowed the interruption"
-    assert not extrusions(r), "the outer macro purged after a refused selection"
+        r.obj._install_start_macro_boundaries()
+        r.run('SDCARD_PRINT_FILE FILENAME="%s" OPENACE_MAP="[[0,0]]"' % name)
+        r.device.remove(0)                                      # the failure arrives AFTER submission
+        assert r.wait(lambda: r.obj.units["ace0"].driver.snapshot().slots[0].present is False)
+        try:
+            r.run("START_OUTER")
+        except FakeCommandError:
+            pass
+        assert "outer_begin" in events
+        assert "outer_continued" not in events, "the inner boundary swallowed the interruption"
+        assert not extrusions(r), "the outer macro purged after a refused selection"
+    finally:
+        r.obj.adapter.VENDOR_START_MACROS = original
 
 
 def test_the_startup_scan_reads_real_macro_sources_and_follows_calls(rig, tmp_path):
@@ -386,6 +400,15 @@ def test_a_latched_fault_from_a_finished_job_is_discarded_not_applied(rig, tmp_p
     r.obj._latch_fault(OpenACEFault(UNIT_COMMUNICATION, "stale", retry=RETRY_AFTER_FIX, unit="ace0"))
     r.obj._job_generation += 1                       # as a new activation would
     pr.is_paused = False                             # the latch's own suspend belonged to the old job
+    # T0 is already in h0, so the start macro's selection moves nothing. Otherwise a real load through
+    # the emulated ACE runs here, and its assist handshake occasionally times out under load -- a
+    # pause this test would misread as the stale fault being applied (flaky, traced 2026-09-25).
+    from openace.model.loaded import Evidence, FilamentIdentity, HeadLoad
+    from openace.model.topology import Destination
+    r.obj.store.loaded.set("h0", HeadLoad.loaded(Destination("h0", "ace0", 0),
+                                                 r.obj.store.identities.get("ace0:0", FilamentIdentity()),
+                                                 Evidence.TOOLHEAD_SENSOR))
+    r.printer.lookup_object("filament_switch_sensor filament0").set(True)
     r.printer.lookup_object("virtual_sdcard").run_sd_line(r.printer.lookup_object("gcode"), START_LINE)
     assert r.obj._pending_fault is None, "the stale fault was not discarded"
     assert not pr.is_paused, "a stale fault paused a later print"
@@ -433,3 +456,134 @@ def test_a_fault_on_a_slot_the_print_is_not_using_does_not_pause_it(rig, tmp_pat
     assert r.obj._fault_concerns_print(Ev(EventKind.MOTION_FAULT, used.unit, {"slot": idle_slot})) is False
     # a lost link is unit-wide by design
     assert r.obj._fault_concerns_print(Ev(EventKind.CONNECTION_LOST, used.unit, {})) is True
+
+
+def test_a_pause_at_start_boundary_entry_still_replays_the_macro(rig, tmp_path):
+    """Codex's final pass: at boundary ENTRY the macro's own in_script is still false, so the decision
+    is a plain pause rather than an unwind -- and the macro has not run. Without a replay record RESUME
+    carries on past the skipped SD line and start-up never happens at all."""
+    r = rig()
+    r.setup_map()
+    pr, events, path = vendor_printer(r, tmp_path)
+    r.run('SDCARD_PRINT_FILE FILENAME="%s" OPENACE_MAP="[[0,0]]"' % path)
+    r.obj._latch_fault(OpenACEFault(UNIT_COMMUNICATION, "the ACE stopped responding",
+                                    retry=RETRY_AFTER_FIX, unit="ace0"))
+    vsd = r.printer.lookup_object("virtual_sdcard")
+    try:
+        vsd.run_sd_line(r.printer.lookup_object("gcode"), START_LINE)
+    except FakeCommandError:
+        pass
+    assert "start_macro" not in [e[0] if isinstance(e, tuple) else e for e in events], \
+        "the start macro body ran despite a latched fault"
+    record = r.obj._interrupted_start
+    assert record is not None, "nothing was recorded, so RESUME would skip start-up entirely"
+    assert record["macro"] == "START_PRINT"
+    assert record["retry"] == RETRY_AFTER_FIX, "the retry policy was not carried into the record"
+
+
+def test_an_in_flight_destination_counts_as_concerning_the_print(rig, tmp_path):
+    """Codex: `reservations.all()` maps resource key to op id, not objects, so reading .unit/.slot off
+    its values matched nothing and a destination the operation in flight was using looked unrelated."""
+    r = rig()
+    r.setup_map()
+    vendor_printer(r, tmp_path)
+    from openace.interfaces.types import EventKind
+
+    class Ev:
+        def __init__(self, kind, source, data):
+            self.kind, self.source, self.data = kind, source, data
+
+    idle = ("ace0", 3)
+    assert r.obj._fault_concerns_print(Ev(EventKind.MOTION_FAULT, idle[0], {"slot": idle[1]})) is False
+    r.obj.coordinator.operation_manager.track_slot("op-1", idle[0], idle[1])
+    assert r.obj._operation_sources() == {idle}
+    assert r.obj._fault_concerns_print(Ev(EventKind.MOTION_FAULT, idle[0], {"slot": idle[1]})) is True
+    assert r.obj._fault_concerns_print(Ev(EventKind.CONNECTION_LOST, idle[0], {})) is True
+
+
+def test_escalation_replaces_the_weaker_recovery_instruction(rig, tmp_path):
+    """Codex: a connection-loss 'reconnect, then RESUME' survived escalation to unresolved motion,
+    and also suppressed describe()'s stricter default, so the operator was told to do the lesser thing."""
+    r = rig()
+    r.setup_map()
+    vendor_printer(r, tmp_path)
+    from openace.interfaces.faults import MOTION_UNRESOLVED, RETRY_AFTER_RECOVERY
+    r.obj._latch_fault(OpenACEFault(UNIT_COMMUNICATION, "the ACE stopped responding",
+                                    retry=RETRY_AFTER_FIX, unit="ace0",
+                                    recovery="Reconnect the unit, then RESUME"))
+    r.obj._latch_fault(OpenACEFault(MOTION_UNRESOLVED, "a stop was never confirmed",
+                                    retry=RETRY_AFTER_RECOVERY, unit="ace0"))
+    held = r.obj._pending_fault["fault"]
+    assert "Reconnect" not in held.describe(), "the weaker instruction survived escalation"
+    assert "OPENACE_RECOVER" in held.describe(), "the stricter default was suppressed"
+
+
+def test_a_latched_fault_is_consumed_at_a_yielding_wait_not_only_at_a_tool_change(rig, tmp_path):
+    """Live 2026-09-23: the vendor start macro waits for its probe temperature with TEMPERATURE_WAIT,
+    which openACE did not own, so a latched fault survived a full home and bed mesh before the tool
+    change finally consumed it. Nothing unsafe happened, but the machine did three and a half minutes
+    of work it did not need to. The wait is a yield, so it is a checkpoint."""
+    r = rig()
+    r.setup_map()
+    vendor_printer(r, tmp_path)
+    gcode = r.printer.lookup_object("gcode")
+    waited = []
+    gcode.register_command("TEMPERATURE_WAIT", None)
+    gcode.register_command("TEMPERATURE_WAIT", lambda g: waited.append(True))
+    r.obj.heater.install()
+
+    r.obj._latch_fault(OpenACEFault(UNIT_COMMUNICATION, "the ACE stopped responding",
+                                    retry=RETRY_AFTER_FIX, unit="ace0"))
+    vsd = r.printer.lookup_object("virtual_sdcard")
+    try:
+        vsd.run_sd_line(gcode, "TEMPERATURE_WAIT SENSOR=extruder MINIMUM=137")
+    except FakeCommandError:
+        pass
+    assert waited == [], "the wait ran despite a fault latched before it"
+    assert r.obj._pending_fault is None, "the wait did not consume the latch"
+
+
+def test_pause_is_not_called_recursively(rig, tmp_path):
+    """Live 2026-09-23: a latched fault suspended the stream, then the refusal that consumed it ran
+    PAUSE while the vendor's PAUSE was already executing. Klipper's re-entry guard rejected it, so the
+    vendor park never finished."""
+    r = rig()
+    r.setup_map()
+    pr, events, path = vendor_printer(r, tmp_path)
+    pause_macro = r.printer.lookup_object("gcode_macro PAUSE")
+    pause_macro.in_script = True                       # as it is while the vendor PAUSE runs
+    before = len([e for e in events if e == "vendor_pause"])
+    r.obj._verified_pause(r.printer.lookup_object("gcode").create_gcode_command("PAUSE", "PAUSE", {}))
+    after = len([e for e in events if e == "vendor_pause"])
+    assert after == before, "PAUSE was invoked while it was already running"
+    assert pr.is_paused, "the native pause did not take, so nothing held the print"
+
+
+def test_an_operator_checkpoint_does_not_lose_the_fault_it_cannot_record(rig, tmp_path):
+    """Codex: `_checkpoint` cleared the latch before refusing. Typed at the console the refusal RAISES,
+    so no resumable record is made -- and the latch was simply gone, leaving a print that would sail on."""
+    r = rig()
+    r.setup_map()
+    vendor_printer(r, tmp_path)
+    r.obj._latch_fault(OpenACEFault(UNIT_COMMUNICATION, "the ACE stopped responding",
+                                    retry=RETRY_AFTER_FIX, unit="ace0"))
+    assert r.obj._pending_fault is not None
+    try:
+        r.run("OPENACE_CHECKPOINT")            # operator origin: this raises
+    except FakeCommandError:
+        pass
+    assert r.obj._pending_fault is not None, "an operator checkpoint consumed the fault and lost it"
+
+
+def test_a_checkpoint_inside_the_pause_macro_lets_the_park_finish(rig, tmp_path):
+    """Codex: if a checkpoint fires while the vendor PAUSE is running, unwinding abandons the park and
+    leaves the head over the print. The pause already holds the stream, so the latch waits for RESUME."""
+    r = rig()
+    r.setup_map()
+    vendor_printer(r, tmp_path)
+    r.obj._latch_fault(OpenACEFault(UNIT_COMMUNICATION, "the ACE stopped responding",
+                                    retry=RETRY_AFTER_FIX, unit="ace0"))
+    r.printer.lookup_object("gcode_macro PAUSE").in_script = True
+    gcmd = r.printer.lookup_object("gcode").create_gcode_command("M109", "M109 S220", {})
+    assert r.obj._checkpoint(gcmd) is False, "the checkpoint acted while the park was in flight"
+    assert r.obj._pending_fault is not None, "the latch was dropped instead of kept for RESUME"

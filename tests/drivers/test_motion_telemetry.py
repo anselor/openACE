@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from openace.drivers.ace2 import Ace2Config, ASSIST_BUFFER
-from openace.interfaces.types import EventKind
+from openace.interfaces.types import EventKind, OBS_MEASURED, OBS_REJECTED, OBS_UNMEASURED
 from openace.protocol.v2 import Cmd
 from openace.drivers.telemetry import TelemetryMixin
 from tests.drivers.test_ace2_driver import rig  # noqa: F401
@@ -104,7 +104,7 @@ def test_timeout_does_not_change_completion_into_motion_fault(rig):
 
 def test_stop_captures_assist_only_after_confirmation(rig):
     r=rig(config=Ace2Config(assist_mode=ASSIST_BUFFER)); r.device.insert(0); assert r.open().ok
-    assert r.driver.assist(0,True,'a',direction='rollback').ok
+    assert r.driver.assist(0,True,'a',direction='rollback', purpose="unloaded_probe").ok
     assert r.run(lambda:r.kinds(EventKind.ASSIST_READY))
     assert not any(cmd==Cmd.GET_FEED_INFO for _,cmd in r.device.requests)
     assert r.driver.stop(0,'s').ok
@@ -114,6 +114,51 @@ def test_stop_captures_assist_only_after_confirmation(rig):
     assert t['classification']=='indeterminate' and t['requested_mm'] is None
     commands=[cmd for _,cmd in r.device.requests]
     assert commands.index(Cmd.GET_FEED_INFO)>max(i for i,c in enumerate(commands) if c==Cmd.STOP_FEED_OR_ROLLBACK)
+
+
+def _assist_observation(r, purpose):
+    ready_before = len(r.kinds(EventKind.ASSIST_READY))
+    stopped_before = len(r.kinds(EventKind.MOTION_STOPPED))
+    assert r.driver.assist(0, True, "assist-purpose", purpose=purpose).ok
+    assert r.run(lambda: len(r.kinds(EventKind.ASSIST_READY)) > ready_before)
+    assert r.driver.stop(0, "assist-purpose:stop").ok
+    assert r.run(lambda: len(r.kinds(EventKind.MOTION_STOPPED)) > stopped_before)
+    return r.kinds(EventKind.MOTION_STOPPED)[-1].data["observation"]
+
+
+def test_assist_requires_an_explicit_physical_purpose(rig):
+    r = rig(config=Ace2Config(assist_mode=ASSIST_BUFFER)); r.device.insert(0); assert r.open().ok
+    before = list(r.device.requests)
+    refused = r.driver.assist(0, True, "missing-purpose")
+    assert not refused.ok and "purpose" in refused.reason
+    assert r.device.requests == before
+
+
+def test_qualified_unloaded_probe_is_measured_but_regulated_assist_is_rejected(rig):
+    r = rig(config=Ace2Config(assist_mode=ASSIST_BUFFER)); r.device.insert(0); assert r.open().ok
+    unloaded = _assist_observation(r, "unloaded_probe")
+    assert unloaded.status == OBS_MEASURED and unloaded.travel_mm is not None
+    regulated = _assist_observation(r, "regulated_pull")
+    assert regulated.status == OBS_REJECTED and regulated.travel_mm is None
+    assert "burst-local" in regulated.reason
+
+
+def test_unqualified_new_firmware_degrades_probe_counters_to_unmeasured(rig, caplog):
+    r = rig(config=Ace2Config(assist_mode=ASSIST_BUFFER)); r.device.FIRMWARE = "V1.1.32-style"
+    r.device.insert(0); assert r.open().ok
+    assert r.driver.capabilities().measures_travel is True
+    assert r.driver.capabilities().assist_probe_travel is False
+    status = r.driver.diagnostics()["probe_counters"]
+    assert not status["qualified"] and status["firmware"] == "V1.1.32-style"
+    assert "requalify" in status["reason"] and "requalify" in caplog.text
+    observation = _assist_observation(r, "unloaded_probe")
+    assert observation.status == OBS_UNMEASURED and observation.travel_mm is None
+    assert "not qualified" in observation.reason
+    before = len(r.kinds(EventKind.MOTION_DONE))
+    assert r.driver.feed(0, 5, 2, "finite-after-update").ok
+    assert r.run(lambda: len(r.kinds(EventKind.MOTION_DONE)) > before)
+    finite = r.kinds(EventKind.MOTION_DONE)[-1].data["observation"]
+    assert finite.status == OBS_MEASURED and finite.travel_mm is not None
 
 
 def test_disconnect_discards_pending_capture_and_late_result(rig):
@@ -166,7 +211,7 @@ def test_synchronous_start_failure_keeps_diagnostics_without_keyerror(rig,assist
         return original(method,params,timeout,callback,**kw)
     r.session.send=synchronous
     if assist:
-        assert r.driver.assist(0,True,'sync').ok
+        assert r.driver.assist(0,True,'sync', purpose="unloaded_probe").ok
     else:
         assert r.driver.feed(0,5,2,'sync').ok
     assert r.kinds(EventKind.MOTION_FAULT)
@@ -231,7 +276,10 @@ def test_same_label_reentrant_start_does_not_overwrite_new_generation_handle(rig
         count[0]+=1
         handle=count[0]
         if handle==1:
-            callback(SimpleNamespace(ok=False,error='rejected',response=None,session=r.session.session))
+            # An explicit unit rejection (a reply with a non-success code): nothing ran, so no stop
+            # obligation blocks the re-entrant retry (track 1: NOT_SUBMITTED).
+            callback(SimpleNamespace(ok=False,error='',response=SimpleNamespace(ok=False,msg='rejected'),
+                                     session=r.session.session))
         return SimpleNamespace(ok=True,handle=handle)
     r.session.send=send
     def retry(event):

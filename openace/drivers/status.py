@@ -32,6 +32,8 @@ document has to become `unknown` rather than an exception that unwinds the trans
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from ..interfaces.types import SpoolTag
+
 UNKNOWN = "unknown"
 
 # Motion, normalised. `unknown` is a first-class value and is NOT idle.
@@ -74,6 +76,7 @@ class SlotStatus:
     firmware_identified: bool = False
     filament_state: Optional[int] = None
     filament_word: Optional[str] = None
+    tag: Optional[SpoolTag] = None
 
     @property
     def known_idle(self) -> bool:
@@ -127,6 +130,24 @@ def _entry_for(entries: Any, index: int) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _tag(entry: Dict[str, Any], identified: bool) -> Optional[SpoolTag]:
+    if not identified:
+        return None
+    def text(name):
+        value = entry.get(name)
+        return value if isinstance(value, str) else ""
+    raw_id = entry.get("rfid")
+    tag_id = raw_id if isinstance(raw_id, str) else ""
+    color_value = entry.get("color")
+    color = text("color")
+    if isinstance(color_value, list) and len(color_value) >= 3 \
+            and all(type(v) is int and 0 <= v <= 255 for v in color_value[:3]):
+        color = "#%02X%02X%02X" % tuple(color_value[:3])
+    detail = dict((k, entry[k]) for k in ("rfid", "sku", "type", "color")
+                  if k in entry and isinstance(entry[k], (str, int, float, bool, type(None))))
+    return SpoolTag(tag_id, text("sku"), text("type"), color, detail)
+
+
 def normalize_v2(result: Any, slots: int = 4) -> UnitStatus:
     """ACE 2 `get_status`, already decoded into the V1 vocabulary by `openace/protocol/v2.py`."""
     if not isinstance(result, dict):
@@ -146,8 +167,9 @@ def normalize_v2(result: Any, slots: int = 4) -> UnitStatus:
         word = entry.get("filament_word")
         word = word if isinstance(word, str) else None
         present = {0: False, 1: True, 2: True, 3: True}.get(state)
-        out.append(SlotStatus(index, present, motion, str(raw_state), state == 2,
-                              state, word))
+        identified = state == 2
+        out.append(SlotStatus(index, present, motion, str(raw_state), identified,
+                              state, word, _tag(entry, identified)))
     return UnitStatus(out, _unit_busy(result), result)
 
 
@@ -180,9 +202,10 @@ def normalize_v1(result: Any, slots: int = 4) -> UnitStatus:
             motion, described = UNKNOWN, "unit:busy"
         else:
             motion, described = UNKNOWN, "absent"
+        identified = filament in ("ready", "identified")
         out.append(SlotStatus(index, _present_from(filament), motion, described,
-                              filament in ("ready", "identified"), None,
-                              filament if isinstance(filament, str) else None))
+                              identified, None,
+                              filament if isinstance(filament, str) else None, _tag(entry, identified)))
     return UnitStatus(out, busy, result)
 
 

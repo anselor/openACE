@@ -6,6 +6,7 @@ import os
 import pytest
 from tests.klipper.fake_klippy import FakeCommandError
 from tests.klipper.test_openace_load import CFG, boot
+from tests.klipper.tool_helpers import define_tools, heads_of
 
 # CFG has no [virtual_sdcard] section, so `_normalize_print_file`'s root-prefix-stripping branch (the only
 # branch where normalization does real work, as opposed to comparing two identical raw strings) is never
@@ -16,6 +17,13 @@ SDCARD_CFG = CFG.replace("[gcode_macro T0]",
 
 def boot_print(tmp_path, cfg=CFG, extended_parser="v0.12"):
     printer, obj = boot(tmp_path, cfg, extended_parser=extended_parser)
+    # These tests isolate filename forwarding, staging and lifecycle transitions.
+    # Their ACE is deliberately absent and no target action macros are installed.
+    # Before zero-unit composition this readiness boundary was accidentally skipped
+    # because coordinator was None. Make that unit-test isolation explicit; real
+    # readiness/correction flows live in test_start_boundary, test_full_extra and
+    # test_zero_unit_runtime and do not replace this method.
+    obj.lifecycle._preflight_job = lambda gcmd, staged, filename: None
     gcode = printer.lookup_object("gcode")
     ps = printer.lookup_object("print_stats")
     vsd = printer.lookup_object("virtual_sdcard")
@@ -46,8 +54,8 @@ def boot_print(tmp_path, cfg=CFG, extended_parser="v0.12"):
         gcode.register_command(name, None)
         gcode.register_command(name, fn)
     obj._install_lifecycle_hooks()
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0,1")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0), ("ace0", 1)]})
     return printer, obj, gcode, started, ps
 
 
@@ -429,8 +437,8 @@ def test_job_map_default_establishes_the_map_and_unblocks_routing(tmp_path):
     st = obj.get_status(0.0)
     assert st["job"]["state"] == "established" and st["job"]["restored_from"] == "OPENACE_JOB_MAP"
     assert st["job"]["source"] == "default_frozen"
-    with pytest.raises(FakeCommandError, match="no ACE driver loaded"):
-        gcode.run("OPENACE_SELECT TOOL=0")               # routed again: it gets as far as phase 3's refusal
+    with pytest.raises(FakeCommandError, match="unit ace0 is unbound"):
+        gcode.run("OPENACE_SELECT TOOL=0")               # routing is established; the mapped ACE source is genuinely absent
     ps.note_complete()
     printer.get_reactor().advance(3.0)
     assert obj.job_active is False
@@ -502,7 +510,7 @@ def test_a_fresh_start_through_the_wrappers_is_unaffected(tmp_path):
     gcode.run('SDCARD_PRINT_FILE FILENAME="m.gcode"')
     st = obj.get_status(0.0)
     assert st["job"]["state"] == "established" and st["job"]["source"] == "default_frozen"
-    with pytest.raises(FakeCommandError, match="no ACE driver loaded"):
+    with pytest.raises(FakeCommandError, match="unit ace0 is unbound"):
         gcode.run("OPENACE_SELECT TOOL=0")
 
 
@@ -855,3 +863,17 @@ def test_a_new_start_that_never_runs_is_cleared_after_the_grace(tmp_path):
     assert obj.job_active is True
     r.advance(200.0)
     assert obj.job_active is False
+
+
+def test_a_fault_from_a_finished_print_is_not_still_reported_at_the_next_one(tmp_path):
+    """Live 2026-09-23: a print recovered from a mid-print pause, ran to completion, and openACE still
+    reported "the ACE stopped responding" afterwards. A stale message on a healthy machine is how an
+    operator learns to stop reading them. A clean end clears it; a FAILED start keeps its reason."""
+    printer, obj, gcode, started, ps = boot_print(tmp_path)
+    obj.last_error = "the ACE stopped responding during the print"
+    obj.lifecycle._clear_job("print complete")
+    assert obj.last_error is None, "a completed print still reports the fault it recovered from"
+
+    obj.last_error = "the ACE stopped responding during the print"
+    obj.lifecycle._clear_job("start failed")
+    assert obj.last_error is not None, "a failed start must keep the reason it failed for"

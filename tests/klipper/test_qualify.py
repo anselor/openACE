@@ -118,7 +118,8 @@ def test_a_retract_that_fails_mid_macro_is_an_action_failed_naming_retract_with_
     gcode = r["printer"].lookup_object("gcode")
     gcode.run("M82")
     r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_RETRACT").on_call = bracket_body(r, RETRACT_BODY, raise_after=4)
-    assert r["adapter"].retract("h0", 8, "op:ext").ok
+    with pytest.raises(FakeCommandError):
+        r["adapter"].retract("h0", 8, "op:ext")
     assert not kinds(r["events"], EventKind.ACTION_DONE)
     failed = kinds(r["events"], EventKind.ACTION_FAILED)
     assert len(failed) == 1 and failed[0].data["op"] == "retract" and failed[0].data["motion"] == "stopped"
@@ -288,7 +289,7 @@ def test_begin_names_the_source_slot_and_the_grammar_is_enforced_before_the_coor
     refused(r, "OPENACE_QUALIFY UNIT=ace0 SLOT=0 STAGE=frobnicate", "STAGE must be one of")
     refused(r, "OPENACE_QUALIFY HEAD=h0 UNIT=ace0 SLOT=0 STAGE=begin", "HEAD= is not accepted by begin/clear")
     refused(r, "OPENACE_QUALIFY TRIAL=1 UNIT=ace0 SLOT=0 STAGE=begin", "TRIAL= is not accepted by begin/clear")
-    refused(r, "OPENACE_QUALIFY UNIT=ace0 SLOT=3 STAGE=begin", "ace0:3 is not a wired destination")
+    refused(r, "OPENACE_QUALIFY UNIT=ace0 SLOT=3 STAGE=begin", "no tool uses ace0:3")
     refused(r, "OPENACE_QUALIFY UNIT=ace0 STAGE=begin", "SLOT")
     refused(r, "OPENACE_QUALIFY STAGE=advance MM=5", "TRIAL")
     refused(r, "OPENACE_QUALIFY TRIAL=1 STAGE=advance", "MM")
@@ -321,8 +322,8 @@ def test_a_trial_runs_through_the_extra_holding_operation_and_reporting_what_it_
     assert st["attempted"][-1]["id"] == "qualify#1:advance:2:ace" and st["attempted"][-1]["outcome"] == "done"
     # A selection and the editing commands are refused while the trial holds the head, the slot and the printer.
     refused(r, "OPENACE_SELECT TOOL=0", "qualify #1 is in progress")
-    refused(r, "OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0,1,2", "held by qualification trial 1")
-    refused(r, "OPENACE_WIRE HEAD=h1 UNIT=ace0 SLOTS=2", "held by qualification trial 1")
+    # 2026-09-24: routes are declared by tools, so these are the route changes the trial must block.
+    refused(r, "OPENACE_MAP_TOOL TOOL=5 HEAD=h0 UNIT=ace0 SLOT=2", "held by qualification trial 1")
     refused(r, "OPENACE_UNMAP_TOOL TOOL=0", "held by qualification trial 1")
     refused(r, "OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=0 MATERIAL=PETG TEMP=240", "held by qualification trial 1")
     refused(r, "OPENACE_RESET_STATE FORCE=1", "qualify #1 is in progress")
@@ -359,7 +360,7 @@ def test_a_trial_runs_through_the_extra_holding_operation_and_reporting_what_it_
     assert st["stage"] == "closed" and not st["open"] and st["trial"] == 1
     load = r.obj.store.loaded.get("h0")
     assert load.state == "empty" and load.evidence == Evidence.USER_CONFIRMED
-    assert r.obj.operation is None and r.obj.coordinator.reservations.all() == {}
+    assert r.obj.operation is None and r.obj.coordinator.operation_manager.reservations.all() == {}
     r.run("OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=0 MATERIAL=PETG TEMP=240")   # edits are free again
     assert True                                                                      # nothing was written by the trial
 
@@ -405,13 +406,13 @@ def test_a_failed_stage_holds_everything_and_recovery_closes_it_through_the_comm
     assert "(trial state: stopped)" in message
     st = qstatus(r)
     assert st["stage"] == "stopped" and st["attempted"][-1]["outcome"] == "uncertain" and st["ace_positioning_mm"] == 5
-    assert r.obj.operation == "qualify #1" and r.obj.coordinator.reservations.held_by("qualify#1")
+    assert r.obj.operation == "qualify #1" and r.obj.coordinator.operation_manager.reservations.held_by("qualify#1")
     refused(r, "OPENACE_QUALIFY TRIAL=1 STAGE=cleanup CONFIRM=1", "uncertain attempt (ace step 5 mm)")
-    refused(r, "OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0,1,2", "held by qualification trial 1")
+    refused(r, "OPENACE_MAP_TOOL TOOL=5 HEAD=h0 UNIT=ace0 SLOT=2", "held by qualification trial 1")
     with pytest.raises(FakeCommandError):
         r.run("OPENACE_RECOVER")                                # closes the trial, then asks about the inlet
     assert qstatus(r)["stage"] == "closed" and r.obj.operation is None
-    assert r.obj.coordinator.reservations.all() == {} and r.obj.store.loaded.get("h0").state == "unknown"
+    assert r.obj.coordinator.operation_manager.reservations.all() == {} and r.obj.store.loaded.get("h0").state == "unknown"
     r.run("OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0")
     assert r.obj.store.loaded.get("h0").state == "loaded"
 
@@ -426,7 +427,8 @@ def test_a_stale_trial_id_is_refused_through_the_command(rig):
 # ================================================================== fix round 1 (Codex's reproduction shape)
 
 
-def test_advance_waits_for_queued_travel_to_park_before_the_ace_starts(rig, monkeypatch):
+@pytest.mark.parametrize("barrier_error", [RuntimeError, FakeCommandError])
+def test_advance_waits_for_queued_travel_to_park_before_the_ace_starts(rig, monkeypatch, barrier_error):
     """Finding 3: a manual travel whose COMMANDED endpoint is the park target can still be executing
     when `gcode_position` reads right. The barrier runs, and returns, before the ACE is started."""
     r = booted(rig)
@@ -447,18 +449,28 @@ def test_advance_waits_for_queued_travel_to_park_before_the_ace_starts(rig, monk
     monkeypatch.setattr(unit, "feed", lambda *args: (observed.append(pending[0]), real_feed(*args))[1])
     r.run("OPENACE_QUALIFY TRIAL=1 STAGE=advance MM=5")
     assert observed == [False], "ACE was started before queued printer motion completed"
-    # A barrier that raises refuses the next step with the printer held uncertain.
-    monkeypatch.setattr(toolhead, "wait_moves", lambda: (_ for _ in ()).throw(FakeCommandError("Lost communication")))
-    message = refused(r, "OPENACE_QUALIFY TRIAL=1 STAGE=advance MM=5", "motion barrier did not complete")
-    assert "(trial state: stopped)" in message
-    assert r.obj.coordinator._motion_uncertain == {"qualify#1:advance:3": "the motion barrier is still failing (Lost communication)"}
+    # Ordinary barrier failures hold for recovery. Native safety errors propagate unchanged, also
+    # retaining the uncertain motion evidence and preventing any additional ACE feed.
+    error = barrier_error("Lost communication")
+    monkeypatch.setattr(toolhead, "wait_moves", lambda: (_ for _ in ()).throw(error))
+    if barrier_error is FakeCommandError:
+        with pytest.raises(FakeCommandError) as raised:
+            r.run("OPENACE_QUALIFY TRIAL=1 STAGE=advance MM=5")
+        assert raised.value is error
+        hold_reason = "motion barrier raised"
+    else:
+        message = refused(r, "OPENACE_QUALIFY TRIAL=1 STAGE=advance MM=5", "motion barrier did not complete")
+        assert "(trial state: stopped)" in message
+        hold_reason = "the motion barrier is still failing (Lost communication)"
+    assert observed == [False]
+    assert r.obj.coordinator.operation_manager.motion_hold_reasons() == {"qualify#1:advance:3": hold_reason}
     refused(r, "OPENACE_QUALIFY TRIAL=1 STAGE=cleanup CONFIRM=1", "motion state is uncertain")
     r.run("OPENACE_QUALIFY TRIAL=1 STAGE=abort")
-    refused(r, "OPENACE_RECOVER", "stays held")                    # the barrier is still failing
+    refused(r, "OPENACE_RECOVER", "Lost communication" if barrier_error is FakeCommandError else "stays held")
     monkeypatch.setattr(toolhead, "wait_moves", real_wait)
     with pytest.raises(FakeCommandError):
         r.run("OPENACE_RECOVER")                                    # closes the trial, asks about the inlet
-    assert qstatus(r)["stage"] == "closed" and r.obj.coordinator._motion_uncertain == {}
+    assert qstatus(r)["stage"] == "closed" and r.obj.coordinator.operation_manager.motion_hold_reasons() == {}
 
 
 def test_forget_is_invalidation_only_even_with_motion_disabled_and_sensor_present(rig):
@@ -512,7 +524,7 @@ def test_clear_opens_unknown_present_trial_through_command_and_does_not_infer_em
     assert qstatus(r)['stage'] == 'cleaned'
     assert r.obj.store.loaded.get('h0').state == 'unknown'
     assert r.printer.lookup_object('gcode_macro _OPENACE_ZRU_RETRACT').calls[-1] == {'MM': '40'}
-    assert r.obj.coordinator.reservations.holder('printer:motion')
+    assert r.obj.coordinator.operation_manager.reservations.holder('printer:motion')
 
 
 def test_cancel_idle_loaded_assist_and_fault_pause_through_binding(rig):

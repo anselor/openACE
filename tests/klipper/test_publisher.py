@@ -1,5 +1,6 @@
 from tests.binding.test_publisher import MemTransport
 from tests.klipper.test_openace_load import CFG, boot
+from tests.klipper.tool_helpers import define_tools, heads_of
 
 
 def boot_with_transport(tmp_path, cfg=CFG, afc=False):
@@ -12,8 +13,8 @@ def boot_with_transport(tmp_path, cfg=CFG, afc=False):
 def test_publishes_default_map_rows_and_reports_current(tmp_path):
     printer, obj, t = boot_with_transport(tmp_path)
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0)]})
     gcode.run("OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=0 MATERIAL=PLA COLOR=ff0000 TEMP=210 BED=60")
     printer.get_reactor().advance(0.1)
     rows = t.ns["lane_data"]
@@ -21,7 +22,7 @@ def test_publishes_default_map_rows_and_reports_current(tmp_path):
                                                   "nozzle_temp", "spool_id", "weight")}
     assert afc == {"lane": "0", "extruder_index": 0, "material": "PLA", "color": "#FF0000",
                    "bed_temp": 60, "nozzle_temp": 210, "spool_id": None, "weight": None}
-    assert rows["openace_tool_0"]["unit"] == "ace0" and rows["openace_tool_0"]["map"] == "T0"
+    assert rows["openace_tool_0"]["unit"] == "ace0" and rows["openace_tool_0"]["lane"] == "0" and "map" not in rows["openace_tool_0"]
     assert rows["openace_tool_1"]["extruder_index"] == 1 and rows["openace_tool_1"]["material"] == ""
     assert obj.get_status(0.0)["inventory_publication"] == "current"
 
@@ -30,7 +31,7 @@ def test_failure_marks_stale_never_raises_and_retries_from_the_reactor(tmp_path)
     printer, obj, t = boot_with_transport(tmp_path)
     t.fail_times = 10
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")        # must not raise even though publishing fails
+    gcode.run("OPENACE_MAP_TOOL TOOL=0 HEAD=h0 UNIT=ace0 SLOT=0")        # must not raise even though publishing fails
     printer.get_reactor().advance(30)
     st = obj.get_status(0.0)
     assert st["inventory_publication"] == "stale" and "boom" in st["last_error"]
@@ -41,12 +42,12 @@ def test_declines_before_writing_when_foreign_rows_and_afc(tmp_path):
     printer, obj, t = boot_with_transport(tmp_path, afc=True)
     t.ns["lane_data"] = {"lane1": {"lane": "0", "material": "AFC"}}
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
+    gcode.run("OPENACE_MAP_TOOL TOOL=0 HEAD=h0 UNIT=ace0 SLOT=0")
     printer.get_reactor().advance(0.1)
     assert obj.get_status(0.0)["inventory_publication"] == "declined"
     assert t.ns["lane_data"] == {"lane1": {"lane": "0", "material": "AFC"}}   # namespace untouched
     assert t.log == []
-    gcode.run("OPENACE_MAP_DEFAULT")                           # no further attempts after the decline
+    gcode.run("OPENACE_MAP_TOOL TOOL=1 HEAD=h0 UNIT=ace0 SLOT=1")  # another edit: no further attempts after the decline
     printer.get_reactor().advance(10)
     assert t.log == [] and obj.get_status(0.0)["inventory_publication"] == "declined"
     printer.send_event("klippy:shutdown")                      # _stop_publication must not overwrite it
@@ -56,7 +57,7 @@ def test_declines_before_writing_when_foreign_rows_and_afc(tmp_path):
 def test_off_never_publishes(tmp_path):
     cfg = CFG.replace("max_virtual_tools: 8", "max_virtual_tools: 8\ninventory_publication: off")
     printer, obj, t = boot_with_transport(tmp_path, cfg)
-    printer.lookup_object("gcode").run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
+    printer.lookup_object("gcode").run("OPENACE_MAP_TOOL TOOL=0 HEAD=h0 UNIT=ace0 SLOT=0")
     printer.get_reactor().advance(0.1)
     assert t.ns["lane_data"] == {} and obj.get_status(0.0)["inventory_publication"] == "off"
     printer.send_event("klippy:shutdown")                      # _stop_publication must not overwrite it
@@ -66,7 +67,7 @@ def test_off_never_publishes(tmp_path):
 def test_disconnect_stops_the_publisher(tmp_path):
     printer, obj, t = boot_with_transport(tmp_path)
     printer.send_event("klippy:disconnect")
-    printer.lookup_object("gcode").run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0")
+    printer.lookup_object("gcode").run("OPENACE_MAP_TOOL TOOL=0 HEAD=h0 UNIT=ace0 SLOT=0")
     n = len(t.log)
     printer.get_reactor().advance(10)
     assert len(t.log) == n and obj.publisher is None
@@ -90,8 +91,8 @@ def test_a_stale_result_does_not_mark_newer_inventory_current(tmp_path):
 def wired(tmp_path, afc=False):
     printer, obj, t = boot_with_transport(tmp_path, afc=afc)
     gcode = printer.lookup_object("gcode")
-    gcode.run("OPENACE_WIRE HEAD=h0 UNIT=ace0 SLOTS=0,1")
-    gcode.run("OPENACE_MAP_DEFAULT")
+    # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
+    define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0), ("ace0", 1)]})
     gcode.run("OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=0 MATERIAL=PLA COLOR=ff0000 TEMP=210 BED=60 NAME=Red SPOOL_ID=7")
     printer.get_reactor().advance(0.1)
     return printer, obj, t, gcode
@@ -180,11 +181,11 @@ def test_lane_data_follows_the_loaded_record_even_when_nothing_is_persisted(tmp_
     obj.store.loaded.set("h0", HeadLoad.loaded(d, obj.store.identities["ace0:0"], Evidence.PERSISTED))
     printer.get_reactor().advance(0.1)
     row = t.ns["lane_data"]["openace_tool_0"]
-    assert row["loaded"] is False and row["load_evidence"] == "persisted"
+    assert row["loaded"] is False and "load_evidence" not in row
     obj.store.loaded.set("h0", HeadLoad.loaded(d, obj.store.identities["ace0:0"], Evidence.BOTH))
     printer.get_reactor().advance(0.1)
     assert t.ns["lane_data"]["openace_tool_0"]["loaded"] is True
-    assert t.ns["lane_data"]["openace_tool_1"]["loaded"] is False and t.ns["lane_data"]["openace_tool_1"]["load_evidence"] is None
+    assert t.ns["lane_data"]["openace_tool_1"]["loaded"] is False
 
 
 def test_afc_lane_command_facades_carry_descriptions_for_the_front_ends(tmp_path):
@@ -215,3 +216,16 @@ def test_every_facade_object_has_a_settings_entry_after_ready_including_late_reg
     assert facades and all(name.lower() in settings for name in facades), [n for n in facades if n.lower() not in settings]
     obj._register("OPENACE_LATE_TEST", lambda g: None, "late")
     assert settings["gcode_macro openace_late_test"] == {"description": "late", "gcode": "OPENACE_LATE_TEST"}
+
+
+def test_printer_status_never_carries_a_value_klipper_cannot_encode(tmp_path):
+    """Live 2026-09-27: a Waiter on a published owner record shut Klipper down mid-print. The status
+    boundary drops anything that is not plain data, and logs where it was."""
+    import json
+    from tests.klipper.test_openace_load import boot
+    printer, obj = boot(tmp_path)
+    obj.last_error = object()                     # a defect somewhere upstream
+    st = obj.get_status(0.0)
+    json.dumps(st)
+    assert "last_error" not in st
+    assert any("last_error" in p for p in obj._dropped_status_paths)

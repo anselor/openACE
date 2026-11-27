@@ -1,0 +1,47 @@
+"""Fresh host restart cannot borrow an old in-memory continuation record."""
+from pathlib import Path
+from tests.klipper.test_full_extra import rig
+from tests.klipper.test_start_boundary import vendor_printer
+
+
+def test_fresh_paused_host_requires_mapping_tool_and_original_evidence(rig, tmp_path):
+    first = rig()
+    first.setup_map()
+    pr, events, path = vendor_printer(first, tmp_path)
+    first.run('SDCARD_PRINT_FILE FILENAME="%s"' % path)
+    first.printer.lookup_object('virtual_sdcard').run_sd_line(first.printer.lookup_object('gcode'), 'T0')
+    first.obj.lifecycle._install_pause_entries()
+    first.run('PAUSE')
+    original_record = first.obj.resume_transaction.pending
+    assert original_record.required_tool == 0 and pr.is_paused
+    saved_path = first.printer.lookup_object('save_variables').path
+    identity = first.obj.store.identities['ace0:0']
+    first.close()
+    assert Path(saved_path).exists()
+    fresh = rig()
+    assert fresh.printer.lookup_object('save_variables').path == saved_path
+    assert fresh.obj.store.identities['ace0:0'] == identity
+    assert fresh.obj.store.default_map.get(0) == first.obj.store.default_map.get(0)
+    pr2, events2, path2 = vendor_printer(fresh, tmp_path)
+    assert fresh.obj.resume_transaction.pending is None
+    stats = fresh.printer.lookup_object('print_stats')
+    stats.set_current_file(path2)
+    stats.note_pause()
+    sd = fresh.printer.lookup_object('virtual_sdcard')
+    sd.select(path2)
+    # Vendor/power-loss port reports paused, but does NOT import the previous
+    # Python record, its selected tool, targets or saved gcode coordinates.
+    pr2.is_paused = pr2.pause_command_sent = pr2.suspended = True
+    before = len(fresh.device.moves)
+    fresh.run('RESUME')
+    assert pr2.is_paused and 'vendor_resume' not in events2
+    assert len(fresh.device.moves) == before
+    assert not fresh.obj._job_established
+    fresh.run('OPENACE_JOB_MAP DEFAULT=1')
+    assert fresh.obj._job_established
+    fresh.run('RESUME')
+    assert pr2.is_paused and 'vendor_resume' not in events2
+    assert len(fresh.device.moves) == before
+    responses = '\n'.join(fresh.printer.lookup_object('gcode').responses)
+    assert 'required tool' in responses or 'original' in responses, responses
+    assert fresh.obj.resume_transaction.pending is not original_record

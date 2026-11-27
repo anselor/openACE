@@ -11,7 +11,7 @@ def test_feed_bound_reached_before_sensor_is_failure(rig):
     assert not out.ok and out.stage == "feed" and "before the inlet sensor" in out.reason
     assert rig["loaded"].get("h0").state == "unknown"
     assert rig["unit"].snapshot().slots[0].motion == "idle"
-    assert rig["coord"].reservations.held_by(out.op_id) == []      # stop confirmed -> released
+    assert rig["coord"].operation_manager.reservations.held_by(out.op_id) == []      # stop confirmed -> released
 
 
 def test_persisted_empty_not_verified_is_not_fed_into(rig):
@@ -43,7 +43,7 @@ def test_rejected_stop_keeps_reservation(rig, monkeypatch):
     out = coord.select_tool(0)
     assert not out.ok
     assert coord.stop_pending.get("ace0") is True
-    assert "unit:ace0" in coord.reservations.held_by(out.op_id)
+    assert "unit:ace0" in coord.operation_manager.reservations.held_by(out.op_id)
 
 
 def test_disconnect_mid_feed_keeps_reservation_until_confirmed_stop(rig):
@@ -53,13 +53,13 @@ def test_disconnect_mid_feed_keeps_reservation_until_confirmed_stop(rig):
     assert not out.ok
     assert rig["loaded"].get("h0").state == "unknown"
     assert coord.stop_pending.get("ace0") is True
-    assert "unit:ace0" in coord.reservations.held_by(out.op_id)
+    assert "unit:ace0" in coord.operation_manager.reservations.held_by(out.op_id)
     report = coord.recover("h0")
     assert not report.ok and "disconnected" in report.questions[0]
     unit.reconnect()
     report = coord.recover("h0")
     assert coord.stop_pending.get("ace0") is False
-    assert coord.reservations.held_by(out.op_id) == []
+    assert coord.operation_manager.reservations.held_by(out.op_id) == []
 
 
 def test_stale_completion_from_previous_session_is_ignored_by_the_flow(rig):
@@ -192,11 +192,11 @@ def test_multi_unit_abort_releases_only_when_every_unit_confirms(rig2, monkeypat
     out = coord.select_tool(4)                                       # swap to ace1:0 -> retract on ace0, then feed on ace1
     assert not out.ok
     assert coord.stop_pending.get("ace1") is True
-    held = coord.reservations.held_by(out.op_id)
+    held = coord.operation_manager.reservations.held_by(out.op_id)
     assert "unit:ace0" in held and "unit:ace1" in held               # ace0 confirmed, but the op stays reserved
     units["ace1"].reconnect()
     report = coord.recover("h1")
-    assert coord.reservations.held_by(out.op_id) == []
+    assert coord.operation_manager.reservations.held_by(out.op_id) == []
     assert coord.stop_pending.get("ace1") is False
 
 
@@ -228,7 +228,7 @@ def test_old_assist_timer_cannot_stop_a_later_operation(rig):
     assert coord.select_tool(1).ok
     assert coord.select_tool(0).ok                                   # slot 0 assisted again by a NEW operation
     calls_before = len(unit.calls)
-    unit.assist(0, True, "manual")                                   # simulate assistance owned by someone else
+    unit.assist(0, True, "manual", purpose="regulated_pull")                                   # simulate assistance owned by someone else
     clock.advance(30.0)                                              # the first operation's timer fires now
     assert unit.snapshot().slots[0].motion == "assisting"            # not stopped by the stale timer
     assert not any(c[0] == "assist_off" and c[2].startswith("select-1:") for c in unit.calls[calls_before:])
@@ -247,9 +247,9 @@ def test_rejected_first_stop_then_confirmed_abort_clears_stop_pending(rig, monke
     monkeypatch.setattr(unit, "stop", flaky_stop)
     out = coord.select_tool(0)
     assert not out.ok
-    assert coord.reservations.held_by(out.op_id) == []
+    assert coord.operation_manager.reservations.held_by(out.op_id) == []
     assert coord.stop_pending.get("ace0") is False                   # no outstanding obligation remains
-    assert coord._unresolved == {}
+    assert coord.operation_manager.unresolved_status() == {}
 
 
 def test_assist_expiry_unconfirmed_keeps_reservations(rig, monkeypatch):
@@ -257,7 +257,7 @@ def test_assist_expiry_unconfirmed_keeps_reservations(rig, monkeypatch):
     from openace.interfaces.types import OpResult
     unit, coord = rig["unit"], rig["coord"]
     coord.config.assist_max_s = 0.2                                  # expires during finish_load (1 s)
-    def assist(slot, on, op):
+    def assist(slot, on, op, **_kw):
         if on:
             unit._motion[slot] = "assisting"
         return OpResult(True, op)                                    # off: accepted, but motion stays "assisting"
@@ -271,7 +271,7 @@ def test_assist_expiry_unconfirmed_keeps_reservations(rig, monkeypatch):
     out = coord.select_tool(0)
     assert not out.ok and out.stage == "finish_load" and "did not stop" in out.reason
     assert coord.stop_pending.get("ace0") is True
-    assert "unit:ace0" in coord.reservations.held_by(out.op_id)
+    assert "unit:ace0" in coord.operation_manager.reservations.held_by(out.op_id)
     assert rig["loaded"].get("h0").state == "unknown"
 
 
@@ -280,7 +280,7 @@ def test_assist_expiry_confirmed_by_abort_releases_reservations(rig, monkeypatch
     from openace.interfaces.types import OpResult
     unit, coord = rig["unit"], rig["coord"]
     coord.config.assist_max_s = 0.2
-    def assist(slot, on, op):
+    def assist(slot, on, op, **_kw):
         if on:
             unit._motion[slot] = "assisting"
         return OpResult(True, op)
@@ -288,7 +288,7 @@ def test_assist_expiry_confirmed_by_abort_releases_reservations(rig, monkeypatch
     out = coord.select_tool(0)
     assert not out.ok and out.stage == "finish_load"
     assert coord.stop_pending.get("ace0") is False
-    assert coord.reservations.held_by(out.op_id) == []
+    assert coord.operation_manager.reservations.held_by(out.op_id) == []
     assert rig["loaded"].get("h0").state == "unknown"
 
 
@@ -362,7 +362,7 @@ def test_abort_invalidates_assist_tokens(rig, monkeypatch):
     monkeypatch.setattr(printer, "finish_load", boom)
     with pytest.raises(RuntimeError):
         coord.select_tool(0)
-    assert ("ace0", 0) not in coord._assist_tokens
+    assert ("ace0", 0) not in coord.operation_manager.assist_tokens_status()
     calls_before = len(unit.calls)
     coord.clock.advance(coord.config.assist_max_s + 1.0)
     assert not any(c[0] == "assist_off" and c[2].endswith(":assist_expire") for c in unit.calls[calls_before:])
@@ -371,10 +371,10 @@ def test_abort_invalidates_assist_tokens(rig, monkeypatch):
 def test_assist_expire_ignores_stale_token_ownership(rig):
     """_assist_expire must no-op when a later operation now owns the (unit, slot) token."""
     coord, unit = rig["coord"], rig["unit"]
-    coord._assist_tokens[("ace0", 0)] = "select-99"
+    coord.operation_manager.set_assist_token("ace0", 0, "select-99")
     calls_before = len(unit.calls)
     coord._assist_expire(("ace0", 0, "select-1"))
-    assert coord._assist_tokens[("ace0", 0)] == "select-99"          # untouched
+    assert coord.operation_manager.assist_tokens_status()[("ace0", 0)] == "select-99"          # untouched
     assert len(unit.calls) == calls_before                            # no stop/assist call issued
 
 
@@ -425,7 +425,7 @@ def test_abort_confirms_assist_off_when_still_assisting(rig, monkeypatch):
     unit, coord = rig["unit"], rig["coord"]
     assert coord.select_tool(0).ok
     op = "abort-test-1"
-    coord._track_slot(op, "ace0", 0)
+    coord.operation_manager.track_slot(op, "ace0", 0)
     real_snapshot = unit.snapshot
 
     def snapshot():
@@ -457,7 +457,7 @@ def test_owns_matches_by_equality_or_a_colon_boundary_never_by_a_bare_prefix(rig
     work away is worse than one that takes none. Fails if `_owns` is loosened to a bare
     `op_id.startswith(op)`."""
     coord = rig["coord"]
-    coord._aborting_ops = {"op-1"}
+    coord.operation_manager.request_abort("stop", {"op-1"})
     assert coord._owns("op-1")
     assert coord._owns("op-1:feed")
     assert not coord._owns("op-10")
@@ -469,8 +469,7 @@ def test_aborting_is_scoped_to_the_named_operation(rig):
     """R37: the aborted operation's own stop confirmation and any later recovery must still be able to
     wait for evidence, so `_aborting(op_id)` must say no for an operation the abort does not name."""
     coord = rig["coord"]
-    coord.abort_requested = "stop"
-    coord._aborting_ops = {"op-1"}
+    coord.operation_manager.request_abort("stop", {"op-1"})
     assert coord._aborting("op-1") == "stop"
     assert coord._aborting("op-1:feed") == "stop"
     assert coord._aborting("op-2") == ""
@@ -485,8 +484,7 @@ def test_settle_cancels_a_waiter_as_soon_as_its_operation_is_aborting(rig):
     exactly the distinction this test is pinning."""
     coord, clock = rig["coord"], rig["clock"]
     w = coord.scheduler.wait_for(lambda e: False, 0.5, "op-1:phase")
-    coord.abort_requested = "stop"
-    coord._aborting_ops = {"op-1"}
+    coord.operation_manager.request_abort("stop", {"op-1"})
     pumps = []
 
     def pump():
@@ -507,11 +505,11 @@ def test_an_abort_with_nothing_in_flight_does_not_latch(rig):
     """
     coord = rig["coord"]
     coord.request_abort("a stray abort")
-    assert coord.abort_requested == ""
-    assert coord._aborting_ops == set()
+    assert coord.operation_manager.abort_reason() == ""
+    assert coord.operation_manager.aborting_operations() == ()
     assert coord._aborting() == ""
     assert not coord.has_aborting_operations()
     # It still latches when there IS something to reach.
-    coord._head_for_op["op-9"] = "h0"
+    coord.operation_manager.ensure("op-9", "h0")
     coord.request_abort("a real abort")
-    assert coord.abort_requested == "a real abort" and coord._owns("op-9")
+    assert coord.operation_manager.abort_reason() == "a real abort" and coord._owns("op-9")

@@ -5,7 +5,7 @@ from tests.coordinator.test_qualify import reverse_ready, stage
 def test_shared_guard_checks_all_units_even_when_first_is_clear(rig):
     c, u = rig['coord'], rig['unit']
     c.units['second'] = u
-    c.stop_pending['second'] = True
+    c._mark_stop_pending('second')
     assert 'second' in c._unit_stop_refusal('ace0', 'second')
 
 

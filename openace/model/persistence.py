@@ -5,6 +5,8 @@ from typing import Any, Dict, Tuple
 
 from .loaded import Evidence, FilamentIdentity, HeadLoad
 from .topology import Destination
+from .unit_settings import (PersistenceError, REGISTRATION_KEYS, SOURCE_KEYS,
+                            validated_registrations, validated_sources)
 
 # N10, fix round 1: `unit_identities` (phase-3 R9) was added to the document without bumping this.
 # Deliberate, not an oversight: the key is optional on read (`from_document` treats a missing one as
@@ -15,20 +17,19 @@ SCHEMA_VERSION = 1
 # A schema change means the document cannot be interpreted structurally.  A feature-level change is
 # deliberately different: an older build may read the fields it knows and, under the rollback policy,
 # later write its own fixed field set.  The counter makes that destructive downgrade visible.
-FEATURE_LEVEL = 1
+# 2 (2026-09-24): filament identities may carry `vendor`, `line` and `color_name`.
+# 3 (2026-10-19): sparse command-managed registration and source settings authority.
+FEATURE_LEVEL = 3
 
 _ROOT_KEYS = {"schema", "features", "layout", "wiring", "default_map", "identities", "loads",
-              "units", "unit_identities", "learned_paths"}
+              "units", "unit_identities", "learned_paths", "registrations", "source_settings"}
 _DEST_KEYS = {"head", "unit", "slot"}
-_IDENTITY_KEYS = {"material", "color", "nozzle_temp", "bed_temp", "name", "spool_id", "weight", "source"}
+_IDENTITY_KEYS = {"material", "color", "nozzle_temp", "bed_temp", "name", "spool_id", "weight", "source",
+                  "vendor", "line", "color_name"}
 _LOAD_KEYS = {"state", "destination", "identity", "evidence"}
 _UNIT_KEYS = {"id", "name"}
 _UNIT_IDENTITY_KEYS = {"location", "adapter", "device"}
 _LEARNED_PATH_KEYS = {"head", "clearance_mm", "fingerprint"}
-
-
-class PersistenceError(Exception):
-    pass
 
 
 @dataclass
@@ -46,6 +47,8 @@ class RuntimeState:
     # Optional learned clearance cache. A missing/invalid entry is a cache miss, never movement
     # evidence; its fingerprint must match the caller's current topology/settings before reuse.
     learned_paths: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    registrations: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    source_settings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
 def validated_learned_path(key, entry):
@@ -133,6 +136,11 @@ def unrecognized_document_paths(doc):
     if isinstance(learned, dict):
         for key, value in learned.items():
             unknown(value, _LEARNED_PATH_KEYS, "learned_paths.%s." % key)
+    for section, keys in (("registrations", REGISTRATION_KEYS), ("source_settings", SOURCE_KEYS)):
+        records = doc.get(section)
+        if isinstance(records, dict):
+            for key, value in records.items():
+                unknown(value, keys, section + ".%s." % key)
     return tuple(sorted(found))
 
 
@@ -145,15 +153,21 @@ def _dest_from(o: Dict[str, Any]) -> Destination:
 
 
 def _ident_to(i: FilamentIdentity) -> Dict[str, Any]:
-    return {"material": i.material, "color": i.color, "nozzle_temp": i.nozzle_temp,
-            "bed_temp": i.bed_temp, "name": i.name, "spool_id": i.spool_id,
-            "weight": i.weight, "source": i.source}
+    out = {"material": i.material, "color": i.color, "nozzle_temp": i.nozzle_temp,
+           "bed_temp": i.bed_temp, "name": i.name, "spool_id": i.spool_id,
+           "weight": i.weight, "source": i.source}
+    # Written only when set, so an identity that uses none of them reads the same to an older build.
+    for key in ("vendor", "line", "color_name"):
+        if getattr(i, key):
+            out[key] = getattr(i, key)
+    return out
 
 
 def _ident_from(o: Dict[str, Any]) -> FilamentIdentity:
     return FilamentIdentity(o.get("material", ""), o.get("color", ""), int(o.get("nozzle_temp", 0)),
                             int(o.get("bed_temp", 0)), o.get("name", ""), o.get("spool_id"),
-                            o.get("weight"), o.get("source", "user"))
+                            o.get("weight"), o.get("source", "user"), str(o.get("vendor", "")),
+                            str(o.get("line", "")), str(o.get("color_name", "")))
 
 
 def to_document(state: RuntimeState) -> Dict[str, Any]:
@@ -172,7 +186,19 @@ def to_document(state: RuntimeState) -> Dict[str, Any]:
         "units": [{"id": u, "name": n} for u, n in sorted(state.unit_names.items())],
         "unit_identities": {u: dict(v) for u, v in sorted(state.unit_identities.items())},
         "learned_paths": _learned_paths_from(state.learned_paths),
+        "registrations": validated_registrations(state.registrations),
+        "source_settings": validated_sources(state.source_settings),
     }
+
+
+def _authority_from(doc, section, keys, validator):
+    records = doc.get(section, {})
+    # Retain the established fixed-field downgrade policy: a future writer's extra
+    # fields are named in the warning, whereas malformed known authority is corrupt.
+    if document_feature_level(doc) > FEATURE_LEVEL and isinstance(records, dict):
+        records = {key: {name: value for name, value in entry.items() if name in keys}
+                   if isinstance(entry, dict) else entry for key, entry in records.items()}
+    return validator(records)
 
 
 def from_document(doc: Dict[str, Any]) -> RuntimeState:
@@ -202,7 +228,9 @@ def from_document(doc: Dict[str, Any]) -> RuntimeState:
                 unit_identities[str(unit_id)] = {k: record.get(k) for k in
                                                  ("location", "adapter", "device")}
         return RuntimeState(wiring, default_map, identities, loads, doc.get("layout", "head_major"),
-                            unit_names, unit_identities, _learned_paths_from(doc.get("learned_paths", {})))
+                            unit_names, unit_identities, _learned_paths_from(doc.get("learned_paths", {})),
+                            _authority_from(doc, "registrations", REGISTRATION_KEYS, validated_registrations),
+                            _authority_from(doc, "source_settings", SOURCE_KEYS, validated_sources))
     except PersistenceError:
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as e:

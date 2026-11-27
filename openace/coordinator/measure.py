@@ -4,11 +4,12 @@ import copy
 import math
 
 from .qualify import Trial, QualifyOutcome, _Halt
-from .edge_feed import edge_feed
 from .reservations import unit_keys
 from ..model.topology import Destination
 from ..model.lane_data import identity_key
-from ..interfaces.types import EventKind, slot_presence_refusal
+from ..interfaces.types import AssistUse, EventKind, slot_presence_refusal
+from .typed_failure import OutcomeClass
+from .unit_caps import assist_probe_travel, assist_required_while_loading, default_speed, measures_travel
 
 MEASURE_STAGES = ('measure_begin', 'measure_reference', 'measure_retract', 'measure_probe',
                   'measure_withdraw', 'measure_confirm_withdraw', 'measure_advance', 'measure_result')
@@ -108,14 +109,17 @@ class MeasureMixin:
                 return self._refused(stage, t, 'PROBE_TIME_S must be finite in 1..60')
             d = t.sources[1]
             probe_driver = self.units[d.unit]
-            if not getattr(probe_driver, 'supports_motion_telemetry', False):
+            if not measures_travel(probe_driver):
                 return self._run_stage(t, stage, lambda t, op: self._measure_raise('probe telemetry unsupported; no motion permitted'))
+            if mode == 'assist' and not assist_probe_travel(probe_driver):
+                return self._run_stage(t, stage, lambda t, op: self._measure_raise(
+                    'assist probe travel is not qualified for this firmware; use MODE=feed'))
             if not t.referenced or not t.withdrawn or not t.reference_confirmed:
                 return self._refused(stage, t, 'reference compliance and confirmed B withdrawal required')
             if mode == 'feed':
                 charge = t.probe_limit
             else:
-                if not self._buffer_mode(probe_driver) or not getattr(probe_driver, 'requires_buffer_assist', False):
+                if not self._buffer_mode(probe_driver) or not assist_required_while_loading(probe_driver):
                     return self._refused(stage,t,'ACE 2 buffer-mode support required')
                 # QUALIFY_ASSIST_ARRIVAL is accepted and ignored (operator 2026-09-22): the assisted
                 # probe is part of a supervised trial already; no token or exemption gates it.
@@ -151,7 +155,7 @@ class MeasureMixin:
         refuse = lambda why: QualifyOutcome(False, 'measure_begin', why, 'measure', None, self._state_name())
         if not confirm:
             return refuse('CONFIRM=1 attests B withdrawn and operator supervision')
-        if self.current_trial() or self._head_for_op:
+        if self.current_trial() or self.operation_manager.has_workflows():
             return refuse('trial or operation already holds resources')
         if reference_limit is None:
             reference_limit = self.config.feed_to_sensor_mm
@@ -175,18 +179,22 @@ class MeasureMixin:
                 return refuse('both sources must be wired to the same head')
             d = Destination(head, uid, sid)
             driver = self.units[uid]
+            if not measures_travel(driver):
+                # Withdrawal credit IS measured travel; without it there is nothing to bound B's
+                # withdrawal by (docs/design/2026-09-28-unit-contract.md). Refuse before any motion.
+                return refuse('unit %s cannot measure travel; the measurement needs measured travel '
+                              'from both sources' % uid)
             snap = driver.snapshot()
             if not snap.connected or self.stop_pending.get(uid):
                 return refuse('unit %s disconnected or unresolved stop' % uid)
-            obligation = getattr(driver, 'has_stop_obligation', None)
-            if obligation and obligation():
+            if driver.stop_obligations():
                 return refuse('unit %s has a driver stop obligation' % uid)
             why = slot_presence_refusal(uid, sid, snap.slots)
             if why:
                 return refuse(why)
             if any(not s.known_idle for s in snap.slots):
                 return refuse('unit %s has non-idle or unknown motion' % uid)
-            speed = getattr(getattr(driver, 'config', None), 'feed_speed', None)
+            speed = default_speed(driver)
             if speed is None:
                 return refuse('the unit reports no feed speed')
             ident = self.identities.get(identity_key(d))
@@ -210,7 +218,7 @@ class MeasureMixin:
                          reference_limit=reference_limit, probe_limit=probe_limit, granularity=granularity, margin=margin)
         t.routing_revision = getattr(self, 'configuration_revision', 0)
         t.printer_session = self.printer.snapshot().session
-        if not self.reservations.acquire(keys, t.op):
+        if self.operation_manager.open_trial(t.op, head, "measurement-trial", keys) is None:
             return refuse('measurement resources busy (both sources reserved atomically)')
         self._trial = t
         self.loaded.mark_unknown(head)
@@ -224,7 +232,7 @@ class MeasureMixin:
             t.state = 'measure_ready'
             t.note = 'B withdrawal attested; fresh A inlet edge still required; no filament moved'
             return
-        quiet = self._quiet_sensor(t.head, op)
+        quiet = self.operation_manager.handle(op).quiet_sensor(t.head)
         if quiet:
             raise _Halt(quiet, False)
         try:
@@ -285,7 +293,7 @@ class MeasureMixin:
                 t.state = 'cleaned'
                 t.note = 'candidate only; no configuration or head-state writes; resolve/recover assesses filament'
         finally:
-            note = self._restore_quieted(op)
+            note = self.operation_manager.restore_quieted(op)
             if note:
                 raise _Halt('sensor restore failed: ' + note, False)
 
@@ -301,7 +309,7 @@ class MeasureMixin:
         d = t.sources[index]
         unit = self.units[d.unit]
         sub = op + ':source%d' % index
-        self._track_slot(op, d.unit, d.slot)
+        self.operation_manager.handle(op).track_slot(d.unit, d.slot)
         why = self.revalidate(t, op, False)
         if why:
             raise _Halt(why, False)
@@ -335,18 +343,19 @@ class MeasureMixin:
                     raise _Halt('A move refused: ' + reply.reason, False)
                 self._settle(w)
                 ok = w.result == 'event' and w.event.kind == EventKind.MOTION_DONE
-                self.last_motion_reason = w.event.kind if w.event else str(w.result)
+                motion_reason = w.event.kind if w.event else str(w.result)
             finally:
                 w.cancel()
         else:
-            ok = self._motion(unit, d.slot, sub, issue, self.config.retract_timeout_s)
+            motion = self._motion(unit, d.slot, sub, issue, self.config.retract_timeout_s)
+            ok, motion_reason = motion.ok, motion.reason
         if not ok:
             if self._nothing_submitted(issued) and entry in t.attempted:
                 if kind == 'b_withdraw':
                     self._measure_credit(t, mm)
                     t.probe_debit_commanded -= mm
                 t.drop(entry)
-            raise _Halt('bounded source motion failed: ' + str(self.last_motion_reason), True)
+            raise _Halt('bounded source motion failed: ' + str(motion_reason), True)
         if not self._confirmed_stop(unit, d.slot, sub + ':stop'):
             raise _Halt('source stop unconfirmed', True)
         t.settle(entry)
@@ -355,12 +364,12 @@ class MeasureMixin:
             raise _Halt(why, True)
         self._measure_telemetry(entry, unit, d.slot)
         if kind == 'b_withdraw':
-            record = self._measure_validate_telemetry(t, entry, unit, d.slot, forward=False)
-            observed = abs(record['decoder_mm'])
+            travel = self._measure_validate_telemetry(t, entry, unit, d.slot, forward=False)
+            observed = abs(travel)
             charge = max(mm, observed + 3)
             self._measure_credit(t, -(charge - mm))
             entry['withdrawal_debit_mm'] = charge
-            t.probe_reverse_observed.append({'op_id': sub, 'decoder_mm': record['decoder_mm'],
+            t.probe_reverse_observed.append({'op_id': sub, 'decoder_mm': travel,
                                              'charged_mm': charge, 'commanded_mm': mm})
             if self._measure_credit(t) < 0:
                 raise _Halt('observed reverse exceeds remaining probe withdrawal allowance; no corrective move', True)
@@ -373,87 +382,28 @@ class MeasureMixin:
             t.probe_credit_remaining = value
         return value
 
-    @staticmethod
-    def _measure_telemetry(entry, unit, slot):
-        report = getattr(unit, 'slot_report', None)
-        if report:
-            try:
-                row = report()[slot]
-                entry['telemetry_slot'] = row.get('index')
-                entry['telemetry'] = copy.deepcopy(row.get('telemetry'))
-            except (IndexError, KeyError, TypeError, AttributeError):
-                entry['telemetry'] = None
+    def _measure_telemetry(self, entry, unit, slot):
+        """Attach the unit's observation of move `entry['id']` (plain data, for the worksheet)."""
+        entry['telemetry_slot'] = slot
+        entry['telemetry'] = self._observation_record(
+            self._observation(unit.unit_id, unit.snapshot().session, entry['id']))
 
     def _measure_telemetry_before(self, t, entry, unit, slot):
+        """Kept for the callers' shape: an observation is correlated by its own operation, so nothing
+        has to be remembered before the move any more."""
         entry['telemetry_requested_after'] = self.clock.now()
-        entry['telemetry_previous_generation'] = t.telemetry_generations.get((unit.unit_id, slot), -1)
-        report = getattr(unit, 'slot_report', None)
-        if report:
-            try:
-                # The driver generation is unit-global, not per-slot; a new B feed
-                # must also be newer than A's most recently captured generation.
-                for row in report():
-                    generation = row.get('telemetry', {}).get('generation')
-                    if isinstance(generation, int) and not isinstance(generation, bool):
-                        entry['telemetry_previous_generation'] = max(entry['telemetry_previous_generation'], generation)
-            except (IndexError, KeyError, TypeError, AttributeError):
-                pass
 
     def _measure_validate_telemetry(self, t, entry, unit, slot, forward, assist=False):
-        record = entry.get('telemetry')
-        def invalid(why):
+        """The measured travel of move `entry['id']`, or a halt. The unit vouches for the reading's
+        integrity; the measurement adds its own bounds: the direction, and PROBE_LIMIT on an assist."""
+        travel, why, _observation = self._measured_travel(unit.unit_id, unit.snapshot().session, entry['id'])
+        if why:
             raise _Halt('invalid probe telemetry: ' + why, True)
-        if not isinstance(record, dict):
-            invalid('missing per-move observation')
-        identity = getattr(getattr(unit, 'identity', None), 'uid', None)
-        if (entry.get('telemetry_slot') != slot or record.get('unit') != unit.unit_id
-                or record.get('session') != unit.snapshot().session or record.get('op_id') != entry['id']
-                or identity is None or record.get('identity') != list(identity)):
-            invalid('slot/unit/operation/session/identity attribution mismatch')
-        generation = record.get('generation')
-        if (not isinstance(generation, int) or isinstance(generation, bool)
-                or generation <= entry['telemetry_previous_generation']):
-            invalid('stale or reused generation')
-        if (record.get('valid') is not True or record.get('stale') is not False
-                or record.get('attribution_failed') or record.get('padded')
-                or record.get('completion') not in (EventKind.MOTION_DONE, EventKind.MOTION_STOPPED)
-                or record.get('kind') != ('assisting' if assist else ('feeding' if forward else 'rollback'))
-                or record.get('direction') != ('feed' if forward else 'rollback')
-                or isinstance(record.get('requested_mm'), bool)
-                or record.get('requested_mm') != (None if assist else entry['mm'])):
-            invalid('not a valid, attributable completed bounded directional move')
-        fields = ('decoder_mm', 'motor_length_mm', 'motor_steps', 'start_written_at',
-                  'read_requested_at', 'received_at')
-        if any(isinstance(record.get(k), bool) or not isinstance(record.get(k), (int, float))
-               or not math.isfinite(record[k]) for k in fields):
-            invalid('nonfinite or missing siblings/timestamps')
-        if record.get('start_handle') is None:
-            invalid('write handle unavailable')
-        if not (entry['telemetry_requested_after'] <= record['start_written_at']
-                <= record['read_requested_at'] <= record['received_at'] <= self.clock.now()):
-            invalid('write/read attribution not ordered within this move')
-        flags = record.get('fields_valid')
-        if not isinstance(flags, dict) or any(flags.get(k) is not True for k in ('steps', 'length', 'decoder')):
-            invalid('wire siblings not all valid')
-        # Operator rule: any movement counts; this envelope only rejects garbage (torn) reads.
-        envelope = ((record['read_requested_at'] - record['start_written_at']) * 100 + 50 if assist
-                    else entry['mm'] * 2 + 50)
-        if (abs(record['decoder_mm']) > envelope or abs(record['motor_length_mm']) > envelope
-                or abs(record['motor_steps']) > envelope * 12.34855 + 6):
-            invalid('outside commanded envelope')
-        # ACE 2 V1.1.31 reports motor length and steps as unsigned
-        # magnitudes in both directions.  Only the filament decoder carries
-        # the rollback sign (for example: length 4, steps 51, decoder -3).
-        # Use that signed observation for direction while still rejecting
-        # malformed negative motor magnitudes.
-        if (record['motor_length_mm'] < 0 or record['motor_steps'] < 0
-                or (forward and record['decoder_mm'] < 0)
-                or (not forward and record['decoder_mm'] > 0)):
-            invalid('wrong encoder direction')
-        if assist and abs(record['decoder_mm']) > t.probe_limit:
-            invalid('assist exceeded post-stop PROBE_LIMIT observation cap')
-        t.telemetry_generations[(unit.unit_id, slot)] = generation
-        return record
+        if (forward and travel < 0) or (not forward and travel > 0):
+            raise _Halt('invalid probe telemetry: wrong encoder direction', True)
+        if assist and abs(travel) > t.probe_limit:
+            raise _Halt('invalid probe telemetry: assist exceeded post-stop PROBE_LIMIT observation cap', True)
+        return travel
 
     def _measure_assist_event(self, event):
         watch = getattr(self, '_measure_assist_watch', None)
@@ -476,13 +426,20 @@ class MeasureMixin:
         watch['stopped'] = True
         watch['stop_reason'] = reason
         watch['stop_requested_at'] = self.clock.now()
-        watch['owner']['edge_stop'] = True
+        watch['owner'].edge_stop_issued = True
         try:
-            result = watch['unit'].stop(watch['slot'], watch['sub'] + ':immediate-stop')
-            if not result.ok:
-                self.stop_pending[watch['unit'].unit_id] = True
+            watch['unit'].cancel_pending(watch['owner'].owner_id)
+            ticket = self.motion_executor.begin_stop(
+                watch['unit'], watch['slot'], watch['sub'] + ':immediate-stop',
+                timeout_s=self.config.stop_confirm_s)
+            self._edge_stops = getattr(self, '_edge_stops', {})
+            self._edge_stops[watch['owner'].owner_id] = ticket
+            if not ticket.accepted:
+                self._mark_stop_pending(watch['unit'].unit_id, watch['owner'].owner_id,
+                                        watch['slot'])
         except Exception:
-            self.stop_pending[watch['unit'].unit_id] = True
+            self._mark_stop_pending(watch['unit'].unit_id, watch['owner'].owner_id,
+                                    watch['slot'])
 
     def _measure_assist(self, t, op):
         d = t.sources[1]
@@ -494,10 +451,12 @@ class MeasureMixin:
         if t.head in self.buffer_owners:
             raise _Halt('assist owner already exists', False)
         snap, ps = unit.snapshot(), self.printer.snapshot()
-        owner = dict(id=op+':assist', head=d.head, unit=d.unit, slot=d.slot, session=snap.session,
-                     state='starting', reason='', destination=d, qualification=True, parent=op,
-                     mode='buffer', direction='feed', regulation='buffer; no physical distance bound')
-        sub = owner['id'] + ':start'
+        owner = self.buffer_owners.create(
+            owner_id=self._op('buffer'), head=d.head, unit=d.unit, slot=d.slot,
+            session=snap.session, state='starting', reason='', destination=d,
+            qualification=True, abort_scope=op, mode='buffer', direction='feed',
+            regulation='buffer; no physical distance bound')
+        sub = owner.owner_id + ':start'
         t.assist_observation = {'op_id':sub, 'outcome':'indeterminate', 'acknowledged':False,
                                 'host_time_limit_s':t.probe_time_s, 'confirmed_off':False,
                                 'stop_reason':'not attempted'}
@@ -506,8 +465,7 @@ class MeasureMixin:
         entry['host_time_limit_s'] = t.probe_time_s
         self._measure_telemetry_before(t, entry, unit, d.slot)
         t.assist_time_used_s += t.probe_time_s
-        self.buffer_owners[d.head] = owner
-        self._track_slot(op, d.unit, d.slot)
+        self.operation_manager.handle(op).track_slot(d.unit, d.slot)
         start = self.clock.now()
         watch = dict(unit=unit, slot=d.slot, head=d.head, owner=owner, sub=sub,
                      unit_session=snap.session, printer_session=ps.session, printer_seq=ps.seq,
@@ -546,12 +504,12 @@ class MeasureMixin:
                    or self._unit_stop_refusal(*(source.unit for source in t.sources)))
             if watch['stopped'] or watch['arrival'] or why:
                 raise _Halt('assist not submitted after stop/guard change: '+str(why or watch['stop_reason']),False)
-            reply = unit.assist(d.slot, True, sub)
+            reply = unit.assist(d.slot, True, sub, purpose=AssistUse.UNLOADED_PROBE)
             if not reply.ok:
                 watch['failure'] = 'assist rejected: ' + reply.reason
             if waiter.result == 'event' and waiter.event.kind == EventKind.ASSIST_READY:
                 acknowledged = True
-                owner['state'] = 'enabled'
+                owner.state = 'enabled'
             while not watch['stopped'] and not watch['failure']:
                 why = (self._aborting(op) or self._measure_live_guard(t)
                        or self._unit_stop_refusal(*(source.unit for source in t.sources)))
@@ -563,7 +521,7 @@ class MeasureMixin:
                         watch['failure'] = str(waiter.event.data.get('reason', 'assist fault'))
                         break
                     acknowledged = True
-                    owner['state'] = 'enabled'
+                    owner.state = 'enabled'
                 if self.clock.now() >= start+t.probe_time_s:
                     deadline()
                     break
@@ -600,28 +558,24 @@ class MeasureMixin:
         t.assist_observation['outcome'] = 'inlet_arrival' if arrived else 'no_inlet_arrival'
         if not acknowledged:
             raise _Halt('assist start acknowledgement unavailable; diagnostic observation only, zero credit',False)
-        record = self._measure_validate_telemetry(t, entry,unit,d.slot,forward=True,assist=True)
-        credit = math.floor(max(0,record['decoder_mm']-3))
+        travel = self._measure_validate_telemetry(t, entry,unit,d.slot,forward=True,assist=True)
+        credit = math.floor(max(0,travel-3))
         if credit<=0:
             raise _Halt('probe source not advancing at the ACE; obstruction location not established',False)
         t.probe_credit_initial = credit               # valid, attributed decoder telemetry IS the evidence
         t.probe_credit_remaining = credit
         t.assist_observation['withdrawal_policy'] = 'attributed telemetry'
-        t.probe_segments.append({'op_id':sub, 'credit_mm':credit, 'telemetry':copy.deepcopy(record)})
+        t.probe_segments.append({'op_id':sub, 'credit_mm':credit, 'telemetry':copy.deepcopy(entry.get('telemetry'))})
         return arrived
 
     def _measure_edge(self, t, op, index, kind):
-        # A shallow coordinator view supplies private bounded feed settings without mutating the
-        # live coordinator/config while its waits yield to reactor callbacks.
         why = self.revalidate(t, op, False)
         if why:
             raise _Halt(why, False)
-        view = copy.copy(self)
         envelope = t.reference_limit if index == 0 else t.probe_limit
-        view.config = replace(self.config, feed_to_sensor_mm=envelope,
-                              feed_retry_mm=min(self.config.feed_retry_mm, envelope // 2))
+        tail = min(self.config.feed_retry_mm, envelope // 2)
         d = t.sources[index]
-        self._track_slot(op, d.unit, d.slot)
+        self.operation_manager.handle(op).track_slot(d.unit, d.slot)
         def done(entry):
             why = (self._aborting(op) or self._measure_live_guard(t)
                    or self._unit_stop_refusal(*(source.unit for source in t.sources)))
@@ -630,13 +584,14 @@ class MeasureMixin:
             t.settle(entry)
             self._measure_telemetry(entry, self.units[d.unit], d.slot)
             if index == 1:
-                record = self._measure_validate_telemetry(t, entry, self.units[d.unit], d.slot, forward=True)
-                credit = math.floor(max(0, record['decoder_mm'] - 3))
-                if credit <= 0 or record.get('classification') != 'motion_observed':
+                travel = self._measure_validate_telemetry(t, entry, self.units[d.unit], d.slot, forward=True)
+                credit = math.floor(max(0, travel - 3))
+                if credit <= 0:
                     raise _Halt('probe source not advancing at the ACE; obstruction/location not established', True)
                 t.probe_credit_initial += credit
                 t.probe_credit_remaining += credit
-                t.probe_segments.append({'op_id': entry['id'], 'credit_mm': credit, 'telemetry': copy.deepcopy(record)})
+                t.probe_segments.append({'op_id': entry['id'], 'credit_mm': credit,
+                                         'telemetry': copy.deepcopy(entry.get('telemetry'))})
         def attempt(sub, mm):
             why = (self._aborting(op) or self._measure_live_guard(t)
                    or self._unit_stop_refusal(*(source.unit for source in t.sources)))
@@ -646,15 +601,15 @@ class MeasureMixin:
             if index == 1:
                 self._measure_telemetry_before(t, entry, self.units[d.unit], d.slot)
             return entry
-        r = edge_feed(view, d, op, on_attempt=attempt,
-                      on_done=done, on_rejected=t.drop)
-        self.edge_feed_status = view.edge_feed_status
+        r = self._edge_feed(d, op, on_attempt=attempt, on_done=done,
+                            on_rejected=t.drop, total_override=envelope,
+                            tail_override=tail)
         why = self._measure_live_guard(t)
         if why:
             raise _Halt(why, True)
         if r.ok:
             return True
-        if r.reason == 'edge feed ended before the inlet sensor saw filament; distance budget exhausted':
+        if r.classes == {OutcomeClass.NO_ARRIVAL}:    # typed (track 1, I3): the envelope ended, no arrival
             return False
         raise _Halt(r.reason, True)
 
@@ -673,7 +628,7 @@ class MeasureMixin:
                           and e.kind in (EventKind.MOTION_DONE, EventKind.MOTION_FAULT)),
                       self.config.retract_timeout_s, op)
         entry = t.attempt(sub, 'ace', t.reference_limit, 'a_reference')
-        self._track_slot(op, d.unit, d.slot)
+        self.operation_manager.handle(op).track_slot(d.unit, d.slot)
         try:
             r = u.retract(d.slot, t.reference_limit, self.config.retract_timeout_s, sub)
             if not r.ok:
@@ -734,7 +689,7 @@ class MeasureMixin:
             ident = self.identities.get(identity_key(d))
             if ident is None or (ident.material, ident.nozzle_temp) != (f[2], f[3]):
                 return 'source filament identity changed during measurement'
-            speed = getattr(getattr(u, 'config', None), 'feed_speed', None)
+            speed = default_speed(u)
             if speed != f[4]:
                 return 'source feed speed changed during measurement'
         ps = self.printer.snapshot()
@@ -750,17 +705,10 @@ class MeasureMixin:
             return 'inlet qualification lost during measurement'
         return ''
 
-    def _settle(self, waiter):
-        t = self.current_trial()
-        # Safety-stop and recovery waits are exempt: invalid source state must never prevent stop.
-        if not isinstance(t, MeasureTrial) or not t.owns(waiter.op_id) or 'stop' in waiter.op_id:
-            return super()._settle(waiter)
-        while waiter.result is None:
-            if self._aborting(waiter.op_id) or self._measure_live_guard(t):
-                waiter.cancel()
-                break
-            self.config.pump()
-        return waiter
+    def _stage_guard(self, trial):
+        if not isinstance(trial, MeasureTrial):
+            return super()._stage_guard(trial)
+        return lambda: self._measure_live_guard(trial)
 
     def _move_guard(self, t):
         if not isinstance(t, MeasureTrial):
@@ -785,7 +733,7 @@ class MeasureMixin:
                 return why
             d, f = t.sources[i], t.source_freeze[i]
             driver = self.units[d.unit]
-            speed = getattr(getattr(driver, 'config', None), 'feed_speed', None)
+            speed = default_speed(driver)
             if speed != f[4]:
                 return 'feed speed changed'
         why = self._unit_stop_refusal(*(d.unit for d in t.sources))
@@ -801,16 +749,30 @@ class MeasureMixin:
         if not isinstance(t, MeasureTrial):
             return super()._ace_stop(t, op, notes)
         # Send BOTH emergency stops before yielding for either source's confirmation.
+        pending = []
         for i, d in enumerate(t.sources):
             u = self.units.get(d.unit)
-            self._track_slot(op, d.unit, d.slot)
-            if u is not None:
-                try:
-                    u.stop(d.slot, op + ':immediate:%d' % i)
-                except Exception:
-                    self.stop_pending[d.unit] = True
-        for i in range(2):
-            super()._ace_stop(self._measure_source_trial(t, i), op + ':source%d' % i, notes)
+            operation = self.operation_manager.handle(op)
+            if operation is not None:
+                operation.track_slot(d.unit, d.slot)
+            if u is None or not u.snapshot().connected:
+                self._mark_stop_pending(d.unit, op, d.slot)
+                self.operation_manager.add_unresolved(op, d.unit)
+                notes.append("unit %s is disconnected, so its stop is unconfirmed (run OPENACE_RECOVER)" % d.unit)
+                continue
+            pending.append((d, u, self.motion_executor.begin_stop(
+                u, d.slot, op + ':immediate:%d' % i,
+                timeout_s=self.config.stop_confirm_s)))
+        for d, unit, ticket in pending:
+            result = self.motion_executor.finish_stop(
+                ticket, timeout_s=self.config.stop_confirm_s)
+            if not result.confirmed:
+                self._mark_stop_pending(d.unit, op, d.slot)
+                self.operation_manager.add_unresolved(op, d.unit)
+                notes.append("could not confirm %s stopped (run OPENACE_RECOVER)" % d.unit)
+            elif self.stop_pending.get(d.unit):
+                self.operation_manager.add_unresolved(op, d.unit)
+                notes.append("an earlier stop on %s is still unconfirmed (run OPENACE_RECOVER)" % d.unit)
 
     def _trial_motion_uncertain(self, t):
         why = super()._trial_motion_uncertain(t)
@@ -850,9 +812,14 @@ class MeasureMixin:
     def _measure_escape(self, t, abort):
         stage = 'abort' if abort else 'stop'
         op = t.next_op(stage)
+        operation = self.operation_manager.open_stage(
+            op, t.head, "measurement-%s" % stage, t.op)
         notes = self._escape(t, op, True)
+        operation.finish_supervised('; '.join(notes))
         t.state = 'aborted' if abort else 'stopped'
         t.candidate = None
+        t.probe_credit_initial = 0
+        t.probe_credit_remaining = 0
         t.note = 'measurement %s; reservations held until recovery%s' % (t.state, '; '.join(notes))
         return QualifyOutcome(not notes, stage, t.note, op, t.id, t.state)
 
@@ -874,7 +841,7 @@ class MeasureMixin:
             low, high = self._measure_bracket(t)
             valid = (t.state not in ('stopped', 'aborted') and not t.uncertain
                      and not any(self.stop_pending.get(d.unit) or
-                                 getattr(self.units[d.unit], 'stop_obligations', lambda: ())()
+                                 self.units[d.unit].stop_obligations()
                                  for d in t.sources))
             midpoint = (low + high) // 2 if valid and low is not None and high is not None and high - low > t.granularity else None
             out.update(mode='measure', probe_unit=t.sources[1].unit, probe_slot=t.sources[1].slot,

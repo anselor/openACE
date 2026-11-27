@@ -3,6 +3,7 @@ import enum
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, Optional
 
+from ..domain.identity import FilamentIdentity
 from .topology import Destination
 
 
@@ -14,25 +15,14 @@ class Evidence(enum.Enum):
     BOTH = "both"
     LENGTH_ONLY = "length_only"      # sensorless head: calibrated length strategy completed
     USER_CONFIRMED = "user_confirmed" # sensorless head confirmed by the user in this session
+    # Track 1 I6/I7: an `unknown` that keeps the source it came from as history, because fresh head
+    # evidence failed that source's continuity -- the inlet read clear or unreadable at the commit of a
+    # load, or a verified load's inlet reads clear/unreadable at recovery. Never verified, and never
+    # upgraded by a presence that returns later (N1): only the operator settles it.
+    CONTINUITY_UNESTABLISHED = "continuity_unestablished"
 
 
 VERIFIED = (Evidence.ACE_ONLY, Evidence.TOOLHEAD_SENSOR, Evidence.BOTH, Evidence.LENGTH_ONLY, Evidence.USER_CONFIRMED)
-
-
-@dataclass(frozen=True)
-class FilamentIdentity:
-    material: str = ""
-    color: str = ""                  # "#RRGGBB"
-    nozzle_temp: int = 0
-    bed_temp: int = 0
-    name: str = ""
-    spool_id: Optional[int] = None
-    weight: Optional[int] = None
-    source: str = "user"             # "user" | "rfid"
-
-    def __post_init__(self) -> None:
-        if self.source not in ("user", "rfid"):
-            raise ValueError("FilamentIdentity.source must be 'user' or 'rfid'")
 
 
 @dataclass(frozen=True)
@@ -72,6 +62,14 @@ class LoadedRegistry:
     def __init__(self, head_ids: Iterable[str]) -> None:
         self._loads = {h: HeadLoad.unknown() for h in head_ids}  # type: Dict[str, HeadLoad]
         self.on_change = None  # type: Optional[Callable[..., None]]
+        # Heads whose `unknown` is a deliberate statement -- a change was cut short, or the operator said
+        # FORGET -- as opposed to a head nobody has recorded yet. Only these unknowns are saved, so after
+        # a restart a head with no saved entry is known to be merely unrecorded (Codex review 2026-09-24:
+        # settling from the sensor must never erase deliberate uncertainty).
+        self._held = set()
+        # The last record worth keeping on disk, per head. A plain unknown (a disconnect, a shutdown) is
+        # about the SESSION, so an unrelated write keeps saving this instead (Codex review 2026-09-24).
+        self._durable = {}  # type: Dict[str, HeadLoad]
 
     def get(self, head: str) -> HeadLoad:
         return self._loads[head]
@@ -81,6 +79,27 @@ class LoadedRegistry:
             raise KeyError("unknown head %s" % head)
         self._replace(head, load)
 
+    def hold_unknown(self, head: str) -> None:
+        """Mark the head's current unknown as deliberate, so it is saved and survives a restart."""
+        if self._loads[head].state == "unknown":
+            self._held.add(head)
+            self._durable.pop(head, None)
+
+    def is_held_unknown(self, head: str) -> bool:
+        return head in self._held and self._loads[head].state == "unknown"
+
+    def persistable(self) -> Dict[str, HeadLoad]:
+        """What belongs on disk: each head's current record, except that an unknown nobody declared is
+        a loss of visibility, not a fact -- the last durable record stands in for it, and a head that
+        never had one is left out, which is how a restart knows it was never recorded."""
+        out = {}
+        for h, l in self._loads.items():
+            if l.state != "unknown" or h in self._held:
+                out[h] = l
+            elif h in self._durable:
+                out[h] = self._durable[h]
+        return out
+
     def mark_unknown(self, head: str, interrupted: bool = False):
         """`interrupted=True` says a filament CHANGE was cut short (or is about to start): the
         filament may move, so the owner persists the unknown; a plain
@@ -88,6 +107,14 @@ class LoadedRegistry:
         last verified fact. Returns the owner's answer: False when the persist was attempted and
         failed, so a caller about to move filament can refuse."""
         return self._replace(head, HeadLoad.unknown(), interrupted=interrupted)
+
+    def mark_continuity_unestablished(self, head: str, destination: Optional[Destination],
+                                      identity: Optional[FilamentIdentity]):
+        """`continuity_unestablished(source)`: the head is unknown, held on purpose (saved, never settled
+        from the sensor), with `destination` kept as the historical source. Returns the owner's answer,
+        as `mark_unknown` does."""
+        load = HeadLoad("unknown", destination, identity, Evidence.CONTINUITY_UNESTABLISHED)
+        return self._replace(head, load, interrupted=True)
 
     def mark_unit_unknown(self, unit_id: str) -> None:
         for head, load in list(self._loads.items()):
@@ -106,6 +133,12 @@ class LoadedRegistry:
     def _replace(self, head: str, load: HeadLoad, interrupted: bool = False):
         changed = self._loads.get(head) != load
         self._loads[head] = load
+        if load.state != "unknown":
+            self._held.discard(head)
+            self._durable[head] = load
+        elif interrupted:
+            self._held.add(head)
+            self._durable.pop(head, None)
         if (changed or interrupted) and self.on_change is not None:
             return self.on_change(head, load, interrupted)
         return None
@@ -116,6 +149,9 @@ class LoadedRegistry:
                 self._loads[head] = HeadLoad("loaded", load.destination, load.identity, Evidence.PERSISTED)
             elif load.state == "empty" and load.evidence in VERIFIED:
                 self._loads[head] = HeadLoad("empty", None, None, Evidence.PERSISTED)
+            else:
+                continue
+            self._durable[head] = self._loads[head]   # what a later write saves must match the demotion
 
     def all(self) -> Dict[str, HeadLoad]:
         return dict(self._loads)

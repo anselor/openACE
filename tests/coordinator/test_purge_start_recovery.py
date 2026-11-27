@@ -19,4 +19,5 @@ def test_assist_start_exception_still_stops_accepted_assist(buffer):
 
     r['printer'].verify_motion_stopped=lambda:(True,'')
     c.recover('h0')
-    assert c.reservations.holder('printer:motion') is None, (c._held_after_abort,c._unresolved,c._motion_uncertain)
+    assert c.operation_manager.reservations.holder('printer:motion') is None, (
+        c.operation_manager.recovery_obligations(), c.operation_manager.motion_hold_reasons())

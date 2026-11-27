@@ -12,7 +12,7 @@ def test_first_selection_loads_slot_via_sensor(rig):
     assert load.evidence is Evidence.BOTH and load.verified
     assert rig["printer"].snapshot().active_head == "h0"
     assert rig["unit"].snapshot().slots[0].motion == "idle"
-    assert rig["coord"].reservations.held_by(out.op_id) == []
+    assert rig["coord"].operation_manager.reservations.held_by(out.op_id) == []
 
 
 def test_reselecting_same_tool_waits_for_readiness_but_moves_nothing(rig):
@@ -76,7 +76,7 @@ def test_swap_between_units_on_one_head_retracts_from_old_unit(rig2):
     assert rig2["units"]["ace0"].snapshot().slots[2].motion == "idle"
     assert any(c[0] == "retract" and c[1] == 2 for c in rig2["units"]["ace0"].calls)   # old unit retracted
     assert any(c[0] == "feed" and c[1] == 0 for c in rig2["units"]["ace1"].calls)      # new unit fed
-    assert coord.reservations.held_by(out.op_id) == []
+    assert coord.operation_manager.reservations.held_by(out.op_id) == []
 
 
 def test_direct_head_requires_sensor_evidence(rig):
@@ -117,7 +117,7 @@ def test_unknown_head_state_requires_recovery(rig):
 
 def test_reservation_conflict_fails_before_any_action(rig):
     coord = rig["coord"]
-    assert coord.reservations.acquire(["unit:ace0"], "other-op")
+    assert coord.operation_manager.reservations.acquire(["unit:ace0"], "other-op")
     seq_before = rig["unit"].snapshot().seq
     out = coord.select_tool(0)
     assert not out.ok and out.stage == "reserve"
@@ -148,12 +148,12 @@ def test_readiness_band_is_configurable(rig):
     coord = rig["coord"]
     rig["printer"]._temps["h0"] = [208.5, 210.0]            # within a 2 C band, outside 1 C
     t0 = rig["clock"].now()
-    assert coord._heater_ready("h0", 210.0, "probe") is True
+    assert coord.motion_executor.heater_ready("h0", 210.0, "probe", coord.config.heat_timeout_s, coord.config.ready_band_c).ok
     assert rig["clock"].now() == t0                          # already within band: no wait needed
 
     coord.config.ready_band_c = 1.0
     rig["printer"]._temps["h0"] = [208.5, 210.0]
-    assert coord._heater_ready("h0", 210.0, "probe2") is True   # re-heats and converges
+    assert coord.motion_executor.heater_ready("h0", 210.0, "probe2", coord.config.heat_timeout_s, coord.config.ready_band_c).ok   # re-heats and converges
     assert rig["clock"].now() > t0
 
 
@@ -168,7 +168,7 @@ def test_preheat_rules(rig):
     assert not coord.preheat(2, 9999).ok                   # above max_temp -> error
     assert not coord.preheat(2, float("nan")).ok           # non-finite -> error
     assert not coord.preheat(2, 260).ok                    # 50 C from the slot's PLA identity -> error
-    assert coord.reservations.acquire(["head:h1"], "busy")
+    assert coord.operation_manager.reservations.acquire(["head:h1"], "busy")
     out = coord.preheat(3, 215)
     assert out.ok and "skipped" in out.reason              # reserved head: skip, not error
     coord.clear_job()
@@ -237,7 +237,7 @@ def test_heater_ready_fails_when_waiter_cancelled_mid_poll(rig):
         coord.scheduler.cancel_all("external abort")
 
     clock.schedule(clock.now() + 0.5, external_abort)
-    assert coord._heater_ready("h0", 210.0, "probe") is False
+    assert not coord.motion_executor.heater_ready("h0", 210.0, "probe", coord.config.heat_timeout_s, coord.config.ready_band_c).ok
 
 
 def test_heater_ready_corrects_commanded_target_even_when_current_in_band(rig):
@@ -248,7 +248,7 @@ def test_heater_ready_corrects_commanded_target_even_when_current_in_band(rig):
     printer._temps["h0"] = [210.0, 180.0]
     printer._heat_start.pop("h0", None)
     t0 = clock.now()
-    assert coord._heater_ready("h0", 210.0, "probe") is True
+    assert coord.motion_executor.heater_ready("h0", 210.0, "probe", coord.config.heat_timeout_s, coord.config.ready_band_c).ok
     assert clock.now() - t0 < 5.0                     # no timeout: corrected promptly
     cur, tgt = printer.snapshot().temps["h0"]
     assert tgt == 210.0

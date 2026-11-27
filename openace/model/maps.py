@@ -1,7 +1,7 @@
 """Virtual tool maps: the persistent default map and the per-print job map."""
 from typing import Dict, List, Optional
 
-from .topology import Destination, Topology
+from .topology import Destination, Topology, TopologyError
 
 
 class MapError(Exception):
@@ -15,12 +15,18 @@ class DefaultToolMap:
 
     def assign(self, tool: int, d: Destination, topology: Topology) -> None:
         self._check_tool(tool)
-        if not topology.has_destination(d):
-            raise MapError("destination %s is not wired" % d)
-        self._map[tool] = d
+        try:
+            topology.validate_destination(d)
+            proposed = dict(self._map)
+            proposed[tool] = d
+            topology.rebuild_routes(proposed.values())
+        except TopologyError as exc:
+            raise MapError(str(exc))
+        self._map = proposed
 
-    def unassign(self, tool: int) -> None:
+    def unassign(self, tool: int, topology: Topology) -> None:
         self._map.pop(tool, None)
+        topology.rebuild_routes(self._map.values())
 
     def get(self, tool: int) -> Optional[Destination]:
         return self._map.get(tool)
@@ -47,6 +53,7 @@ class DefaultToolMap:
             if tool >= self.max_tools:
                 break
             self._map[tool] = d
+        topology.rebuild_routes(self._map.values())
 
     def _check_tool(self, tool: int) -> None:
         if not 0 <= tool < self.max_tools:

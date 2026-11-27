@@ -66,7 +66,7 @@ def test_cancel_all_during_feed_fails_selection_and_stops_the_unit(rig):
 # (e) unsupported assist: neither device-bounded nor disconnect-survives-stop -> no assist_on call.
 def test_unsupported_assist_capability_never_issues_assist_on(rig):
     coord, unit = rig["coord"], rig["unit"]
-    unit._caps = dataclasses.replace(unit._caps, assist_device_bounded=False, stop_survives_disconnect=False)
+    unit._caps = dataclasses.replace(unit._caps, assist=dataclasses.replace(unit._caps.assist, bounded=False), stop_survives_disconnect=False)
     out = coord.select_tool(0)
     assert out.ok, out.reason
     assert not any(c[0] == "assist_on" for c in unit.calls)
@@ -77,7 +77,7 @@ def test_concurrent_slots_allows_independent_slot_reservations(rig):
     coord, unit = rig["coord"], rig["unit"]
     unit._caps = dataclasses.replace(unit._caps, concurrent_slots=True)
     keys = unit_keys("ace0", 2, unit.capabilities())
-    assert coord.reservations.acquire(keys, "other-op")
+    assert coord.operation_manager.reservations.acquire(keys, "other-op")
     out = coord.select_tool(0)                    # T0 -> h0<-ace0:0, a different slot on the same unit
     assert out.ok, out.reason
 

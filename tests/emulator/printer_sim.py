@@ -142,7 +142,11 @@ class PrinterSim:
 
     def finish_load(self, head: str, purge_mm3: float, op_id: str) -> OpResult:
         self.last_purge_mm3 = purge_mm3
-        return self._action("finish_load", head, op_id)
+        extra = None
+        report = getattr(self, "finish_load_report", None)
+        if report is not None:
+            extra = {"extrusion": dict(report)}
+        return self._action("finish_load", head, op_id, data=extra)
 
     def subscribe(self, callback: Callable[[Event], None]) -> None:
         self._subs.append(callback)

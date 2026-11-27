@@ -5,14 +5,20 @@ from openace.model.topology import Destination
 from tests.coordinator.test_measure_path import assist_ready
 
 
+def live(c):
+    """The primitive runs inside a live operation (track 1, I4: a finished one issues nothing)."""
+    c.operation_manager.ensure('select-live','h0')
+    return c
+
+
 def ready(rig):
     c,p,u=assist_ready(rig)
     c.config.adaptive_probe_mode='feed'   # this module exercises the 50 mm checked-chunk probe
     c.qualify('abort',trial=1);c.recover()
     if not isinstance(c,AdaptiveSwapMixin):
         c.__class__=type('AdaptiveTestCoordinator',(AdaptiveSwapMixin,type(c)),{})
-    c._begin_op('select-test','h0')
-    c.reservations.acquire(['head:h0','printer:motion','unit:ace0'],'select-test')
+    c.operation_manager.ensure('select-test','h0')
+    c.operation_manager.reservations.acquire(['head:h0','printer:motion','unit:ace0'],'select-test')
     d=Destination('h0','ace0',1)
     u.observed_feed={'decoder_mm':50,'motor_length_mm':50,'motor_steps':617}
     return c,p,u,d
@@ -26,7 +32,7 @@ def test_probe_is_one_bounded_telemetry_validated_feed_chunk(rig):
     assert out['arrived'] is False and not out['contact'] and out['travel_mm']==50
     assert u.moves[-1][0:3]==('feed',1,50) and len(u.moves)==len(before)+1
     assert not c.scheduler._waiters
-    assert c.reservations.holder('unit:ace0')=='select-test'
+    assert c.operation_manager.reservations.holder('unit:ace0')=='select-test'
 
 
 def test_probe_fresh_inlet_edge_stops_immediately(rig):
@@ -53,11 +59,13 @@ def test_motor_advance_without_decoder_advance_is_contact_observation(rig,decode
     assert out['reason']=='' and out['travel_mm']==2*decoder and out['contact'] and not out['arrived']
 
 
-@pytest.mark.parametrize('patch',[{'decoder_mm':80883},{'decoder_mm':-5},{'op_id':'old'},
-                                 {'session':999},{'valid':False},{'generation':0},{'start_written_at':None}])
-def test_torn_stale_or_unattributed_probe_never_supplies_progress(rig,patch):
+@pytest.mark.parametrize('observation',[
+    {'status':'rejected','reason':'driver rejected torn or unattributed telemetry'},
+    {'decoder_mm':-5},
+])
+def test_rejected_or_wrong_direction_probe_never_supplies_progress(rig,observation):
     c,p,u,d=ready(rig)
-    u.observed_feed.update(patch)
+    u.observed_feed=observation
     out=c._adaptive_probe(d,'select-test',0,time_s=1)
     assert out['reason'] and out['travel_mm'] is None
     assert not c.buffer_owners
@@ -69,7 +77,7 @@ def test_probe_abort_keeps_original_parent_and_stops(rig):
     out=c._adaptive_probe(d,'select-test',0,time_s=2)
     assert 'abort' in out['reason'] and not c.buffer_owners
     assert out['sub'].startswith('select-test:')
-    assert c._op_slots['select-test']
+    assert c.operation_manager.slots('select-test')
 
 
 def test_consecutive_healthy_probes_each_issue_one_finite_chunk(rig):
@@ -104,7 +112,7 @@ def test_completed_backoff_uses_shared_guarded_idle_stop_confirmation(rig):
         calls.append((unit.unit_id,slot,sub,assist))
         return original(unit,slot,sub,assist=assist)
     c._confirmed_stop=confirmed
-    out=c._adaptive_backoff(d,'select-live',0,50)
+    out=live(c)._adaptive_backoff(d,'select-live',0,50)
     assert out['reason']=='' and out['actual_mm']==50,out
     assert calls==[('ace0',1,'select-live:adaptive:0:backoff:stop',False)]
     assert not c.stop_pending.get('ace0')
@@ -134,7 +142,7 @@ def test_probe_stop_failure_retains_owned_assist_and_reservations(rig):
     u.stop=lambda slot,op:OpResult(True,op)
     out=c._adaptive_probe(d,'select-test',0,time_s=1)
     assert out['reason'] and c.stop_pending['ace0']
-    assert not c.buffer_owners and c.reservations.all()
+    assert not c.buffer_owners and c.operation_manager.reservations.all()
 
 
 def test_reference_backoff_can_start_at_inlet_only_when_explicit(rig):
@@ -167,7 +175,7 @@ def test_backoff_accepts_live_firmware_magnitudes_and_catches_shortfall(rig):
     c,p,u,d=ready(rig)
     u.observed_reverse=[reverse(4,3)]
     before=len(u.moves)
-    out=c._adaptive_backoff(d,'select-live',0,5)
+    out=live(c)._adaptive_backoff(d,'select-live',0,5)
     # 3 of 5 is within the 2 mm counter tolerance: no sub-resolution catch-up (live: ten 2 mm
     # catch-ups on a 5 mm unload pair each needed a stop and one missed its window).
     assert not out['reason'] and out['actual_mm']==3,out
@@ -177,7 +185,7 @@ def test_backoff_accepts_live_firmware_magnitudes_and_catches_shortfall(rig):
 def test_backoff_rejects_positive_decoder_on_reverse(rig):
     c,p,u,d=ready(rig)
     u.observed_reverse={'decoder_mm':3,'motor_length_mm':4,'motor_steps':51}
-    out=c._adaptive_backoff(d,'select-live',0,5)
+    out=live(c)._adaptive_backoff(d,'select-live',0,5)
     assert out['reason']=='wrong telemetry direction',out
 
 
@@ -217,11 +225,13 @@ def test_empty_slot_during_normal_rollback_is_not_park(rig):
     assert out['reason'] and not out['endpoint']
 
 
-@pytest.mark.parametrize('patch', [{'decoder_mm':80883}, {'session':999}, {'valid':False}])
-def test_endpoint_never_overrides_invalid_reverse_telemetry(rig, patch):
+@pytest.mark.parametrize('observation', [
+    {'status':'rejected','reason':'driver rejected invalid telemetry'},
+    {'decoder_mm':5},
+])
+def test_endpoint_never_overrides_invalid_reverse_observation(rig, observation):
     c,p,u,d=ready(rig)
-    u.observed_reverse=dict(decoder_mm=-41,motor_length_mm=148,motor_steps=1828,**{})
-    u.observed_reverse.update(patch)
+    u.observed_reverse=observation
     out=c._adaptive_backoff(d,'select-test',0,150,rollback=True,allow_endpoint=True)
     assert out['reason'] and not out['endpoint']
 
@@ -255,7 +265,7 @@ def test_stop_retry_is_only_for_healthy_completed_idle_move(rig, condition):
     calls=[]
     def failed_stop(*args,**kw):
         calls.append(args[2])
-        c.stop_pending[d.unit]=True
+        c._mark_stop_pending(d.unit)
         return False
     c._confirmed_stop=failed_stop
     if condition=='abort':
@@ -283,7 +293,7 @@ def test_successful_stop_retry_preserves_new_peer_obligation(rig):
     def stop(*args,**kw):
         calls.append(args[2])
         if len(calls)==1:
-            c.stop_pending[d.unit]=True
+            c._mark_stop_pending(d.unit, 'select-test')
             return False
         u.stop_obligations=lambda:(0,)
         return True
@@ -297,7 +307,7 @@ def test_successful_stop_retry_preserves_new_peer_obligation(rig):
 @pytest.mark.parametrize('present', [True, False, None])
 def test_operator_ace_retract_ignores_head_inlet_and_moves_no_printer(rig, present):
     c,p,u,d=ready(rig)
-    c.reservations.release('select-test');c._end_op('select-test')
+    c.operation_manager.reservations.release('select-test');c.operation_manager.resolve('select-test')
     p.set_sensor('h0',present)
     u.observed_reverse=[reverse(50,46),reverse(4,4)]
     before=list(p.calls)
@@ -306,22 +316,22 @@ def test_operator_ace_retract_ignores_head_inlet_and_moves_no_printer(rig, prese
     assert p.calls==before
     assert u.moves[-1][:3]==('retract',1,50)
     assert c.loaded.get('h0').state=='unknown'
-    assert not c.reservations.all()
+    assert not c.operation_manager.reservations.all()
 
 
 def test_operator_retract_slip_stops_and_reports_source(rig):
     c,p,u,d=ready(rig)
-    c.reservations.release('select-test');c._end_op('select-test')
+    c.operation_manager.reservations.release('select-test');c.operation_manager.resolve('select-test')
     u.observed_reverse=dict(decoder_mm=0,motor_length_mm=49,motor_steps=605)
     out=c.ace_retract('ace0',1,50,confirm=True)
-    assert not out['ok'] and 'ace0:1 retract: 2 consecutive no-progress moves; observed 0 / target 50 mm' in out['reason']
+    assert not out['ok'] and 'ace0:1 retract: catch-up budget exhausted; observed 0 / target 50 mm, commanded 50 mm' in out['reason']
     assert c.loaded.get('h0').state=='unknown'
 
 
 @pytest.mark.parametrize('mm,confirm', [(0,True),(3001,True),(1,False),(1.5,True)])   # cap is the unit's max_feed_mm (3000 in the fake)
 def test_operator_retract_requires_bounded_explicit_authorization(rig,mm,confirm):
     c,p,u,d=ready(rig)
-    c.reservations.release('select-test');c._end_op('select-test')
+    c.operation_manager.reservations.release('select-test');c.operation_manager.resolve('select-test')
     before=list(u.calls)
     assert not c.ace_retract('ace0',1,mm,confirm=confirm)['ok']
     assert u.calls==before
@@ -391,7 +401,7 @@ def test_small_correction_carries_shortfall_after_initial_900(rig):
 def test_ace_retract_completed_move_retries_stop_confirmation_not_the_move(rig):
     from openace.interfaces.types import OpResult
     c,p,u,d=ready(rig)
-    c.reservations.release('select-test');c._end_op('select-test')
+    c.operation_manager.reservations.release('select-test');c.operation_manager.resolve('select-test')
     u.observed_reverse=reverse(50,50)
     original=u.stop
     before=len(u.moves)
@@ -407,7 +417,7 @@ def test_ace_retract_completed_move_retries_stop_confirmation_not_the_move(rig):
     assert out['ok'],out   # the retry lives in the shared confirmed stop: two stop commands below, one move
     assert stops==[stops[0],stops[0]+':retry']
     assert [m[:3] for m in u.moves[before:]]==[('retract',1,50)]
-    assert not c.stop_pending.get('ace0') and not c.reservations.all()
+    assert not c.stop_pending.get('ace0') and not c.operation_manager.reservations.all()
 
 
 def reverse(command, observed):
@@ -461,7 +471,7 @@ def test_backoff_accepts_small_encoder_overshoot_on_long_rollback(rig):
     """Live 2026-09-19: 900 mm rollback read motor 896 / decoder -906 and was refused as implausible."""
     c,p,u,d=ready(rig)
     u.observed_reverse=dict(decoder_mm=-906,motor_length_mm=896,motor_steps=11073)
-    out=c._adaptive_backoff(d,'select-live',0,900,rollback=True)
+    out=live(c)._adaptive_backoff(d,'select-live',0,900,rollback=True)
     assert out['reason']=='' and out['actual_mm']==906,out
 
 
@@ -489,3 +499,21 @@ def test_fast_leg_is_skipped_without_a_remembered_route(rig):
     before=len(u.moves)
     assert c._fast_leg(d,'select-test',1,frozen)==(0.0,False,False,'')
     assert len(u.moves)==before
+
+
+def test_plain_load_reserves_the_pull_back_command_inside_the_shared_budget(rig):
+    """Review F7: forward legs (probe and its catch-ups) are charged their actual commands and may not
+    spend the command the contact pull-back needs; that retreat is still issued, inside the budget."""
+    c,p,u,d=ready(rig)
+    c.config.adaptive_attempts=4
+    c.config.load_retries=0
+    seen={'decoder_mm':6,'motor_length_mm':50,'motor_steps':617}
+    none={'decoder_mm':0,'motor_length_mm':50,'motor_steps':617}
+    u.observed_feed=[seen,none,none]
+    u.observed_reverse={'decoder_mm':-6,'motor_length_mm':6,'motor_steps':74}
+    u.calls.clear()
+    reason=c._assist_load(d,'select-test')
+    assert reason
+    motion=[call[0] for call in u.calls if call[0] in ('feed','retract')]
+    assert motion==['feed','feed','feed','retract'],u.calls     # 3 forward + the reserved pull-back
+    assert len(motion)<=c.config.adaptive_attempts

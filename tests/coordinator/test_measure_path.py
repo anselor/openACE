@@ -1,3 +1,5 @@
+from openace.interfaces.types import ASSIST_BUFFER, AssistCaps, SpeedCaps
+from openace.model.topology import Destination
 """Measurement observations never imply filament parking, physical travel or calibration."""
 from types import SimpleNamespace
 import pytest
@@ -8,40 +10,33 @@ def observed_unit(unit, clock):
     """Explicit test observations, not a production estimate from commanded distance.
 
     Defaults describe +10mm free advance and -1mm reverse independently of requests.
-    Tests replace these observations to model slip, short rollback, and bad captures.
+    Tests replace these observations to model slip, short rollback, and bad captures: a dict with
+    `decoder_mm` is the measured travel; one with `status` is the unit's verdict outright.
     """
     import copy
-    unit.supports_motion_telemetry = True
-    unit.identity = SimpleNamespace(uid=(1, 2, 3), key=lambda: 'test-device')
+    unit.declare(measures_travel=True, assist_probe_travel=True)
     unit.observed_feed = {'decoder_mm': 10, 'motor_length_mm': 10, 'motor_steps': 123}
     unit.observed_reverse = {'decoder_mm': -1, 'motor_length_mm': 1, 'motor_steps': 12}
-    unit.telemetry_rows = {}
-    unit.telemetry_generation = 0
-    for method, forward in (('feed', True), ('retract', False)):
-        original = getattr(unit, method)
-        def issue(slot, mm, timeout, op, original=original, forward=forward):
-            result = original(slot, mm, timeout, op)
-            unit.telemetry_generation += 1
-            record = dict(unit=unit.unit_id, session=unit.snapshot().session,
-                          identity=[1, 2, 3], generation=unit.telemetry_generation, op_id=op,
-                          kind='feeding' if forward else 'rollback', direction='feed' if forward else 'rollback',
-                          requested_mm=mm, start_handle=unit.telemetry_generation,
-                          start_written_at=clock.now(), read_requested_at=clock.now(), received_at=clock.now(),
-                          completion='motion_done', stale=False, valid=True, classification='motion_observed',
-                          fields_valid={'steps':True,'length':True,'decoder':True}, padded=False)
-            observation = unit.observed_feed if forward else unit.observed_reverse
-            if isinstance(observation, list):
-                observation = observation.pop(0)
-            record.update(copy.deepcopy(observation))
-            unit.telemetry_rows[slot] = record
-            return result
-        setattr(unit, method, issue)
-    unit.slot_report = lambda: [dict(index=i,telemetry=copy.deepcopy(unit.telemetry_rows.get(i,{}))) for i in range(4)]
+    unit.observed_assist = None
+
+    def script(kind, slot, op, commanded):
+        source = {'feeding': 'observed_feed', 'retracting': 'observed_reverse',
+                  'assisting': 'observed_assist'}.get(kind)
+        observation = getattr(unit, source, None) if source else None
+        if isinstance(observation, list):
+            observation = observation.pop(0)
+        if observation is None:
+            return None
+        observation = copy.deepcopy(observation)
+        if 'status' in observation:
+            return observation
+        return {'travel_mm': float(observation['decoder_mm']), 'detail': observation}
+    unit.travel_script = script
 
 
 def setup(rig):
     c, p, u = rig['coord'], rig['printer'], rig['unit']
-    u.config = SimpleNamespace(feed_speed=50)
+    u.declare(speeds=SpeedCaps(1, 100, 50))
     observed_unit(u, rig["clock"])
     c.loaded.mark_unknown('h0')
     p._active = 'h0'
@@ -89,8 +84,8 @@ def probe_at(c, q, result, u):
 def test_entry_reserves_both_sources_no_reference_or_heat(rig):
     c,p,u=setup(rig); begin(rig)
     assert not c.current_trial().referenced and u.moves==[]
-    assert c.reservations.holder('unit:ace0:slot:1')=='qualify#1'
-    assert c.reservations.holder('printer:motion')=='qualify#1'
+    assert c.operation_manager.reservations.holder('unit:ace0:slot:1')=='qualify#1'
+    assert c.operation_manager.reservations.holder('printer:motion')=='qualify#1'
     assert not any(x[0]=='set_temp' for x in p.calls)
     assert not stage(c,'probe').ok
 
@@ -157,7 +152,7 @@ def test_changes_stop_trial_before_source_move(rig,what):
     out=stage(c,'retract',mm=5)
     assert not out.ok and c.current_trial().state=='stopped'
     assert len(u.moves)==before
-    assert c.reservations.holder('unit:ace0')
+    assert c.operation_manager.reservations.holder('unit:ace0')
 
 
 def test_abort_stops_both_sources_and_recover_closes(rig):
@@ -167,7 +162,7 @@ def test_abort_stops_both_sources_and_recover_closes(rig):
     assert out.ok,out
     assert {v[1] for v in u.calls if v[0]=='stop'}=={0,1}
     c.recover()
-    assert c.current_trial() is None and not c.reservations.all()
+    assert c.current_trial() is None and not c.operation_manager.reservations.all()
 
 
 def test_reference_requires_fresh_clear_edge_not_clear_reading(rig):
@@ -188,10 +183,10 @@ def test_sensor_quiet_restores_after_every_stage(rig):
 
 def test_two_source_atomic_reservation_failure_leaves_other_keys_free(rig):
     c,p,u=setup(rig)
-    c.reservations.acquire(['unit:ace0:slot:1'],'other')
+    c.operation_manager.reservations.acquire(['unit:ace0:slot:1'],'other')
     out=c.measure('measure_begin',unit='ace0',slot=0,probe_unit='ace0',probe_slot=1,
                   confirm=True,probe_limit=20,margin=10)
-    assert not out.ok and c.reservations.all()=={'unit:ace0:slot:1':'other'}
+    assert not out.ok and c.operation_manager.reservations.all()=={'unit:ace0:slot:1':'other'}
 
 
 def test_reference_envelopes_are_independent_of_search_budget(rig):
@@ -220,7 +215,7 @@ def test_peer_identity_change_during_reference_stops_before_reverse(rig):
     out=stage(c,'reference')
     assert not out.ok
     assert not any(m[0]=='retract' for m in u.moves)
-    assert c.current_trial().state=='stopped' and c.reservations.all()
+    assert c.current_trial().state=='stopped' and c.operation_manager.reservations.all()
 
 
 def test_inlet_arrival_during_a_advance_stops_before_bound(rig):
@@ -236,26 +231,26 @@ def test_inlet_arrival_during_a_advance_stops_before_bound(rig):
 def test_second_unit_disconnect_keeps_trial_until_both_recover(rig2):
     rig=rig2
     c,p,u=setup(rig)
-    other=rig['units']['ace1'];other.config=SimpleNamespace(feed_speed=50)
+    other=rig['units']['ace1'];other.declare(speeds=SpeedCaps(1, 100, 50))
     observed_unit(other, rig['clock'])
-    rig['topo'].unwire('h1','ace1');rig['topo'].wire('h0','ace1',[0])
+    rig['default'].assign(4, Destination('h0','ace1',0), rig['topo'])  # T4: ace1:0 now into h0 (a tool IS the route)
     other.link_printer(p,{0:'h0'})
     begin(rig,probe_unit='ace1',probe_slot=0)
     other.disconnect()
     assert not c.qualify('abort',trial=1).ok
     c.recover()
-    assert c.current_trial() is not None and c.reservations.holder('unit:ace0')
+    assert c.current_trial() is not None and c.operation_manager.reservations.holder('unit:ace0')
     other.reconnect()
     c.recover()
-    assert c.current_trial() is None and not c.reservations.all()
+    assert c.current_trial() is None and not c.operation_manager.reservations.all()
 
 
 def test_completed_candidate_b_driver_only_stop_refuses_resolve_and_recovery_release(rig2):
     rig=rig2
     c,p,u=setup(rig)
-    other=rig['units']['ace1'];other.config=SimpleNamespace(feed_speed=50)
+    other=rig['units']['ace1'];other.declare(speeds=SpeedCaps(1, 100, 50))
     observed_unit(other, rig['clock'])
-    rig['topo'].unwire('h1','ace1');rig['topo'].wire('h0','ace1',[0])
+    rig['default'].assign(4, Destination('h0','ace1',0), rig['topo'])  # T4: ace1:0 now into h0 (a tool IS the route)
     other.link_printer(p,{0:'h0'})
     other.filament_reaches_head_at_mm[0]=5
     begin(rig,probe_unit='ace1',probe_slot=0)
@@ -271,14 +266,14 @@ def test_completed_candidate_b_driver_only_stop_refuses_resolve_and_recovery_rel
     assert not c.qualification_status()['bracket_valid']
     out=c.qualify('resolve',trial=1,confirm=True,result='clear')
     assert not out.ok and 'ace1' in out.reason
-    assert c.current_trial() and c.reservations.holder('unit:ace0')
+    assert c.current_trial() and c.operation_manager.reservations.holder('unit:ace0')
     assert c.qualification_status()['candidate'] is None
     c.qualify('abort',trial=1)
     c.recover()
-    assert c.current_trial() and c.reservations.holder('unit:ace1')
+    assert c.current_trial() and c.operation_manager.reservations.holder('unit:ace1')
     pending.clear()
     c.recover()
-    assert c.current_trial() is None and not c.reservations.all()
+    assert c.current_trial() is None and not c.operation_manager.reservations.all()
 
 
 @pytest.mark.parametrize('generic', ['advance','pair','cleanup','begin','clear','unload_begin',
@@ -325,7 +320,7 @@ def test_probe_without_correlated_telemetry_cannot_withdraw_commanded_200(rig):
     c,p,u=setup(rig);begin(rig,probe_limit=200,ace_limit=1000)
     assert stage(c,'reference').ok
     assert stage(c,'retract',mm=1).ok
-    u.slot_report=lambda: [{'index':i,'telemetry':{'valid':True,'decoder_mm':0,'motor_length_mm':199}} for i in range(4)]
+    u.observed_feed={'status':'rejected','reason':'no observation of this move'}
     u.filament_reaches_head_at_mm[1]=10000
     before=len(u.moves)
     out=stage(c,'probe')
@@ -344,8 +339,8 @@ def probe_ready(rig,limit=400):
     return c,p,u
 
 
-@pytest.mark.parametrize('decoder',[0,1,80883])
-def test_live_motor_49_decoder_zero_one_or_torn_halts_before_continuation(rig,decoder):
+@pytest.mark.parametrize('decoder',[0,1])
+def test_live_motor_49_decoder_zero_or_one_halts_before_continuation(rig,decoder):
     c,p,u=probe_ready(rig)
     u.observed_feed={'decoder_mm':decoder,'motor_length_mm':49,'motor_steps':605,
                      'classification':'indeterminate' if decoder==1 else 'motion_observed'}
@@ -354,26 +349,21 @@ def test_live_motor_49_decoder_zero_one_or_torn_halts_before_continuation(rig,de
     assert not out.ok and c.current_trial().state=='stopped'
     assert len(u.moves)==before+1
     assert c.current_trial().probe_credit_remaining==0
-    assert ('probe source not advancing at the ACE' if decoder<2 else 'outside commanded envelope') in out.reason
+    assert 'probe source not advancing at the ACE' in out.reason
     assert not stage(c,'withdraw',mm=200).ok
     assert not stage(c,'probe').ok and not stage(c,'result').ok
     assert c.qualification_status()['allowed_stages']==('stop','abort')
     assert len(u.moves)==before+1
 
 
-@pytest.mark.parametrize('patch', [
-    {'valid':False}, {'stale':True}, {'unit':'ace9'}, {'session':999}, {'identity':[7,8,9]},
-    {'op_id':'old'}, {'generation':1}, {'completion':'motion_fault'}, {'completion':None},
-    {'kind':'assisting'}, {'direction':'rollback'}, {'requested_mm':None}, {'start_handle':None},
-    {'start_written_at':None}, {'read_requested_at':float('nan')}, {'received_at':float('inf')},
-    {'start_written_at':-5}, {'read_requested_at':-5}, {'received_at':1e20},
-    {'fields_valid':{'steps':True,'length':True,'decoder':False}}, {'attribution_failed':True},
-    {'decoder_mm':-30}, {'motor_length_mm':-30}, {'motor_steps':float('nan')}, {'padded':True},
+@pytest.mark.parametrize('observation', [
+    {'status':'rejected','reason':'driver rejected invalid telemetry'},
+    {'decoder_mm':-30},
+    {'status':'measured','travel_mm':float('nan')},
 ])
-def test_correlated_feed_contract_cannot_be_replaced_by_valid_boolean(rig,patch):
+def test_probe_rejects_driver_refusal_wrong_direction_and_nonfinite_travel(rig,observation):
     c,p,u=probe_ready(rig)
-    u.observed_feed=dict(decoder_mm=50,motor_length_mm=50,motor_steps=617,**{})
-    u.observed_feed.update(patch)
+    u.observed_feed=observation
     before=len(u.moves)
     out=stage(c,'probe')
     assert not out.ok and 'invalid probe telemetry' in out.reason
@@ -412,16 +402,19 @@ def test_reverse_observed_overshoot_not_truncated_to_command(rig,decoder):
     assert not stage(c,'withdraw',mm=1).ok
 
 
-@pytest.mark.parametrize('patch',[{'decoder_mm':5},{'valid':False},{'op_id':'old'}, {'generation':1}, {'decoder_mm':80883}])
-def test_bad_reverse_telemetry_stops_with_provisional_debit_held(rig,patch):
+@pytest.mark.parametrize('observation',[
+    {'decoder_mm':5},
+    {'status':'rejected','reason':'driver rejected invalid telemetry'},
+    {'decoder_mm':80883},
+])
+def test_bad_reverse_observation_stops_with_provisional_debit_held(rig,observation):
     c,p,u=probe_ready(rig)
     u.observed_feed={'decoder_mm':50,'motor_length_mm':50,'motor_steps':617}
     assert stage(c,'probe').ok
-    u.observed_reverse=dict(decoder_mm=-10,motor_length_mm=10,motor_steps=123)
-    u.observed_reverse.update(patch)
+    u.observed_reverse=observation
     out=stage(c,'withdraw',mm=10)
     assert not out.ok and c.current_trial().probe_debit_commanded==10
-    assert c.current_trial().state=='stopped' and c.reservations.all()
+    assert c.current_trial().state=='stopped' and c.operation_manager.reservations.all()
 
 
 def test_valid_segment_cannot_launder_later_invalid_segment(rig):
@@ -435,7 +428,7 @@ def test_valid_segment_cannot_launder_later_invalid_segment(rig):
 
 
 def test_unsupported_telemetry_refuses_before_b_feed(rig):
-    c,p,u=probe_ready(rig);u.supports_motion_telemetry=False
+    c,p,u=probe_ready(rig);u.declare(measures_travel=False)
     before=len(u.moves)
     assert not stage(c,'probe').ok and len(u.moves)==before
 
@@ -453,7 +446,7 @@ def test_reverse_submission_exception_keeps_command_debit(rig):
         stage(c,'withdraw',mm=20)
     t=c.current_trial()
     assert t.probe_debit_commanded==20 and t.attempted[-1]['outcome']=='uncertain'
-    assert t.state=='stopped' and c.reservations.all()
+    assert t.state=='stopped' and c.operation_manager.reservations.all()
 
 
 @pytest.mark.parametrize('change',['identity','stop_obligation'])
@@ -477,33 +470,13 @@ def test_peer_changes_during_first_b_stop_blocks_d18_continuation(rig,change):
     assert not out.ok and triggered
     assert len(u.moves)==before+1
     assert c.current_trial().probe_credit_remaining==0
-    assert c.reservations.all()
+    assert c.operation_manager.reservations.all()
 
 
 def assist_ready(rig, telemetry=True, arrival=True):
     c,p,u=probe_ready(rig)
-    u.config.assist_mode='buffer'
-    u.requires_buffer_assist=True
-    original_assist=u.assist
-    original_stop=u.stop
+    u.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True))
     u.observed_assist={'decoder_mm':10,'motor_length_mm':10,'motor_steps':123}
-    def assist(slot,on,op,direction='feed'):
-        if on:
-            u.telemetry_generation+=1
-            now=rig['clock'].now()
-            u.telemetry_rows[slot]=dict(unit=u.unit_id,session=u.snapshot().session,identity=[1,2,3],
-                generation=u.telemetry_generation,op_id=op,kind='assisting',direction=direction,
-                requested_mm=None,start_handle=u.telemetry_generation,start_written_at=now,
-                read_requested_at=now,received_at=now,completion=None,valid=True,stale=False,
-                fields_valid={'steps':True,'length':True,'decoder':True},classification='indeterminate',
-                **u.observed_assist)
-        return original_assist(slot,on,op,direction=direction)
-    def stop(slot,op):
-        record=u.telemetry_rows.get(slot,{})
-        if record.get('kind')=='assisting':
-            record.update(completion='motion_stopped',read_requested_at=rig['clock'].now(),received_at=rig['clock'].now())
-        return original_stop(slot,op)
-    u.assist=assist;u.stop=stop
     return c,p,u
 
 
@@ -573,14 +546,14 @@ def test_assist_stop_failure_retains_ownership_and_reservations(rig):
     u.stop=lambda slot,op: OpResult(True,op)
     out=assist_probe(c,probe_time_s=1)
     assert not out.ok and c.stop_pending['ace0']
-    assert c.buffer_owners and c.reservations.all()
+    assert c.buffer_owners and c.operation_manager.reservations.all()
 
 
 def test_synchronous_inlet_during_assist_submission_is_stopped_without_waiting(rig):
     c,p,u=assist_ready(rig)
     original=u.assist
-    def sync_edge(slot,on,op,direction='feed'):
-        result=original(slot,on,op,direction)
+    def sync_edge(slot,on,op,direction='feed',purpose=None):
+        result=original(slot,on,op,direction,purpose=purpose)
         if on:
             p.set_sensor('h0',True)
         return result
@@ -630,7 +603,7 @@ def test_assist_peer_stop_obligation_during_wait_stops_promptly(rig):
     start=rig['clock'].now()
     out=assist_probe(c,probe_time_s=2)
     assert not out.ok and rig['clock'].now()-start<.4
-    assert c.current_trial().probe_credit_remaining==0 and c.reservations.all()
+    assert c.current_trial().probe_credit_remaining==0 and c.operation_manager.reservations.all()
 
 
 def test_transient_inlet_edge_during_final_sensor_read_cannot_start_after_stop(rig):
@@ -649,7 +622,7 @@ def test_transient_inlet_edge_during_final_sensor_read_cannot_start_after_stop(r
     out=assist_probe(c,probe_time_s=1)
     assert not out.ok and 'not submitted' in out.reason and injected
     assert [v for v in u.calls if v[0]=='assist']==before
-    assert not c.buffer_owners and c.reservations.all()
+    assert not c.buffer_owners and c.operation_manager.reservations.all()
 
 
 def test_peer_obligation_after_confirmed_assist_off_cannot_grant_credit(rig):
@@ -657,25 +630,25 @@ def test_peer_obligation_after_confirmed_assist_off_cannot_grant_credit(rig):
     original=u.stop
     def stop(slot,op):
         reply=original(slot,op)
-        if slot==1 and 'buffer-off' in op:
+        if slot==1 and ('buffer-off' in op or 'immediate-stop' in op):
             u.stop_obligations=lambda:(0,)
         return reply
     u.stop=stop
     out=assist_probe(c,probe_time_s=1)
     assert not out.ok and c.current_trial().probe_credit_remaining==0
-    assert c.current_trial().state=='stopped' and c.reservations.all()
+    assert c.current_trial().state=='stopped' and c.operation_manager.reservations.all()
 
 
 def test_start_exception_cannot_republish_previous_assist_observation(rig):
     c,p,u=assist_ready(rig)
     c.current_trial().assist_observation={'op_id':'old-probe','outcome':'inlet_arrival','confirmed_off':True}
-    def raising(slot,on,op,direction='feed'):
+    def raising(slot,on,op,direction='feed',purpose=None):
         raise RuntimeError('start exception')
     u.assist=raising
     with pytest.raises(RuntimeError):
         assist_probe(c,probe_time_s=1)
     obs=c.current_trial().assist_observation
-    assert obs['op_id']!='old-probe' and obs['op_id'].endswith(':assist:start')
+    assert obs['op_id']!='old-probe' and obs['op_id'].startswith('buffer-') and obs['op_id'].endswith(':start')
     assert obs['outcome']=='indeterminate' and obs['stop_reason']=='exit'
     assert obs['confirmed_off'] is True and 'start exception' in obs['reason']
 
@@ -690,3 +663,12 @@ def test_operator_confirmation_cannot_override_invalid_assist_observation(rig,de
     assert u.calls==before and c.current_trial().probe_credit_remaining==0
 
 
+def test_measurement_refuses_before_motion_when_a_source_cannot_measure_travel(rig):
+    """Codex review of ea354d6: withdrawal credit IS measured travel, so both sources must measure it,
+    and the refusal comes before A is referenced or anything moves."""
+    c,p,u=setup(rig)
+    u.declare(measures_travel=False)
+    out=rig['coord'].measure('measure_begin',unit='ace0',slot=0,probe_unit='ace0',probe_slot=1,confirm=True,
+                             probe_limit=20,margin=10,ace_limit=200)
+    assert not out.ok and 'cannot measure travel' in out.reason
+    assert u.moves==[]
