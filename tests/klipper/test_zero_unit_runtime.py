@@ -375,7 +375,7 @@ def test_public_manual_prime_abort_does_not_credit_steps_or_leave_an_active_oper
     assert len(extrude.calls) == 1 and responses[0]["aborting"]
     assert r.printer.lookup_object("toolhead").waits > waits
     assert not any("primed 25mm" in line for line in r.gcode.responses)
-    assert r.obj.store.loaded.get("h2").state == "unknown"
+    assert r.obj.store.loaded.get("h2").state == "loaded"   # an aborted prime does not erase the hand load
     assert r.obj.operation is None and not r.obj.coordinator.has_aborting_operations()
     assert not any(row.state == "active" for row in r.obj.coordinator.operation_manager.statuses())
     assert r.unit_calls == []

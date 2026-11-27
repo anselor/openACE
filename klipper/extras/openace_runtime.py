@@ -576,6 +576,7 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
                                print_active=lambda: bool(getattr(host, "job_active", False)) and (
                                    host.lifecycle._print_state() == "printing" or getattr(host, "_resuming", False)),
                                job_active=lambda: bool(getattr(host, "job_active", False)),
+                               progress=getattr(host, "_progress_event", None),
                                purge_multiplier=lambda head: _flush_multiplier(host, head),
                                adaptive_config_fingerprint=fingerprint,
                                adaptive_timeout_s=host.config.adaptive_timeout_s,
@@ -588,6 +589,7 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
                                load_attempts=host.config.load_attempts,
                                load_verify_fraction=host.config.load_verify_fraction,
                                unload_attempts=host.config.unload_attempts,
+                               unload_retries=max(0, int(host.config.unload_attempts) - 1),
                                feed_retry_mm=host.config.feed_retry_mm, path_clear_mm=dict(host.path_clear_mm),
                                hub_spring_mm=host.config.hub_spring_mm, preclear_mm=host.config.preclear_mm,
                                retract_mm=host.config.retract_mm,

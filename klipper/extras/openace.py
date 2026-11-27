@@ -6,6 +6,7 @@ function in openace/binding/ or openace/model/; this module translates, register
 import importlib
 import importlib.util
 import logging
+import time
 import weakref
 import re
 from types import SimpleNamespace
@@ -23,6 +24,8 @@ if getattr(core, "__file__", "").replace("\\", "/").endswith("extras/openace.py"
 
 from openace.binding.commands import CORRUPT_STATE, NO_PERSISTENCE, Editor, EditError, resolve_lane_key  # noqa: E402
 from openace.binding.unit_settings import UnitSettingsEditor
+from openace.binding.ui_status import UiPublication, build_ui, source_key
+from openace.binding.progress_status import ID_PATTERN, Progress
 from openace.binding.config_model import ConfigError, build_topology, parse_config, parse_paths, parse_unload_modes   # noqa: E402
 from openace.binding.target import FILAMENT_ROLES, resolve_target                    # noqa: E402
 from openace.binding.refusal import RAISE, UNWIND, UNWIND_UNPROTECTED, decide                  # noqa: E402
@@ -253,6 +256,16 @@ class OpenACE:
         # remaining moves (heat, purge) never run; the wrapper records the interruption and pauses.
         self._start_boundary = None        # {"name", "raw", "job"} while inside a wrapped start macro
         self.resume_transaction = ResumeTransaction(self)
+        # The compact status a screen subscribes to (docs/contracts/wmplus-status-v1). Registered as
+        # its own Klipper object so a subscriber to it never pays for the full `openace` status.
+        self.progress = Progress()
+        self.progress_status = UiPublication(self.progress.content, time.monotonic)
+        self.progress_status.MIN_INTERVAL_S = 0.0     # cheap to build, and phase changes should not lag
+        if self.printer.lookup_object("openace_progress", None) is None:
+            self.printer.add_object("openace_progress", self.progress_status)
+        self.ui_status = UiPublication(self._ui_content, time.monotonic)
+        if self.printer.lookup_object("openace_ui", None) is None:
+            self.printer.add_object("openace_ui", self.ui_status)
         self._interrupted_start = None     # {"macro", "raw", "job", "tool", "reason"} until RESUME replays it
         self.SelectionInterrupted = type("SelectionInterrupted", (self.printer.command_error,),
                                          {"__doc__": "A refused selection inside a vendor start macro"})
@@ -323,7 +336,11 @@ class OpenACE:
 
     def _on_ready(self):
         self._background_stopped = False
+        # Only under the real Klipper host: tests read status immediately after changing state.
+        if type(self.printer).__module__ in ("__main__", "klippy"):
+            self._status_cache_s = self.STATUS_CACHE_S
         self.session_id = int(self.reactor.monotonic())
+        self.progress.session = str(self.session_id)
         self._check_head_extruders_exist()
         sv = self.printer.lookup_object("save_variables", None)
         try:
@@ -1348,7 +1365,25 @@ class OpenACE:
         actions.extend(notes[head] for head in sorted(notes))
         return {"modes": modes, "action": " ".join(actions), "notes": notes}
 
+    # Building the full status costs tens of milliseconds on the printer's controller, and Klipper's
+    # reactor is single-threaded: every status subscriber and every helper that reads openACE status
+    # pays it again (measured 2026-11-27: the reactor was ~100% busy building status while idle, and
+    # ACE replies timed out behind it). One build serves all readers for this long.
+    STATUS_CACHE_S = 0.5
+
     def get_status(self, eventtime):
+        ttl = self.__dict__.get("_status_cache_s", 0.0)
+        if ttl:
+            cached = self.__dict__.get("_status_cache")
+            now = time.monotonic()
+            if cached is not None and now - cached[0] < ttl:
+                return cached[1]
+            status = self._get_status_now()
+            self._status_cache = (time.monotonic(), status)
+            return status
+        return self._get_status_now()
+
+    def _get_status_now(self):
         status = self._build_status()
         status["devices"] = self._device_status()
         status["recovery"] = self.resume_transaction.status()
@@ -1369,6 +1404,73 @@ class OpenACE:
         status["qualification"] = self._qualification_status()
         status["alerts"] = self._alerts()
         return self._json_safe(status)
+
+    def _progress_event(self, event, value):
+        if event == "plan":
+            self.progress.plan(value)
+        elif event == "phase":
+            self.progress.phase(value)
+        elif event == "attempt":
+            self.progress.attempt(*value)
+
+    def _operation_id(self, gcmd):
+        """The caller's ID= (echoed in openace_progress), or None for openACE's own."""
+        try:
+            value = gcmd.get("ID", None)
+        except Exception:
+            value = None
+        if value is None:
+            return None
+        if not ID_PATTERN.match(value):
+            raise gcmd.error("openace: ID must be 1-96 characters of A-Z a-z 0-9 _ -")
+        return value
+
+    def _progress_result(self, ok, error=None):
+        """Close the progress row: what the screen learns the operation's outcome from."""
+        if not self.progress.running():
+            return
+        if ok:
+            self.progress.finish("complete")
+            return
+        paused = getattr(self.coordinator, "paused", None) if self.coordinator is not None else None
+        message = str(error) if error is not None else (paused or {}).get("reason") or self.last_error or ""
+        self.progress.finish("paused" if paused else "failed", message)
+
+    def _ui_content(self):
+        connected, dryers = {}, set()
+        for unit_id, runtime in self.units.items():
+            view = getattr(runtime, "view", None)
+            try:
+                connected[unit_id] = bool(view.snapshot().connected)
+            except Exception:
+                connected[unit_id] = False
+            try:
+                if view.capabilities().dryer:
+                    dryers.add(unit_id)
+            except Exception:
+                pass
+        coordinator = self.coordinator
+        paused = getattr(coordinator, "paused", None) if coordinator is not None else None
+        try:
+            alerts = list(coordinator.assist_alerts()) if coordinator is not None else []
+        except Exception:
+            alerts = []
+        identities = self.identity_view()
+        job_map = self._job_map if self.job_active else None
+        try:
+            job_tools = dict(job_map.assigned()) if job_map is not None else None
+        except Exception:
+            job_tools = None
+        signature = repr((self.store.config_revision, sorted((k, repr(v)) for k, v in identities.items()),
+                          sorted(self.store.unit_names.items()),
+                          repr(list(getattr(self, "unit_candidates", ())))))
+        if signature != self.__dict__.get("_editor_signature"):
+            self._editor_signature = signature
+            self._editor_revision = self.__dict__.get("_editor_revision", 0) + 1
+        return build_ui(self.session_id, self.store.config_revision, self.store, self.operation,
+                        bool(self.job_active), paused, connected, self._publication_presence(),
+                        self._head_sensor_readings(), identities, dryers, alerts,
+                        job_tools=job_tools, editor_revision=self._editor_revision)
 
     def _alerts(self):
         """Top-severity operator alerts (track 1 I9), always a list. Shown whatever print_stats says: a
@@ -2125,8 +2227,18 @@ class OpenACE:
                 if requested > 0:
                     extruder = self.store.topology.heads[destination.head].extruder
                     evidence["intent"]["selection_heaters"] = {extruder: requested}
+        target = resolve(tool, self._job_map, self.store.default_map)
+        op_id = self._operation_id(gcmd)
+        self.progress.begin("select", head=getattr(target, "head", None), source=source_key(target),
+                            tool=tool, op_id=op_id)
         try:
-            return self._select_impl(gcmd, tool, stream, preserve_temperature)
+            ok = self._select_impl(gcmd, tool, stream, preserve_temperature)
+        except Exception as exc:
+            self._progress_result(False, exc)
+            raise
+        else:
+            self._progress_result(bool(ok))
+            return ok
         finally:
             self._selection_pause_evidence = previous
 
@@ -2740,11 +2852,20 @@ class OpenACE:
         outer_pause_boundary = self.resume_transaction.pause_boundary
         self.resume_transaction.pause_boundary = record
         try:
-            native()
+            owns_native = getattr(self.printer_actions, "pause_macro_owns_native", None)
+            vendor_native = (pr is not None and owns_native is not None and owns_native()
+                             and (record is None or record.interruption_state_error is None))
+            if not vendor_native:
+                native()
             if not owns_pause():
                 return False
             if record is None or record.interruption_state_error is None:
-                parked = macro()
+                try:
+                    parked = macro()
+                finally:
+                    # The macro was trusted to pause natively; if it did not, hold the print anyway.
+                    if vendor_native and owns_pause() and not paused_now():
+                        native()
             else:
                 logging.error("openace: reader paused without vendor parking because original pause evidence is unavailable: %s",
                               record.interruption_state_error)
@@ -3627,10 +3748,16 @@ class OpenACE:
         if self.operation is not None:
             raise gcmd.error("openace: %s is in progress; wait for it to finish" % self.operation)
         self.operation = "unload %s" % head
+        held = self.store.loaded.get(head).destination
+        self.progress.begin("unload", head=head, source=source_key(held), op_id=self._operation_id(gcmd))
         try:
             outcome = self.routing.unload(head, to_unit)
+        except Exception as exc:
+            self._progress_result(False, exc)
+            raise
         finally:
             self.operation = None
+        self._progress_result(outcome.ok, None if outcome.ok else outcome.reason)
         if not outcome.ok:
             self.heater.failed_standby(gcmd, head, False)
             raise gcmd.error("openace: unloading %s failed at %s: %s. Run OPENACE_RECOVER before printing resumes."

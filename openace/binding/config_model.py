@@ -356,7 +356,7 @@ def parse_paths(sections, units):
             raise ConfigError("[openace_path %s] requires path_clear_mm and optional unload_mode (path sensors unqualified)" % source)
         if options.get("unload_mode", "pairs") not in ("pairs", "rollback_assist"):
             raise ConfigError("[openace_path %s] unload_mode must be pairs or rollback_assist" % source)
-        result[key] = _whole_mm("openace_path " + source, "path_clear_mm", options["path_clear_mm"], 1, 1000)
+        result[key] = _whole_mm("openace_path " + source, "path_clear_mm", options["path_clear_mm"], 1, 5000)
     return result
 
 

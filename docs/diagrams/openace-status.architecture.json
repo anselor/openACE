@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Implementation and hardware status \u00b7 29 Sep 2026",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1060,
+      530
+    ]
+  },
+  "components": [
+    {
+      "id": "swaps",
+      "type": "backend",
+      "label": "ZR-Ultra + ACE 2",
+      "sublabel": "Monitored multi-swap prints",
+      "tag": "HARDWARE EXERCISED",
+      "pos": [
+        40,
+        85
+      ],
+      "size": [
+        270,
+        90
+      ]
+    },
+    {
+      "id": "engine",
+      "type": "backend",
+      "label": "Operation + motion services",
+      "sublabel": "Architecture steps 1\u20134",
+      "tag": "IMPLEMENTED",
+      "pos": [
+        390,
+        85
+      ],
+      "size": [
+        270,
+        90
+      ]
+    },
+    {
+      "id": "interop",
+      "type": "backend",
+      "label": "Mapped print start",
+      "sublabel": "OPENACE_MAP and lane_data",
+      "tag": "LIVE MAP VERIFIED",
+      "pos": [
+        740,
+        85
+      ],
+      "size": [
+        270,
+        90
+      ]
+    },
+    {
+      "id": "recovery",
+      "type": "external",
+      "label": "Recovery tracks 1\u20136",
+      "sublabel": "Safety, repair and retry design",
+      "tag": "PROPOSED",
+      "pos": [
+        40,
+        335
+      ],
+      "size": [
+        270,
+        90
+      ]
+    },
+    {
+      "id": "verification",
+      "type": "external",
+      "label": "Purge verification",
+      "sublabel": "Sampled activity, no reload loop",
+      "tag": "OBSERVATIONAL",
+      "pos": [
+        390,
+        335
+      ],
+      "size": [
+        270,
+        90
+      ]
+    },
+    {
+      "id": "targets",
+      "type": "external",
+      "label": "Other hardware",
+      "sublabel": "ACE 1 experimental; U1 unsupported",
+      "tag": "NOT QUALIFIED",
+      "pos": [
+        740,
+        335
+      ],
+      "size": [
+        270,
+        90
+      ]
+    }
+  ],
+  "connections": [],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Evidence, not blanket qualification",
+      "items": [
+        "Completed prints exercised swaps and tolerated stop-ACK timeouts. These passes do not validate every fault recovery."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Not shipped as a safety guarantee",
+      "items": [
+        "Position-ledger work remains uncommitted. Verification does not yet justify automatic five-reload treatment."
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "Source of truth",
+      "items": [
+        "Hardware reports and recovery-track index, reviewed 29 September. The editor UI and wider hardware support remain separate work."
+      ]
+    }
+  ]
+}

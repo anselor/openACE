@@ -43,7 +43,7 @@ def test_real_wire_finite_probe_arrival_captures_correlated_telemetry(runtime_ri
     r,d=ready(runtime_rig,arrival=True)
     c=r['coordinator'];dev=r['device']
     c.config.adaptive_probe_mode='feed'   # these two exercise the 50 mm checked-chunk probe explicitly
-    out=c._adaptive_probe(d,'wire-select',0,time_s=1)
+    out=c._adaptive_probe(d,'wire-select',0,time_s=4)   # one request on the wire at a time: an unanswered follow-up stop costs a wire wait
     assert not out['reason'],out
     assert out['arrived'] and out['travel_mm']==10
     assert dev.moves and all(move[2]==v2.FEED_MODE_FEED for move in dev.moves)

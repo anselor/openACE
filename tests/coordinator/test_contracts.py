@@ -102,7 +102,7 @@ def test_printer_action_failure_park_fails_selection_and_marks_head_unknown(rig)
     printer.fail_next("park")
     out = coord.select_tool(0)
     assert not out.ok and out.stage == "park"
-    assert loaded.get("h0").state == "unknown"
+    assert loaded.get("h0").state == "empty"   # nothing moved filament: the record is kept
     assert unit.calls == []                        # nothing was moving on the unit yet; no stop was needed
 
 

@@ -282,7 +282,7 @@ class BurstSamplingMixin:
                 sample.valid, sample.reason, reset, ambiguous)
 
     def _burst_result(self, window):
-        if window.gaps == 0 and window.decoder_lb >= window.required_mm:
+        if window.gaps == 0 and window.decoder_lb > 0 and window.decoder_lb >= window.required_mm:
             verdict = BURST_VERIFIED
         elif window.decoder_lb > 0:
             verdict = BURST_ACTIVITY

@@ -1,0 +1,138 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "4 \u00b7 Finish a load: capture, purge, then record",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "legend": {
+      "entries": {
+        "backend": {
+          "label": "Workflow step"
+        }
+      }
+    }
+  },
+  "lanes": [
+    {
+      "id": "phase0",
+      "label": "Reach and capture"
+    },
+    {
+      "id": "phase1",
+      "label": "Purge and observe"
+    },
+    {
+      "id": "phase2",
+      "label": "Complete the operation"
+    }
+  ],
+  "mainPath": [
+    "arrival",
+    "capture",
+    "purge",
+    "evidence",
+    "commit"
+  ],
+  "nodes": [
+    {
+      "id": "arrival",
+      "lane": "phase0",
+      "col": 0,
+      "type": "backend",
+      "label": "Inlet arrival",
+      "sublabel": "From hub or single-source path",
+      "width": 190,
+      "height": 65
+    },
+    {
+      "id": "capture",
+      "lane": "phase0",
+      "col": 1,
+      "type": "backend",
+      "label": "Capture in the gears",
+      "sublabel": "Paired ACE / extruder steps",
+      "width": 190,
+      "height": 65
+    },
+    {
+      "id": "purge",
+      "lane": "phase1",
+      "col": 1,
+      "type": "backend",
+      "label": "Heat, assist, purge",
+      "sublabel": "Sample during the target action",
+      "width": 190,
+      "height": 65
+    },
+    {
+      "id": "evidence",
+      "lane": "phase1",
+      "col": 2,
+      "type": "backend",
+      "label": "Record verification",
+      "sublabel": "Target report + feeder activity",
+      "width": 190,
+      "height": 65
+    },
+    {
+      "id": "commit",
+      "lane": "phase2",
+      "col": 2,
+      "type": "backend",
+      "label": "Finish the operation",
+      "sublabel": "Record load; hand off assist",
+      "width": 190,
+      "height": 65
+    }
+  ],
+  "edges": [
+    {
+      "from": "arrival",
+      "to": "capture",
+      "role": "main",
+      "variant": "emphasis"
+    },
+    {
+      "from": "capture",
+      "to": "purge",
+      "role": "main",
+      "variant": "emphasis"
+    },
+    {
+      "from": "purge",
+      "to": "evidence",
+      "role": "main",
+      "variant": "emphasis"
+    },
+    {
+      "from": "evidence",
+      "to": "commit",
+      "role": "main",
+      "variant": "emphasis"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Other ways to reach the inlet",
+      "items": [
+        "Single-source loads use assist or finite-feed probing; a sensorless target needs its declared length-based contract. Both join before purge."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Verification is observational today",
+      "items": [
+        "Passed / failed / unverified evidence is published. It does not yet trigger automatic unloading and five reloads. Low sampled activity cannot prove inadequate feed."
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Two different failures",
+      "items": [
+        "A physical-action failure is not a save failure. A late stop hold can require recovery even after filament loaded; catalogue F1\u2013F9 separates them."
+      ]
+    }
+  ]
+}

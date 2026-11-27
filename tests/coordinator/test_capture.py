@@ -450,7 +450,7 @@ def test_a_quiet_that_fails_stops_the_operation_before_any_feed_and_still_restor
     assert any(c[0] == "park" for c in printer.calls)
     assert not any(c[0] == "feed" for c in unit.calls)
     assert printer.sensor_calls == [("quiet", "h0"), ("restore", "h0")]   # a partial setup is restored too
-    assert rig["loaded"].get("h0").state == "unknown"
+    assert rig["loaded"].get("h0").state == "empty"   # nothing moved filament: the record is kept
 
 
 @pytest.mark.parametrize("break_it", ["feed", "extrude", "finish_load", "abort", "unload_prep"])

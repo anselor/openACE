@@ -438,7 +438,7 @@ def test_cancel_during_wait_moves_stops_the_change_before_any_purge(rig):
     assert fired, "the cancel never landed inside wait_moves()"
     assert printer.lookup_object("gcode_macro _OPENACE_ZRU_PURGE").calls == []
     assert printer.lookup_object("gcode_macro WIPE_NOZZLE").calls == []
-    assert r.obj.store.loaded.get("h0").state == "unknown"
+    assert r.obj.store.loaded.get("h0").state == "empty"   # nothing moved filament: the record is kept
 
 
 # ------------------------------------------------- R22: identity through a real runtime startup
@@ -567,7 +567,7 @@ def test_an_external_abort_reaches_a_change_that_holds_the_gcode_mutex(rig):
     # own stop confirmation -- and any later recovery -- can still wait for evidence.
     assert r.obj.coordinator.operation_manager.abort_reason() == ""
     assert r.obj.coordinator.operation_manager.aborting_operations() == ()
-    assert r.obj.store.loaded.get("h0").state == "unknown"
+    assert r.obj.store.loaded.get("h0").state == "empty"   # nothing moved filament: the record is kept
     assert r.printer.lookup_object("gcode_macro _OPENACE_ZRU_PURGE").calls == []
     assert r.printer.lookup_object("gcode_macro WIPE_NOZZLE").calls == []
 

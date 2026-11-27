@@ -366,6 +366,14 @@ class ZrUltraPrinter(KlipperPrinterBase):
         value = read(self.reactor.monotonic()) if callable(read) else None
         return value if isinstance(value, dict) else {}
 
+    def pause_macro_owns_native(self):
+        """WM+'s PAUSE saves the print position and calls its renamed native handler (BASE_PAUSE)
+        itself, and is a no-op when the print is already paused."""
+        row = self._resume_status('configfile').get('settings', {}).get('gcode_macro pause', {})
+        source = row.get('gcode')
+        return (str(row.get('rename_existing', '')).upper() == 'BASE_PAUSE' and isinstance(source, str)
+                and 'BASE_PAUSE' in source and 'pause_resume.is_paused' in source)
+
     def resume_continuation_plan(self, parameters, head):
         """Split only the recognized loaded WM sequence; custom targets remain opaque."""
         if self.make_command_checkpoint is None or head not in self.heads.ids():

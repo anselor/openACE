@@ -1,0 +1,339 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Target architecture \u00b7 implemented foundations + remaining design",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1180,
+      640
+    ],
+    "views": [
+      {
+        "id": "operation-path",
+        "label": "One operation",
+        "focus": [
+          "controllers",
+          "workflows",
+          "operations",
+          "motion",
+          "unit_runtime",
+          "printer_gw"
+        ],
+        "note": "A G-code command becomes one Operation; motion runs through one executor to the unit and printer ports."
+      },
+      {
+        "id": "state-owners",
+        "label": "Single writers",
+        "focus": [
+          "operations",
+          "assist",
+          "load_state",
+          "job_session"
+        ],
+        "note": "Each state has exactly one owner; other components ask through methods returning typed results."
+      },
+      {
+        "id": "printer-side",
+        "label": "Printer side",
+        "focus": [
+          "controllers",
+          "printer_target",
+          "printer_gw",
+          "motion"
+        ],
+        "note": "A TargetSpec plus physical procedures, composed over one reusable Klipper gateway."
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "root",
+      "type": "frontend",
+      "label": "openace.py",
+      "sublabel": "Currently a large host",
+      "pos": [
+        40,
+        50
+      ],
+      "size": [
+        170,
+        64
+      ],
+      "tag": "SIMPLIFY LATER"
+    },
+    {
+      "id": "controllers",
+      "type": "frontend",
+      "label": "Command controllers",
+      "sublabel": "G-code in, typed results out",
+      "pos": [
+        300,
+        50
+      ],
+      "size": [
+        200,
+        64
+      ],
+      "tag": "TARGET DESIGN"
+    },
+    {
+      "id": "job_session",
+      "type": "database",
+      "label": "JobSession",
+      "sublabel": "map, expectations, faults",
+      "pos": [
+        40,
+        210
+      ],
+      "size": [
+        170,
+        64
+      ],
+      "tag": "TARGET DESIGN"
+    },
+    {
+      "id": "workflows",
+      "type": "backend",
+      "label": "Workflows",
+      "sublabel": "select, unload, qualify, recover",
+      "pos": [
+        300,
+        210
+      ],
+      "size": [
+        200,
+        64
+      ],
+      "tag": "HANDLE MIGRATION DONE"
+    },
+    {
+      "id": "printer_target",
+      "type": "external",
+      "label": "Printer target",
+      "sublabel": "TargetSpec + procedures",
+      "pos": [
+        590,
+        530
+      ],
+      "size": [
+        200,
+        64
+      ],
+      "tag": "TARGET DESIGN"
+    },
+    {
+      "id": "operations",
+      "type": "security",
+      "label": "OperationManager",
+      "sublabel": "lifecycle, leases, obligations",
+      "pos": [
+        40,
+        370
+      ],
+      "size": [
+        170,
+        64
+      ],
+      "tag": "IMPLEMENTED"
+    },
+    {
+      "id": "motion",
+      "type": "backend",
+      "label": "MotionExecutor",
+      "sublabel": "typed motion and stop results",
+      "pos": [
+        300,
+        370
+      ],
+      "size": [
+        200,
+        64
+      ],
+      "tag": "IMPLEMENTED"
+    },
+    {
+      "id": "assist",
+      "type": "backend",
+      "label": "AssistService",
+      "sublabel": "Service extraction remains",
+      "pos": [
+        590,
+        210
+      ],
+      "size": [
+        200,
+        64
+      ],
+      "tag": "TYPED OWNER DONE"
+    },
+    {
+      "id": "load_state",
+      "type": "database",
+      "label": "LoadStateService",
+      "sublabel": "loaded + tool provenance",
+      "pos": [
+        880,
+        210
+      ],
+      "size": [
+        200,
+        64
+      ],
+      "tag": "TARGET DESIGN"
+    },
+    {
+      "id": "unit_runtime",
+      "type": "messagebus",
+      "label": "FilamentUnit port",
+      "sublabel": "AceRuntime + profiles (done)",
+      "pos": [
+        300,
+        530
+      ],
+      "size": [
+        200,
+        64
+      ],
+      "tag": "IMPLEMENTED"
+    },
+    {
+      "id": "printer_gw",
+      "type": "messagebus",
+      "label": "Printer ports",
+      "sublabel": "KlipperGateway + ActionExecutor",
+      "pos": [
+        880,
+        530
+      ],
+      "size": [
+        200,
+        64
+      ],
+      "tag": "TARGET DESIGN"
+    },
+    {
+      "id": "domain",
+      "type": "database",
+      "label": "Domain",
+      "sublabel": "topology, maps, identity, policy",
+      "pos": [
+        40,
+        530
+      ],
+      "size": [
+        200,
+        64
+      ],
+      "tag": "FOUNDATION EXISTS"
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Application (no Klipper, no drivers)",
+      "wraps": [
+        "workflows",
+        "operations",
+        "motion",
+        "assist",
+        "load_state",
+        "job_session"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "root-controllers",
+      "from": "root",
+      "to": "controllers",
+      "label": "registers"
+    },
+    {
+      "id": "controllers-workflows",
+      "from": "controllers",
+      "to": "workflows",
+      "label": "requests",
+      "variant": "emphasis",
+      "labelDy": 24
+    },
+    {
+      "id": "controllers-job",
+      "from": "controllers",
+      "to": "job_session",
+      "label": "job events"
+    },
+    {
+      "id": "workflows-operations",
+      "from": "workflows",
+      "to": "operations",
+      "label": "open / close"
+    },
+    {
+      "id": "workflows-motion",
+      "from": "workflows",
+      "to": "motion",
+      "label": "run",
+      "variant": "emphasis",
+      "labelDy": 24
+    },
+    {
+      "id": "workflows-assist",
+      "from": "workflows",
+      "to": "assist",
+      "label": "sessions"
+    },
+    {
+      "id": "motion-unit",
+      "from": "motion",
+      "to": "unit_runtime",
+      "label": "feed / stop",
+      "variant": "emphasis",
+      "labelDy": 24
+    },
+    {
+      "id": "motion-printer",
+      "from": "motion",
+      "to": "printer_gw",
+      "label": "actions",
+      "fromSide": "right",
+      "toSide": "top"
+    },
+    {
+      "id": "target-gateway",
+      "from": "printer_target",
+      "to": "printer_gw",
+      "label": "composes",
+      "variant": "dashed"
+    },
+    {
+      "id": "assist-load",
+      "from": "assist",
+      "to": "load_state",
+      "label": "commit"
+    },
+    {
+      "id": "unit-domain",
+      "from": "unit_runtime",
+      "to": "domain",
+      "label": "values",
+      "variant": "dashed"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Implemented through architecture step 4",
+      "items": [
+        "Unit profiles, typed assist owners, OperationManager and MotionExecutor have landed and passed monitored print gates."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Remaining design is not deployed",
+      "items": [
+        "Command controllers, JobSession, composed printer ports and further state-service extraction remain target components."
+      ]
+    }
+  ]
+}

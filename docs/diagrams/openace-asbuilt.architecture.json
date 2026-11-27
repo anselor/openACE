@@ -1,0 +1,169 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Implemented architecture \u00b7 29 Sep 2026",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1120,
+      720
+    ]
+  },
+  "components": [
+    {
+      "id": "host",
+      "type": "frontend",
+      "label": "Klipper binding",
+      "sublabel": "Commands, jobs, status",
+      "pos": [
+        440,
+        40
+      ],
+      "size": [
+        240,
+        82
+      ]
+    },
+    {
+      "id": "flow",
+      "type": "backend",
+      "label": "Coordinator workflows",
+      "sublabel": "Select, unload, repair",
+      "pos": [
+        440,
+        205
+      ],
+      "size": [
+        240,
+        82
+      ]
+    },
+    {
+      "id": "model",
+      "type": "database",
+      "label": "Model + identity overlay",
+      "sublabel": "Tools, sources, loaded facts",
+      "pos": [
+        40,
+        205
+      ],
+      "size": [
+        240,
+        82
+      ]
+    },
+    {
+      "id": "ops",
+      "type": "security",
+      "label": "OperationManager",
+      "sublabel": "Leases, abort scope, holds",
+      "pos": [
+        840,
+        205
+      ],
+      "size": [
+        240,
+        82
+      ]
+    },
+    {
+      "id": "motion",
+      "type": "backend",
+      "label": "MotionExecutor",
+      "sublabel": "Actions, motion, stop evidence",
+      "pos": [
+        440,
+        370
+      ],
+      "size": [
+        240,
+        82
+      ]
+    },
+    {
+      "id": "unit",
+      "type": "messagebus",
+      "label": "AceRuntime + profiles",
+      "sublabel": "ACE 2; ACE 1 experimental",
+      "pos": [
+        40,
+        535
+      ],
+      "size": [
+        240,
+        82
+      ]
+    },
+    {
+      "id": "printer",
+      "type": "external",
+      "label": "Klipper printer target",
+      "sublabel": "Shared base + ZR procedures",
+      "pos": [
+        840,
+        535
+      ],
+      "size": [
+        240,
+        82
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "host-flow",
+      "from": "host",
+      "to": "flow",
+      "label": "requests",
+      "labelDy": 24
+    },
+    {
+      "id": "flow-model",
+      "from": "flow",
+      "to": "model",
+      "label": "reads / updates"
+    },
+    {
+      "id": "flow-ops",
+      "from": "flow",
+      "to": "ops",
+      "label": "operation handle"
+    },
+    {
+      "id": "flow-motion",
+      "from": "flow",
+      "to": "motion",
+      "label": "executes",
+      "labelDy": 24
+    },
+    {
+      "id": "motion-unit",
+      "from": "motion",
+      "to": "unit",
+      "label": "FilamentUnit"
+    },
+    {
+      "id": "motion-printer",
+      "from": "motion",
+      "to": "printer",
+      "label": "Printer contract"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Implemented foundations",
+      "items": [
+        "OperationManager owns lifecycle and holds. MotionExecutor owns correlated actions, motion and stop waits."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Not yet the complete target design",
+      "items": [
+        "The Klipper host and coordinator facade still compose substantial state. Printer-port and job-session extraction remain future work."
+      ]
+    }
+  ]
+}

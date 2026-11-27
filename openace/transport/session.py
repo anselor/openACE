@@ -689,6 +689,8 @@ class SerialSession:
                 pending = None
                 now = self._now()
                 while worker.queue:
+                    if not worker.queue[0].priority and self._awaiting_reply():
+                        break                          # one request on the wire at a time
                     candidate = worker.queue.popleft()
                     if self._pending.get(candidate.request.id) is not candidate:
                         continue
@@ -705,7 +707,7 @@ class SerialSession:
                     candidate.committed = True
                     pending = candidate
                     break
-                if pending is None:
+                if pending is None and not worker.queue:
                     worker.wake.clear()
             for candidate in expired:
                 self._complete(candidate.request.id, None, ERR_TIMEOUT, entry=candidate)
@@ -736,6 +738,7 @@ class SerialSession:
                 with self._lock:
                     pending.written = True
                     self._delivery.written(pending.handle, self._now())
+                    self._on_wire = (pending, time.monotonic(), self._now())
             finally:
                 # Includes encode collisions and retiring workers. A completed request's
                 # quarantine starts only after the final possible write has ended.
@@ -744,6 +747,27 @@ class SerialSession:
                 pending.writer_ids.clear()
                 with self._lock:
                     self._delivery.unpin(pending.handle)
+
+    # The unit answers a request in 20-170 ms, and silently drops some requests that arrive while it is
+    # still handling another (measured 2026-11-27: about one read in eight lost during a purge while
+    # status polls, counter reads and commands overlapped). So the next ordinary request waits for the
+    # previous one's reply, or this long in wall-clock time. A stop never waits.
+    WIRE_WAIT_S = 0.25
+
+    def _awaiting_reply(self) -> bool:
+        """Called with the lock held."""
+        on_wire = self.__dict__.get("_on_wire")
+        if on_wire is None:
+            return False
+        pending, written_at, clock_at = on_wire
+        # Either clock ending the wait is enough: the session clock is the reactor's in production and
+        # a simulated one under test, where wall-clock waiting would outlast simulated deadlines.
+        if (pending.completed or self._pending.get(pending.request.id) is not pending
+                or time.monotonic() - written_at >= self.WIRE_WAIT_S
+                or self._now() - clock_at >= self.WIRE_WAIT_S):
+            self._on_wire = None
+            return False
+        return True
 
     def _encode(self, pending: _Pending) -> Optional[bytes]:
         """Encode, reallocating the request id when the framing refuses this one.

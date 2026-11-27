@@ -1,0 +1,138 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "3 \u00b7 Hub load: bring the incoming source to the inlet",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "legend": {
+      "entries": {
+        "backend": {
+          "label": "Workflow step"
+        }
+      }
+    }
+  },
+  "lanes": [
+    {
+      "id": "phase0",
+      "label": "Establish the shared path"
+    },
+    {
+      "id": "phase1",
+      "label": "Approach the inlet"
+    },
+    {
+      "id": "phase2",
+      "label": "Continue loading"
+    }
+  ],
+  "mainPath": [
+    "route",
+    "clear",
+    "advance",
+    "arrive",
+    "capture"
+  ],
+  "nodes": [
+    {
+      "id": "route",
+      "lane": "phase0",
+      "col": 0,
+      "type": "backend",
+      "label": "Establish the route",
+      "sublabel": "Known occupant or discovery",
+      "width": 190,
+      "height": 65
+    },
+    {
+      "id": "clear",
+      "lane": "phase0",
+      "col": 1,
+      "type": "backend",
+      "label": "Withdraw the occupant",
+      "sublabel": "Saved or discovered clearance",
+      "width": 190,
+      "height": 65
+    },
+    {
+      "id": "advance",
+      "lane": "phase1",
+      "col": 1,
+      "type": "backend",
+      "label": "Advance incoming",
+      "sublabel": "Fast leg, then bounded probes",
+      "width": 190,
+      "height": 65
+    },
+    {
+      "id": "arrive",
+      "lane": "phase1",
+      "col": 2,
+      "type": "backend",
+      "label": "Confirm inlet arrival",
+      "sublabel": "Fresh evidence after stopping",
+      "width": 190,
+      "height": 65
+    },
+    {
+      "id": "capture",
+      "lane": "phase2",
+      "col": 2,
+      "type": "backend",
+      "label": "Hand over to capture",
+      "sublabel": "Next: purge and record",
+      "width": 190,
+      "height": 65
+    }
+  ],
+  "edges": [
+    {
+      "from": "route",
+      "to": "clear",
+      "role": "main",
+      "variant": "emphasis"
+    },
+    {
+      "from": "clear",
+      "to": "advance",
+      "role": "main",
+      "variant": "emphasis"
+    },
+    {
+      "from": "advance",
+      "to": "arrive",
+      "role": "main",
+      "variant": "emphasis"
+    },
+    {
+      "from": "arrive",
+      "to": "capture",
+      "role": "main",
+      "variant": "emphasis"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "amber",
+      "title": "Current contact retry",
+      "items": [
+        "Today: retreat incoming, possibly extend occupant, then approach again. Repeated margins and extensions can over-retract; see L3 and the separate proposed retry diagram."
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Unknown is a separate case",
+      "items": [
+        "Current discovery can pull candidate sources to identify the occupant. Removing blind attribution after restart is a proposed operator decision, not deployed here."
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "What arrival proves",
+      "items": [
+        "Something reached the inlet. It does not prove nozzle flow. Low encoder travel suggests failed transport, not a unique jam location."
+      ]
+    }
+  ]
+}

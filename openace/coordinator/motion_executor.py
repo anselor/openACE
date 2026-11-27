@@ -246,6 +246,8 @@ class MotionExecutor:
                             self._evidence("event" if event is not None else str(waiter.result or "timeout"),
                                            submission_id, event, data, snap.session), data, True)
 
+    OVERSHOOT_READY_C = 6.0
+
     def heater_ready(self, head: str, target: float, submission_id: str,
                      timeout_s: Optional[float] = None,
                      ready_band_c: Optional[float] = None) -> ActionResult:
@@ -300,6 +302,37 @@ class MotionExecutor:
                                                    session=snap.session), _frozen(), issued)
         event = waiter.event if waiter.result == "event" else None
         current, commanded = self.printer.snapshot().temps[head]
+        if (event is not None and abs(commanded - target) < band and abs(current - target) >= band
+                and not self.operations.abort_reason(submission_id)):
+            # The target said "ready" while this reading is outside the band. A reheat overshoots by
+            # a few degrees and failing on that stopped loads that could have run (operator,
+            # 2026-10-29; live again 2026-11-27): a head just above the target is ready, and anything
+            # else is read again until it is inside the band or the heat deadline passes.
+            if target <= current < target + self.OVERSHOOT_READY_C:
+                return ActionResult(True, "", event,
+                                    self._evidence("event", submission_id, event, None, snap.session),
+                                    _frozen(event.data), issued)
+            deadline = self.arm(lambda e: False, self.timeouts.heat_s if timeout_s is None else timeout_s,
+                                submission_id + ":settle")
+            while deadline.result is None and not self.operations.abort_reason(submission_id):
+                self.pump()
+                current, commanded = self.printer.snapshot().temps[head]
+                if abs(commanded - target) >= band or target - band < current < target + self.OVERSHOOT_READY_C:
+                    break
+            deadline.cancel()
+            current, commanded = self.printer.snapshot().temps[head]
+            if (abs(commanded - target) < band and target - band < current < target + self.OVERSHOOT_READY_C
+                    and not self.operations.abort_reason(submission_id)):
+                return ActionResult(True, "", event,
+                                    self._evidence("event", submission_id, event, None, snap.session),
+                                    _frozen(event.data), issued)
+        if (event is None and waiter.result != "cancelled" and current >= target - band
+                and abs(commanded - target) < band and not self.operations.abort_reason(submission_id)):
+            # Still cooling toward a LOWERED target when the wait ran out (operator, 2026-11-26: a
+            # PETG-to-PLA change goes 280 -> 220): hotter than asked is no reason to fail a change.
+            return ActionResult(True, "", None,
+                                self._evidence("above_target_at_deadline", submission_id, session=snap.session),
+                                _frozen(), issued)
         ok = (event is not None and not self.operations.abort_reason(submission_id)
               and abs(current - target) < band and abs(commanded - target) < band)
         reason = "" if ok else (str(waiter.result or "timeout") if event is None else "heater not ready")

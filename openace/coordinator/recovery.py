@@ -135,9 +135,8 @@ class RecoveryMixin:
         # operation reaches its terminal state rather than lingering into the next one.
         self._finish_abort(op_id)
         if head is not None:
-            # An aborted operation may have moved filament: the unknown is persisted so a restart
-            # cannot resurrect the previous load.
-            self.loaded.mark_unknown(head, interrupted=True)
+            # A change that moved filament recorded that itself (in-transit, before the first motion);
+            # an abort before any motion leaves what the head holds exactly as it was.
             self._head_tool.pop(head, None)
         self.scheduler.cancel_operation(op_id)
         for h, owner in list(self.buffer_owners.items()):
@@ -501,6 +500,12 @@ class RecoveryMixin:
                     % (h, "reads filament" if present is True else "is unreadable",
                        " -- the record and the sensor contradict each other" if present is True else "",
                        self._head_options(h, caps)))
+                continue
+            if has_sensor and present is True and load.evidence == Evidence.IN_TRANSIT \
+                    and load.destination is not None:
+                report.applied.append("%s: an interrupted change left filament from %s at the head; the next "
+                                      "selection or OPENACE_UNLOAD pulls it back (and a selection loads again)"
+                                      % (h, load.destination))
                 continue
             if has_sensor and present is False:
                 held = self.loaded.is_held_unknown(h)

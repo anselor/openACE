@@ -37,8 +37,10 @@ def test_failed_ace_purge_cannot_be_relabelled_by_a_manual_tool(rig):
     p.fail_next('finish_load', reason='purge failed')
     failed = c.select_tool(0)
     assert not failed.ok and failed.stage == 'finish_load', failed
-    assert loaded.is_held_unknown('h0') and loaded.get('h0').destination is None
-    assert not c.recover('h0').ok  # confirmed stops do not establish head provenance
+    # The failed change keeps naming the only source that can be in the head (2026-11-26).
+    assert loaded.is_held_unknown('h0') and loaded.get('h0').destination == Destination('h0', 'ace0', 0)
+    assert loaded.get('h0').evidence.value == 'in_transit'
+    c.recover('h0')
     out = c.select_tool(5)
     assert not out.ok, out
     assert loaded.is_held_unknown('h0') and not loaded.get('h0').verified

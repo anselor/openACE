@@ -169,7 +169,7 @@ def test_present_unknown_present_is_not_a_removal(driver_rig, rig):
     for state in (1, 'padded', 7, 1):
         r.driver._apply_status(decoded(state))
         assert unit.snapshot().slots[0].identity is identity
-    assert len(r.kinds(EventKind.SLOT_INSERTED)) == 1
+    assert not r.kinds(EventKind.SLOT_INSERTED)   # cold presence is not an insertion
     assert not r.kinds(EventKind.SLOT_REMOVED)
     r.driver._apply_status(decoded(0))
     assert len(r.kinds(EventKind.SLOT_REMOVED)) == 1

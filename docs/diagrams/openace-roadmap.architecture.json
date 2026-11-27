@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Recovery work: proposed shipping order",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1060,
+      530
+    ]
+  },
+  "components": [
+    {
+      "id": "t1",
+      "type": "backend",
+      "label": "1. Stop unsafe continuation",
+      "sublabel": "Typed faults; no blind reverse retry",
+      "tag": "REVIEW + HARDWARE GATE",
+      "pos": [
+        40,
+        85
+      ],
+      "size": [
+        270,
+        90
+      ]
+    },
+    {
+      "id": "t2",
+      "type": "backend",
+      "label": "2. Repair pause / RESUME",
+      "sublabel": "One repair transaction",
+      "tag": "INDEPENDENT DEPLOYMENT",
+      "pos": [
+        390,
+        85
+      ],
+      "size": [
+        270,
+        90
+      ]
+    },
+    {
+      "id": "t34",
+      "type": "backend",
+      "label": "3\u20134. Safe position + identity",
+      "sublabel": "All motion paths; repair provenance",
+      "tag": "ONE COMPLETE DEPLOYMENT",
+      "pos": [
+        740,
+        85
+      ],
+      "size": [
+        270,
+        90
+      ]
+    },
+    {
+      "id": "t5",
+      "type": "external",
+      "label": "5. Qualify treatments",
+      "sublabel": "Target recipes and phase evidence",
+      "tag": "HARDWARE FIRST",
+      "pos": [
+        40,
+        335
+      ],
+      "size": [
+        270,
+        90
+      ]
+    },
+    {
+      "id": "t6",
+      "type": "external",
+      "label": "6. Verification drives retries",
+      "sublabel": "Only with a valid negative test",
+      "tag": "DEFERRED / USER DECISION",
+      "pos": [
+        390,
+        335
+      ],
+      "size": [
+        270,
+        90
+      ]
+    },
+    {
+      "id": "later",
+      "type": "external",
+      "label": "Separate feature work",
+      "sublabel": "UI, ACE 1, U1, wider Orca support",
+      "tag": "NOT A RECOVERY DEPENDENCY",
+      "pos": [
+        740,
+        335
+      ],
+      "size": [
+        270,
+        90
+      ]
+    }
+  ],
+  "connections": [],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Read across the top, then the bottom",
+      "items": [
+        "Tracks 1 and 2 can ship independently. Track 3 includes the continuation and persistence work it needs from track 4."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Operator decisions remain pending",
+      "items": [
+        "Automatic treatments, observational verification, restart attribution, migration pauses and unpausable-print escalation."
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Existing working swaps must survive",
+      "items": [
+        "A source-specific relative withdrawal contract preserves qualified baseline swaps; it does not authorize extra occupant extension."
+      ]
+    }
+  ]
+}

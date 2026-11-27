@@ -107,7 +107,7 @@ class CounterSamplingCaps:
     assist_bursts: bool = False
     min_interval_s: float = 0.2
     max_interval_s: float = 0.5
-    max_window_s: float = 30.0
+    max_window_s: float = 600.0   # a purge after a colour change runs well past 30 s
     fields: Tuple[str, ...] = ("steps", "length", "decoder")
 
 

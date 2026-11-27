@@ -38,7 +38,7 @@ def test_final_save_warning_keeps_print_running_then_current_load_is_persisted(r
     gcode = r.printer.lookup_object('gcode')
     sd = r.printer.lookup_object('virtual_sdcard')
     saved = r.printer.lookup_object('save_variables')
-    park = r.printer.lookup_object('gcode_macro _OPENACE_ZRU_PARK')
+    park = r.printer.lookup_object('gcode_macro _OPENACE_ZRU_PURGE')   # after the in-transit write
     original = park.on_call
     def park_and_lose_storage(command):
         if original is not None:

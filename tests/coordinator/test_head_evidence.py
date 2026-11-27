@@ -52,7 +52,7 @@ def test_inlet_clears_during_finish_load_is_not_committed_verified(rig):
     assert "h0" in out.reason and "continuity" in out.reason
     load = loaded.get("h0")
     assert load.state == "unknown" and not load.verified
-    assert load.evidence is Evidence.CONTINUITY_UNESTABLISHED
+    assert load.evidence is Evidence.IN_TRANSIT
     assert load.destination == D0                       # historical source attribution kept
     assert loaded.is_held_unknown("h0")                 # deliberate: never settled by a clear read
     # The purge ran once and was the last printer action; the unit got no motion command after it.
@@ -69,12 +69,13 @@ def test_inlet_clears_then_returns_before_commit_is_still_not_verified(rig):
     out = coord.select_tool(0)
     assert not out.ok and out.stage == "finish_load", out
     load = loaded.get("h0")
-    assert load.state == "unknown" and load.evidence is Evidence.CONTINUITY_UNESTABLISHED
+    assert load.state == "unknown" and load.evidence is Evidence.IN_TRANSIT
     # ... and a later RECOVER with the inlet present does not upgrade it either.
     report = coord.recover("h0")
-    assert not report.ok
-    assert loaded.get("h0").evidence is Evidence.CONTINUITY_UNESTABLISHED and not loaded.get("h0").verified
-    assert any("CONFIRM=1" in q for q in report.questions), report.questions
+    # The record still is not upgraded to a verified load; recovery now says what happens next
+    # (the next selection pulls the filament back and loads again) instead of asking for CONFIRM.
+    assert loaded.get("h0").evidence is Evidence.IN_TRANSIT and not loaded.get("h0").verified
+    assert any("pulls it back" in line for line in report.applied), report
 
 
 def test_inlet_unreadable_at_commit_is_not_committed_verified(rig):
@@ -84,7 +85,7 @@ def test_inlet_unreadable_at_commit_is_not_committed_verified(rig):
     assert not out.ok and out.stage == "finish_load", out
     assert "unreadable" in out.reason
     load = loaded.get("h0")
-    assert load.state == "unknown" and load.evidence is Evidence.CONTINUITY_UNESTABLISHED
+    assert load.state == "unknown" and load.evidence is Evidence.IN_TRANSIT
     assert load.destination == D0
 
 
@@ -95,8 +96,8 @@ def test_continuity_record_is_json_safe(rig):
     inlet_during_finish_load(rig, False)
     coord.select_tool(0)
     load = loaded.get("h0")
-    assert load.evidence.value == "continuity_unestablished"
-    assert Evidence(json.loads(json.dumps(load.evidence.value))) is Evidence.CONTINUITY_UNESTABLISHED
+    assert load.evidence.value == "in_transit"
+    assert Evidence(json.loads(json.dumps(load.evidence.value))) is Evidence.IN_TRANSIT
 
 
 def test_target_declared_purge_clear_commits(rig):

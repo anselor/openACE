@@ -15,7 +15,7 @@ def test_park_loses_mount_after_invalidation_then_corrected_resume_loads_and_con
     r.printer.lookup_object('virtual_sdcard').run_sd_line(gcode,'T0')
     record=r.obj.resume_transaction.pending
     assert pr.is_paused and record is not None and record.required_tool==0
-    assert r.obj.store.loaded.get('h0').state=='unknown'
+    assert r.obj.store.loaded.get('h0').state=='empty'
     assert not r.device.moves[before:]
     r.run('RESUME')
     assert pr.is_paused and r.obj.resume_transaction.pending is record

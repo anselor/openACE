@@ -1,0 +1,427 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>openACE · understand a swap and its recovery</title><style>
+:root{
+  --ground:#f4f5f2; --paper:#ffffff; --ink:#1d2320; --muted:#5b645f; --rule:#d9ddd7;
+  --accent:#2f6f5e; --accent-soft:#e3efe9;
+  --retry:#9a6400; --retry-bg:#fbf0d9;
+  --pause:#1f5a96; --pause-bg:#e2edf8;
+  --halt:#a3312a; --halt-bg:#f8e3e1;
+  --ok:#2f6f5e; --ok-bg:#e3efe9;
+  --gap:#6b4fa0; --gap-bg:#eee8f7;
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --ground:#141816; --paper:#1b201d; --ink:#e4e8e5; --muted:#9aa49e; --rule:#2e3531;
+  --accent:#7cc4ad; --accent-soft:#1f3029;
+  --retry:#f0b453; --retry-bg:#3a2d12; --pause:#8cbcf0; --pause-bg:#172a3e;
+  --halt:#f08a80; --halt-bg:#3d1c19; --ok:#7cc4ad; --ok-bg:#1f3029; --gap:#b9a2e6; --gap-bg:#2a2238;
+  color-scheme:dark;}}
+:root[data-theme="dark"]{
+  --ground:#141816; --paper:#1b201d; --ink:#e4e8e5; --muted:#9aa49e; --rule:#2e3531;
+  --accent:#7cc4ad; --accent-soft:#1f3029;
+  --retry:#f0b453; --retry-bg:#3a2d12; --pause:#8cbcf0; --pause-bg:#172a3e;
+  --halt:#f08a80; --halt-bg:#3d1c19; --ok:#7cc4ad; --ok-bg:#1f3029; --gap:#b9a2e6; --gap-bg:#2a2238;
+  color-scheme:dark;}
+body{background:var(--ground);color:var(--ink);font:15px/1.55 "IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;}
+.wrap{max-width:1180px;margin:0 auto;padding-inline:20px;padding-block:28px 64px;display:flex;flex-direction:column;gap:28px}
+h1,h2,h3{text-wrap:balance;margin:0;line-height:1.2}
+h1{font-size:28px;font-weight:700;letter-spacing:-.01em}
+h2{font-size:20px;font-weight:600;padding-top:6px}
+h3{font-size:15px;font-weight:600}
+p{margin:0;max-width:72ch}
+code,.mono{font-family:"IBM Plex Mono",ui-monospace,Menlo,monospace;font-size:.86em}
+.eyebrow{font:500 12px/1 "IBM Plex Mono",monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+header{display:flex;flex-direction:column;gap:10px}
+.lede{color:var(--muted)}
+.rules{background:var(--paper);border:1px solid var(--rule);border-radius:6px;padding:16px 18px;display:grid;gap:8px}
+.rules ol{margin:0;padding-left:20px;display:grid;gap:4px}
+.legend{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;font-size:13px;color:var(--muted)}
+.chip{display:inline-block;font:500 11.5px/1 "IBM Plex Mono",monospace;padding:4px 7px;border-radius:3px;white-space:nowrap;letter-spacing:.02em}
+.c-unsound{color:var(--halt);background:var(--halt-bg)}
+.c-missing{color:var(--retry);background:var(--retry-bg)}
+.c-ok{color:var(--ok);background:var(--ok-bg)}
+.c-pause{color:var(--pause);background:var(--pause-bg)}
+.c-gap{color:var(--gap);background:var(--gap-bg)}
+.diagrams{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}
+.diagrams a{display:flex;flex-direction:column;gap:4px;background:var(--paper);border:1px solid var(--rule);border-radius:6px;padding:12px 14px;color:var(--ink);text-decoration:none}
+.diagrams a:hover,.diagrams a:focus-visible{border-color:var(--accent);outline:none}
+.dg{display:flex;flex-direction:column;gap:4px;background:var(--paper);border:1px solid var(--rule);border-radius:6px;padding:12px 14px}
+.dg .path{font-size:10.5px;color:var(--muted);word-break:break-all;user-select:all}
+.diagrams span{font-size:13px;color:var(--muted)}
+.tablebox{overflow-x:auto;background:var(--paper);border:1px solid var(--rule);border-radius:6px}
+table{border-collapse:collapse;width:100%;min-width:980px;font-size:13.5px}
+th{font:600 11.5px/1.2 "IBM Plex Mono",monospace;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);text-align:left;padding:10px 12px;border-bottom:1px solid var(--rule);background:var(--paper);position:sticky;top:0}
+td{padding:10px 12px;border-bottom:1px solid var(--rule);vertical-align:top}
+tr:last-child td{border-bottom:0}
+td:first-child{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted);white-space:nowrap}
+td.trig{font-weight:500;width:17%}
+td.today{width:24%}
+td.fix{width:31%}
+td.fail{width:18%}
+td .chip{margin-bottom:5px}
+.src{display:block;color:var(--muted);font-family:"IBM Plex Mono",monospace;font-size:11.5px;margin-top:4px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
+.card{background:var(--paper);border:1px solid var(--rule);border-radius:6px;padding:14px 16px;display:grid;gap:8px;align-content:start}
+.card ul{margin:0;padding-left:18px;display:grid;gap:5px}
+.decide li b{font-weight:600}
+.count{font-variant-numeric:tabular-nums}
+@media (max-width:560px){h1{font-size:23px}.wrap{padding-inline:16px}}
+
+.c-rev{color:var(--accent);background:var(--accent-soft)}
+.c-new{color:var(--gap);background:var(--gap-bg)}
+td.today .chip + .chip{margin-left:4px}
+.prio ol{margin:0;padding-left:20px;display:grid;gap:6px}
+
+a{color:var(--accent)}summary{cursor:pointer;font-weight:600;padding:14px 0}details{border-top:1px solid var(--rule)}details[open]>summary{color:var(--accent)}.readpath{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}.readpath a{display:block;background:var(--paper);padding:18px;border:1px solid var(--rule);border-radius:10px;text-decoration:none;color:var(--ink)}.readpath b{display:block;font-size:18px;margin:8px 0}.readpath small{color:var(--muted)}.num{font:600 13px ui-monospace,monospace;color:var(--accent)}.banner{padding:16px;border-left:4px solid var(--accent);background:var(--accent-soft)}input{font:inherit;padding:10px 12px;width:min(90%,560px);border:1px solid var(--rule);border-radius:6px;background:var(--paper);color:var(--ink)}button{font:inherit;padding:8px 12px;cursor:pointer}.topnav{display:flex;gap:16px;flex-wrap:wrap}.srch-note{font-size:13px;color:var(--muted)}body{margin:0}.wrap{max-width:1120px}.chip{white-space:normal}tr[hidden]{display:none}
+</style></head><body><main class="wrap">
+<header><div class="eyebrow">openACE · reading guide · updated 29 September 2026</div><h1>Understand the swap, then its recovery</h1><p class="lede">Start with the five-step overview. Open a detail only when you need it. The proposed safety changes and the technical failure catalogue are separate below.</p><nav class="topnav"><a href="index.html">All diagrams</a><a href="#today">How it works today</a><a href="#proposal">Proposed recovery</a><a href="#catalogue">Find a failure</a></nav></header>
+<section id="today"><h2>1. How the current swap works</h2><p>The simplified flows describe the deployed 2e27bdc audit baseline. They explain the normal path; they are not instructions to repair a fault. Known deviations remain in the audit below.</p><div class="readpath">
+<a href="openace-recovery-overview.html"><span class="num">01</span><b>Start here</b><small>The whole swap in five steps</small></a><a href="openace-recovery-unload.html"><span class="num">02</span><b>Remove the old filament</b><small>Release the head, then clear the hub</small></a><a href="openace-recovery-adaptive-load.html"><span class="num">03</span><b>Bring in the new filament</b><small>Approach, contact and inlet arrival</small></a><a href="openace-recovery-load-finish.html"><span class="num">04</span><b>Finish the load</b><small>Capture, purge, verification and commit</small></a><a href="openace-recovery-pause-resume.html"><span class="num">05</span><b>When the print pauses</b><small>Repair, establish evidence, prepare RESUME</small></a></div></section>
+<section id="proposal"><h2>2. What the recovery design changes</h2><div class="banner"><b>Proposed, not deployed.</b> A programmed recovery first confirms stops and gathers evidence. It moves filament only when a bounded treatment is justified. Otherwise it pauses with a precise instruction.</div><div class="readpath"><a href="openace-recovery-contract.html"><b>Stop → evidence → decision</b><small>The common recovery contract</small></a><a href="openace-recovery-contact.html"><b>Incoming first, occupant second</b><small>A bounded contact retry</small></a><a href="openace-roadmap.html"><b>Implementation order</b><small>Tracks 1–6, with hardware gates</small></a></div><p><a href="../design/2026-09-29-recovery-tracks/00-README.md">Consensus and pending operator decisions</a> · <a href="../reference/ace-hardware.md">What the hardware readings mean</a></p></section>
+<section class="two"><div class="card"><h3>What a pause should tell you</h3><p><b>Parked</b>: the involved sources are at justified reload-friendly positions.<br><b>Position unconfirmed</b>: do not assume they can be pulled back.<br><b>Stop unconfirmed</b>: motion may continue; the stop obligation remains.<br><b>Internal-error hold</b>: integrity must be established before a retry.</p></div><div class="card"><h3>What is still a user decision</h3><ul><li>Defer unqualified physical treatments.</li><li>Keep purge verification observational.</li><li>Remove blind source identification after restart.</li><li>Accept temporary pauses while safer retries are built.</li><li>Escalate if the printer cannot be suspended.</li></ul><p>These are proposals, not inferred approval.</p></div></section>
+<section id="catalogue"><h2>3. Technical failure catalogue</h2><p>This preserves the revision-3 audit, including superseded row proposals. Use it to locate a defect, not as an operator procedure. <b>The recovery-track documents govern the proposed fix</b>; the revision-3 review overrides older rows.</p><label for="search">Find a row or topic</label><br><input id="search" type="search" placeholder="For example: U5, stop, inlet, RESUME" aria-describedby="search-note"><p id="search-note" class="srch-note" aria-live="polite">Search opens matching sections. Clear it to return to the reading guide.</p></section>
+<details class="audit"><summary>Read before the rows: revision-3 corrections</summary><section style="display:grid;gap:12px" id="r3">
+  <h2>Revision 3: Codex's review, and where the rows below are now wrong</h2>
+  <p>Codex (top tier) reviewed revision 2 against the committed code and reproduced 10 findings in isolated tests. Its verdict: the control-flow defects are real, but several proposed recoveries assume facts the sensors cannot establish. I accept most of it. <b>Where this section and a row below disagree, this section wins.</b> Full review: <code>docs/analysis/2026-09-29-recovery-catalogue-codex-review.md</code>.</p>
+  <div class="card">
+    <h3>The principle both earlier drafts got wrong</h3>
+    <p>A programmed recovery is a procedure that gathers evidence, not a promise of another filament move. It may conclude that no automatic move is justified; it then pauses with a precise instruction. The sensors prove less than the drafts assumed:</p>
+    <ul>
+      <li>A clear inlet does not prove an empty hotend; a present inlet does not identify the source or prove a continuous strand.</li>
+      <li>The ACE encoder cannot tell a continuous strand from a pushed fragment, slack being filled, or filament spilling from a popped tube.</li>
+      <li>A low sampled feed count cannot prove a low feed; a high count can prove a sufficient one.</li>
+      <li>Keeping a spool's identity across a reseat must never mean keeping its position.</li>
+    </ul>
+    <p>Pauses also get two honest end states: "parked, with evidence" and "stopped, position unconfirmed". openACE will not invent a park position.</p>
+  </div>
+  <div class="tablebox"><table>
+  <thead><tr><th>Row</th><th>Codex's finding</th><th>My ruling</th></tr></thead>
+  <tbody>
+  <tr><td>U5</td><td>Worse than listed: the driver itself drops the stop obligation when a move's acknowledgement fails, and a later feed is admitted. Reproduced.</td><td><span class="chip c-ok">accept</span> Fix at the driver/executor boundary so no caller can forget it.</td></tr>
+  <tr><td>U3</td><td>27–57 mm is the tip macro's final net retract, not a worst case. The PLA sequence reaches +40 mm before ending at −57 mm, so re-extruding a fixed amount does not undo an interrupted macro.</td><td><span class="chip c-ok">accept</span> Needs a target-owned phase report. Until then: confirm stop and temperature, pause for inspection. My decision item U3 is withdrawn.</td></tr>
+  <tr><td>U1, M7, M9</td><td>The "continuity test" (extrude and watch the ACE) cannot distinguish a continuous strand from slack or a break being pushed together.</td><td><span class="chip c-ok">accept</span> State "continuity unestablished" or "possible detached filament" and pause; no automatic stub purge until a target qualifies one.</td></tr>
+  <tr><td>M1</td><td>An early arrival is normal when a source starts nearer; it does not identify a fragment. Pushing an unidentified obstruction through is not a safe default.</td><td><span class="chip c-ok">accept</span> Log an anomaly only; no push-through.</td></tr>
+  <tr><td>M8</td><td>During attribution, a candidate that is not the occupant should leave the inlet present, so "first source with no clear edge = stuck sensor" rejects ordinary attribution.</td><td><span class="chip c-ok">accept</span> My proposal was wrong.</td></tr>
+  <tr><td>M12, L9</td><td>"Old filament first, then the new one" breaks your hub jam rule. A saved phase records intent, not completion.</td><td><span class="chip c-ok">accept</span> A clear error in revision 2. Incoming first; if neither order can be justified, stop and ask.</td></tr>
+  <tr><td>F2, rule 8</td><td>No slot edge and a matching inlet do not prove nobody moved or cut the filament during the pause.</td><td><span class="chip c-ok">accept</span> Carry used budgets and history across RESUME; positions carry an uncertainty and a reseat invalidates them.</td></tr>
+  <tr><td>F6</td><td>Today's code already classifies a low count with sampling gaps as "failed". Reproduced; record-only, so harmless now.</td><td><span class="chip c-ok">accept</span> Evidence gaps become "unverified". This strengthens the case for not driving 5 reloads from it yet.</td></tr>
+  <tr><td>P8</td><td>Redefining CLEAR_PAUSE as "I loaded it by hand" silently changes an existing command.</td><td><span class="chip c-ok">accept</span> Keep CLEAR_PAUSE; keep the print's required tool separately; use the explicit confirm command. Decision item withdrawn.</td></tr>
+  <tr><td>P5, P14</td><td>A macro declaration does not make an arbitrary macro restartable. Blocking a T command in place holds the G-code lock that RESUME and CANCEL need.</td><td><span class="chip c-ok">accept</span> Keep the fail-closed path until a tested boundary exists; drop blocking in place.</td></tr>
+  <tr><td>L2, M2, M3, M6, U4</td><td>Wiggle, 5 × 10 mm pulls, ±10 mm matching, +15 °C, "net + 10 mm" are hypotheses, not established recipes.</td><td><span class="chip c-ok">accept</span> Candidate experiments, each qualified on hardware before it becomes automatic.</td></tr>
+  <tr><td>L3</td><td>One reserved retreat is not enough: the withdrawal may need several commands and stop time. Reserve a bounded cleanup envelope before the approach starts. Also, adding the 30 mm spring on every retry recreates the drift.</td><td><span class="chip c-ok">accept</span></td></tr>
+  <tr><td>U8</td><td>Wrong: the store validates reads and rejects corrupt, NaN, negative and oversized values. Reproduced.</td><td><span class="chip c-ok">accept</span> Row withdrawn.</td></tr>
+  <tr><td>F8, F9</td><td>A held commit already keeps the loaded record. A failed save is logged and shown, not silent.</td><td><span class="chip c-ok">accept</span> F8 becomes "load completed; stop recovery required". F9 policy (keep printing with a warning) still stands.</td></tr>
+  <tr><td>U9, U12, U13, F7, P9–P11</td><td>Various overstatements: see the review's section 4.</td><td><span class="chip c-ok">accept</span> The <code>TO_UNIT=1</code> ejection stays an explicit exception.</td></tr>
+  <tr><td>Uncaught errors in T</td><td>Any exception during a tool change is turned into a pause; the refusal policy says programming errors should propagate.</td><td><span class="chip c-unsound">partly disagree</span> Your rule is never end a print for a swap. I would still pause on an unknown error, but label it "internal error, no automatic retry" rather than let it end the print. Klipper safety errors still propagate.</td></tr>
+  </tbody></table></div>
+  <div class="card">
+    <h3>New failure paths from Codex (reproduced)</h3>
+    <ul>
+      <li><b>N1:</b> the inlet clears during the purge and the load still commits as verified. Refuse a verified commit until the head sensor reads filament again.</li>
+      <li><b>N2:</b> recovery accepts a verified load while the head sensor is unreadable. An unreadable configured sensor must not quietly behave like a sensorless head.</li>
+      <li><b>N3:</b> real travel is thrown away when a move fails a later check, so a position ledger would compute floors from a fictitious position.</li>
+      <li><b>N4:</b> ACE1 and other unmeasured units cannot do "measured remainder" recovery; they need their own bounded rule, or stop and ask.</li>
+      <li><b>N5:</b> <code>OPENACE_RECOVER</code> can move errored slots while a print is running.</li>
+      <li><b>N6:</b> no usable way to retry a failed standalone swap with the same parking and identity rules.</li>
+    </ul>
+  </div>
+  <div class="card prio">
+    <h3>Fix order (Codex's, which I adopt)</h3>
+    <ol>
+      <li><b>Close unsafe continuation:</b> a failed move keeps its stop obligation; no retry before a confirmed stop; typed retry eligibility; inlet loss or unreadability can't become a verified load (U5, N1, N2).</li>
+      <li><b>Pause and RESUME as one transaction:</b> pause once, typed replay, the print's required tool kept, fault acknowledged by generation (P1, P2, P4, P6, M11, M15).</li>
+      <li><b>Position uncertainty and bounded cleanup</b> for every move, both filaments, measured and unmeasured units (L2, L3, U6, N3, N4).</li>
+      <li><b>Attribution and identity:</b> retained identity, invalidated positions, standalone continuation (P7, N6).</li>
+      <li><b>Qualified target recovery contracts</b> (tip, capture, purge phases), safe refusals first.</li>
+      <li><b>Verification drives retries last</b>, once real false-failure data exists (F6).</li>
+    </ol>
+    <p style="color:var(--muted);font-size:13.5px">Every stage is tested for a fault during the recovery itself, not only a fault followed by a clean recovery.</p>
+  </div>
+  <div class="card decide">
+    <h3>Decisions for you (replacing the list at the bottom)</h3>
+    <ul>
+      <li><b>Fewer automatic recoveries at first.</b> Following Codex, many rows start as "confirm stop, gather evidence, pause with a precise instruction". A physical treatment becomes automatic only after it is qualified on the printer. That means more pauses than the Bambu-style behaviour you asked for, for now.</li>
+      <li><b>F6:</b> the automatic unload/reload on a failed purge check waits for real false-failure data.</li>
+      <li><b>Rule 5 wording:</b> hub clearance deliberately runs after the head sensor reads clear, so "no long retract unless the head sensor confirms filament" can't be literal. Proposed meaning: a long retract needs verified source attribution, a fresh clear transition from the unload, the source still gripped, confirmed stops, and a valid route bound.</li>
+      <li><b>Unknown internal errors during a swap:</b> pause (my view) or propagate (Codex's reading of the current policy).</li>
+      <li><b>F9:</b> keep printing after a failed save, with a warning.</li>
+    </ul>
+  </div>
+  <p style="color:var(--muted);font-size:13.5px">The diagrams still use first-draft concern tags (e.g. adaptive-load's [L-1] is now row L3, pause duplication is P6), and Codex found several edge errors. They'll be relabelled to these row IDs before any are used as acceptance specs.</p>
+</section></details>
+<details class="audit"><summary>Audit detail: A · Unloading the old filament</summary><section style="display:grid;gap:10px">
+  <h2>A · Unloading the old filament</h2>
+  <div class="tablebox"><table>
+  <thead><tr><th>ID</th><th>Problem path</th><th>What the code does today</th><th>Correct programmed recovery</th><th>If recovery fails</th><th>Plan</th></tr></thead>
+  <tbody>
+  <tr id="row-U0"><td>U0</td><td class="trig">Heat, select, park, quiet-sensor or persist step fails before anything moves</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><span class="chip c-new">added</span><br>Head marked unknown although nothing moved, so RESUME is then blocked (see F2).<span class="src">recovery.py:124-128</span></td>
+    <td class="fix">Nothing moved, so the head's state stays exactly as it was. Retry the step once (re-heat, re-park).</td>
+    <td class="fail">Pause; RESUME retries from the start.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-U1"><td>U1</td><td class="trig">Head sensor reads no filament before tip shaping, although the head is recorded loaded</td>
+    <td class="today"><span class="chip c-missing">no recovery</span><br>Pauses.<span class="src">unload.py:247</span></td>
+    <td class="fix">The filament is not continuous: runout, a snap, or a dead sensor. A stub may still sit in the gears.
+      <br>1. ACE slot empty: runout, stop.
+      <br>2. Otherwise feed forward in short probes with contact detection.
+      <br>3. On arrival, test continuity: extrude 10–15 mm while watching the ACE. Continuous: unload normally.
+      <br>4. Not continuous: purge the stub out through the nozzle (bounded by the head's own length), then treat the ACE-side filament as still owing its clearance.</td>
+    <td class="fail">Pause: "reload slot N", or "stub in head will not extrude".</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-U2"><td>U2</td><td class="trig">Feed assist cannot be confirmed off before unloading</td>
+    <td class="today"><span class="chip c-ok">sound</span><br>One stop retry, then pause holding the stop; no motion.<span class="src">unload.py:252-257</span></td>
+    <td class="fix">Keep. RESUME confirms the stop and then redoes the swap.</td>
+    <td class="fail">Pause.</td><td><span class="chip c-pause">in stage 5</span></td></tr>
+  <tr id="row-U3"><td>U3</td><td class="trig">Tip-shaping macro rejected or fails</td>
+    <td class="today"><span class="chip c-missing">no recovery</span><br>Pauses immediately.<span class="src">unload.py:302-324</span></td>
+    <td class="fix">Rejected before any move (e.g. below temperature): re-heat, retry once. Failed mid-macro: re-extrude the macro's known worst-case retract (27–57 mm by material) over the purge bucket, then retry the tip shape once.</td>
+    <td class="fail">Pause with the extruder held.</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-U4"><td>U4</td><td class="trig">Reverse finishes but the head sensor still reads filament</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Retried by message wording, including the message that says "inspect the head before any further motion".<span class="src">unload.py:354, select.py:998</span></td>
+    <td class="fix">If the ACE measured its reverse, the sensor is stuck <i>or</i> the filament broke above the head: no further motion. If the tip is gripped, first re-extrude by the extruder's own net retract plus 10 mm to bring the tip back into the melt zone (+10–15 °C). Only then redo the tip shape, as one of <code>unload_attempts</code>. Never re-shape a tip already pulled into the cold zone.</td>
+    <td class="fail">Pause: "sensor stuck or filament broken above head H" / "tip stuck in extruder".</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-U5"><td>U5</td><td class="trig">ACE reverse command faults or times out</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Returns with no stop and no stop obligation; the retry moves the same slot again.<span class="src">unload.py:168-172</span></td>
+    <td class="fix">Always confirm a stop first. Confirmed: credit the measured travel and retry only the remainder. Unconfirmed: no further motion on that unit.</td>
+    <td class="fail">Pause holding the stop; RESUME recovers it first.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-U6"><td>U6</td><td class="trig">Hub-clearance retract makes no progress</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Each no-progress probe can be a full 1500 mm chunk. With a silent encoder, about 25 of them before the slot-empty flag stops it.<span class="src">unload.py:118, 400-436; edge_feed.py:32-35</span></td>
+    <td class="fix">Cap each probe after a no-progress move at 50 mm, so a silent encoder costs at most 5 × 50 mm. Command only the measured remainder, clamped to the source's floor (<code>feeder_hold_mm</code>).</td>
+    <td class="fail">Leave the source at its last measured position, pause with it reported.</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-U7"><td>U7</td><td class="trig">Slot empty, or slot state unreadable, during a reverse</td>
+    <td class="today"><span class="chip c-unsound">latent</span><span class="chip c-rev">revised</span><br>The next guard catches an empty slot, but an unreadable flag (<code>None</code>) passes. The retry loop also keeps running after the operation was already aborted by the event.<span class="src">unload.py:395; recovery.py:230-249</span></td>
+    <td class="fix">Treat unreadable as stop: re-read after a bounded settle. The loop checks whether its operation has already ended. Keep the slot's filament identity.</td>
+    <td class="fail">Pause: "reseat slot N, then RESUME".</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-U8"><td>U8</td><td class="trig">Learned clearance corrupt or out of range</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Used unchecked; a corrupt store raises out of the selection.<span class="src">select.py:352-355</span></td>
+    <td class="fix">Validate when read. Invalid: ignore it and use the learn path with the capped extension.</td>
+    <td class="fail">Pause before any motion.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-U9"><td>U9</td><td class="trig">Standalone <code>OPENACE_UNLOAD</code> on a hub head with no learned clearance</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>No hub clearance at all, yet the head is recorded verified empty. The next load hits the old tail in the hub.<span class="src">unload.py:412-416, unload_only.py:134</span></td>
+    <td class="fix">Straight after the fresh clear edge, in the same operation, roll back the default distance (900 mm, or learned), measured and clamped to the floor. Record the measured clearance.</td>
+    <td class="fail">Pause with the tail position reported.</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-U10"><td>U10</td><td class="trig">Retry after a failed attempt</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>The temperature guard is dropped on retries.<span class="src">unload.py:300</span></td>
+    <td class="fix">Keep the temperature guard on every attempt.</td><td class="fail">n/a</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-U11"><td>U11</td><td class="trig">Re-seat before an unload retry</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Each re-seat gets a fresh 1800 s / 300-probe budget; 4 retries multiply it.<span class="src">select.py:1045-1055, 1141</span></td>
+    <td class="fix">All attempts share one selection deadline and one travel budget.</td><td class="fail">Pause when the shared budget ends.</td><td><span class="chip c-pause">in stage 5</span></td></tr>
+  <tr id="row-U12"><td>U12</td><td class="trig">Tip macro's assist hook in <code>pairs</code> mode</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Arms a rollback assist regardless of mode.<span class="src">unload.py:438-476</span></td>
+    <td class="fix">Arm only in rollback-assist mode.</td><td class="fail">n/a</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-U13"><td>U13</td><td class="trig"><code>OPENACE_UNLOAD TO_UNIT=1</code> walk-back, and RECOVER's automatic 1 mm rollback</td>
+    <td class="today"><span class="chip c-unsound">exception</span><span class="chip c-new">added</span><br>Both retract without head-sensor confirmation; the 1 mm rollback runs on every connected unit, including ones not involved.<span class="src">unload_only.py:153-175; drivers/runtime.py:401-445</span></td>
+    <td class="fix">The walk-back is operator-requested: keep it, but clamp it to the floor and stop on slot-empty. Limit the error-clearing rollback to the operation's own slots.</td><td class="fail">n/a</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  </tbody></table></div>
+</section></details>
+<details class="audit"><summary>Audit detail: B · Bringing the new filament to the head</summary><section style="display:grid;gap:10px">
+  <h2>B · Bringing the new filament to the head</h2>
+  <div class="tablebox"><table>
+  <thead><tr><th>ID</th><th>Problem path</th><th>What the code does today</th><th>Correct programmed recovery</th><th>If recovery fails</th><th>Plan</th></tr></thead>
+  <tbody>
+  <tr id="row-L1"><td>L1</td><td class="trig">Filament never reaches the head sensor (tube disconnected, spool not gripping)</td>
+    <td class="today"><span class="chip c-missing">no recovery</span><br>Hub path: over-distance retract and retry. Plain edge feed (ACE1, non-assist): no pull-back, no retry.<span class="src">edge_feed.py:229-362, select.py:912</span></td>
+    <td class="fix">Pull back the measured forward distance to the attempt's park position, then retry. After one over-distance with a complete pull-back, allow one retry. A second over-distance at a similar length means a disconnected tube (see M5): no more feeding.</td>
+    <td class="fail">Park, pause: "tube disconnected between slot N and head H?".</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-L2"><td>L2</td><td class="trig">New filament meets resistance in the hub</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Retreat is always ≥ 80 mm with no floor; the old filament is extended 100 mm each time, up to 4 (saved) or 30 (learn) times. This is the 2026-09-28 stall.<span class="src">adaptive_flow.py:416-491</span></td>
+    <td class="fix">New filament back to one fixed park position first (hub jam rule). Extend the old one at most 100 mm in total, a cap that carries across RESUME. After that, vary the approach instead of repeating it: slower, a short wiggle, or the other feed mode. Two contacts at the same measured position (±10 mm) with the old filament in different places mean the obstruction is not the old filament: stop extending it.</td>
+    <td class="fail">Park both at known positions; pause with the positions, or "obstruction in slot N's own branch".</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-L3"><td>L3</td><td class="trig">Attempt or time budget runs out right after a contact</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Returns before retreating; the new filament is left pressed into the hub.<span class="src">adaptive_flow.py:334, 416-418; select.py:1117</span></td>
+    <td class="fix">Every contact reserves one retreat of its measured forward distance plus the 30 mm spring, clamped to the floor. It runs only if the stop was confirmed, the unit is still the same connected session, and nobody pressed stop.</td>
+    <td class="fail">Any gate fails: no motion, pause, record "new filament possibly in hub".</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-L4"><td>L4</td><td class="trig">Contact with a single source and no occupant (e.g. after RESUME)</td>
+    <td class="today"><span class="chip c-missing">no recovery</span><br>Stops on the first contact.<span class="src">adaptive_flow.py:467-468</span></td>
+    <td class="fix">Pull back to park, retry within <code>load_attempts</code> with the L2 variations.</td>
+    <td class="fail">Park, pause.</td><td><span class="chip c-pause">in stage 5</span></td></tr>
+  <tr id="row-L5"><td>L5</td><td class="trig">Contact on the fast leg (single-source load)</td>
+    <td class="today"><span class="chip c-missing">no recovery</span><br>Pulls back, then fails without retrying.<span class="src">select.py:1150-1155</span></td>
+    <td class="fix">Treat it as an ordinary contact (L2/L4).</td><td class="fail">Park, pause.</td><td><span class="chip c-pause">in stage 5</span></td></tr>
+  <tr id="row-L6"><td>L6</td><td class="trig">During post-restart identification, a source will not retract</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Assumed "already at its retract limit"; the next filament is moved through the same hub.<span class="src">adaptive_flow.py:260</span></td>
+    <td class="fix">No assumption. If it did not move, it may be jammed at the hub: stop moving other sources.</td>
+    <td class="fail">Pause: "slot N did not retract; check the hub".</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-L7"><td>L7</td><td class="trig">Failure classified by message wording</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Fast leg, probe, nudge, pre-clear and unload retry all match strings.<span class="src">select.py:998, 1089; adaptive.py:278</span></td>
+    <td class="fix">Typed outcomes from the motion layer: no progress, contact, arrived, fault, stop unconfirmed.</td><td class="fail">n/a</td><td><span class="chip c-pause">in stage 5</span></td></tr>
+  <tr id="row-L8"><td>L8</td><td class="trig">Slot runs empty while feeding (spool ran out)</td>
+    <td class="today"><span class="chip c-ok">mostly sound</span><br>The guard stops; in a print it pauses, outside a print it raises and the identity is dropped.</td>
+    <td class="fix">Stop, keep identity, pause "load a new spool in slot N". RESUME redoes the load.</td><td class="fail">Pause.</td><td><span class="chip c-pause">in stage 5</span></td></tr>
+  <tr id="row-L9"><td>L9</td><td class="trig">ACE disconnects during a swap</td>
+    <td class="today"><span class="chip c-ok">sound</span><br>Stop cannot be confirmed; operation held; print paused; auto-reconnect.</td>
+    <td class="fix">Keep. After reconnect, what matters is where it disconnected. During the feed: find the new filament again by forward arrival only. During the hub clearance: the old filament may still be in the hub, so pre-clear it with measurement before any forward move.</td>
+    <td class="fail">Pause.</td><td><span class="chip c-rev">revised</span></td></tr>
+  </tbody></table></div>
+</section></details>
+<details class="audit"><summary>Audit detail: C · Capture, purge, verification and commit</summary><section style="display:grid;gap:10px">
+  <h2>C · Capture, purge, verification and commit</h2>
+  <div class="tablebox"><table>
+  <thead><tr><th>ID</th><th>Problem path</th><th>What the code does today</th><th>Correct programmed recovery</th><th>If recovery fails</th><th>Plan</th></tr></thead>
+  <tbody>
+  <tr id="row-F1"><td>F1</td><td class="trig">Extruder does not grab the filament (capture shortfall)</td>
+    <td class="today"><span class="chip c-missing">no recovery</span><br>Fails straight away; head marked unknown.<span class="src">select.py:1253-1288</span></td>
+    <td class="fix">The gears may already grip it, so never pull with the ACE alone. Paired reverse (extruder and ACE together) at load temperature to a fresh inlet clear edge, re-feed, retry capture within <code>load_attempts</code>. After two shortfalls at the same step, the tip is chewed: offset the next capture or stop.</td>
+    <td class="fail">Pause; record "slot N engaged k mm" or "slot N above the inlet", whichever the evidence shows.</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-F2"><td>F2</td><td class="trig">Any failure after the filament reached the head</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Head becomes unknown with the sensor reading filament. RESUME refuses until you run <code>OPENACE_RECOVER … CONFIRM=1</code>.<span class="src">recovery.py:111-128, 462</span></td>
+    <td class="fix">Record which slot is where, with an evidence stamp: unit session, slot presence, inlet level, and a count of slot events. At RESUME, trust it only if nothing changed: no slot edge on that hub, no reconnect to a different device, same inlet level. Otherwise run the existing attribution test (small retract of slot N, watch for a matching clear edge).</td>
+    <td class="fail">Ask you to confirm only when the test is impossible.</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-F3"><td>F3</td><td class="trig">Heater does not reach load temperature in 300 s</td>
+    <td class="today"><span class="chip c-missing">no recovery</span><br>Pause, head unknown.</td>
+    <td class="fix">No filament motion; keep the known position. One re-heat retry with a longer wait (heater safety stays Klipper's job). Drop to standby while paused so the filament does not cook.</td>
+    <td class="fail">Pause; RESUME re-heats and continues.</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-F4"><td>F4</td><td class="trig">Buffer assist does not acknowledge start (3 s)</td>
+    <td class="today"><span class="chip c-missing">no recovery</span><br>Assist fault, pause.</td>
+    <td class="fix">Confirm the stop, retry the start once. The print needs the assist running, so don't fall back to finite feed moves on a buffer-assist unit.</td>
+    <td class="fail">Pause with filament recorded in the extruder.</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-F5"><td>F5</td><td class="trig">Purge macro (finish_load) fails</td>
+    <td class="today"><span class="chip c-missing">no recovery</span><br>Pause, head unknown, RESUME blocked (F2).</td>
+    <td class="fix">Read how far the load got from the extrusion figure the purge macro publishes. Re-run the purge once with verification open. If the ACE barely moves while the extruder reports extrusion, suspect a clog: do not auto-unload a possibly ground filament.</td>
+    <td class="fail">Pause: "nozzle clog suspected on head H" or the purge error.</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-F6"><td>F6</td><td class="trig">Purge verification fails: ACE fed less than 30% of what the nozzle extruded</td>
+    <td class="today"><span class="chip c-ok">record only</span><br>Logged; load still commits (stage 4).<span class="src">select.py:979-981</span></td>
+    <td class="fix">First a diagnostic 10–20 mm re-purge with the window open. The ACE now follows: it was tube slack, commit. It still does not: unload with the tip-shaping recipe, reload, re-verify, as one of your 5 attempts. The automatic reload turns on only once qualification data shows false failures are near zero. There is only one live data point today.</td>
+    <td class="fail">Park, pause naming clog / slip / break; RESUME gets 5 fresh tries.</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-F7"><td>F7</td><td class="trig">Verification has no evidence (firmware unqualified, counters unreadable)</td>
+    <td class="today"><span class="chip c-ok">sound</span><br>Commits; missing evidence is not a failure.</td>
+    <td class="fix">Keep.</td><td class="fail">n/a</td><td><span class="chip c-pause">in stage 5</span></td></tr>
+  <tr id="row-F8"><td>F8</td><td class="trig">A late stop fault arrives just as a successful load commits</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Reported as a failed swap although the filament is loaded.<span class="src">select.py:466-473</span></td>
+    <td class="fix">Commit the load as loaded, then pause for the stop only. If the unconfirmed stop is on the loaded slot, RESUME re-checks the inlet and that nothing moved before continuing.</td>
+    <td class="fail">Pause.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-F9"><td>F9</td><td class="trig">Saving the loaded state to disk fails</td>
+    <td class="today"><span class="chip c-unsound">silent</span><br>Result ignored; disk still says "interrupted".<span class="src">select.py:981</span></td>
+    <td class="fix">Retry the save at once and check free space. Keep printing (memory is right, disk errs safe). Warn that the next tool change will pause unless storage is fixed.</td>
+    <td class="fail">Warning; the next swap pauses at its own save.</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-F10"><td>F10</td><td class="trig">Quieted runout sensor not restored after a swap</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><span class="chip c-new">added</span><br>Noted in the message, success still reported; the print runs with runout detection off.<span class="src">select.py:991-994</span></td>
+    <td class="fix">Retry the restore once.</td>
+    <td class="fail">Pause: runout protection is off.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  </tbody></table></div>
+</section></details>
+<details class="audit"><summary>Audit detail: D · Physical failures the first draft missed</summary><section style="display:grid;gap:10px">
+  <h2>D · Physical failures the first draft missed</h2>
+  <div class="tablebox"><table>
+  <thead><tr><th>ID</th><th>Problem path</th><th>What the code does today</th><th>Correct programmed recovery</th><th>If recovery fails</th><th>Plan</th></tr></thead>
+  <tbody>
+  <tr id="row-M1"><td>M1</td><td class="trig">Loose fragment in the hub or tube (the old filament snapped during clearance)</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Unload reports success. The new feed either hits the fragment (and extends the innocent old filament) or pushes it ahead and "arrives" early, contaminating the part.</td>
+    <td class="fix">Flag an early arrival: forward travel well short of the learned reference. Capture anyway, double the purge, log "fragment suspected". A contact after the old filament is confirmed clear does not extend it: one push-through (the fragment goes out as purge).</td>
+    <td class="fail">Pause: "possible fragment between hub and head H".</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M2"><td>M2</td><td class="trig">Both filaments wedged in the hub outlet; the new one will not retract</td>
+    <td class="today"><span class="chip c-missing">no recovery</span><br>"Could not be pulled all the way back" → pause.<span class="src">adaptive_flow.py:445-449</span></td>
+    <td class="fix">Short back-offs of the new filament only: 5 × 10 mm, confirmed stops, measured. Never touch the old one while the new one is stuck.</td>
+    <td class="fail">Pause with both positions; no further motion.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M3"><td>M3</td><td class="trig">Tangled or dragging spool</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Treated as a hub contact: retries tighten the tangle and the old filament is extended for nothing.</td>
+    <td class="fix">Contacts at the same source-side position whatever the old filament's position, or a retract with no progress while the inlet is clear, mean the problem is upstream. Stop after 2.</td>
+    <td class="fail">Pause: "slot N spool tangled or dragging".</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M4"><td>M4</td><td class="trig">Filament ground at the ACE gear</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Five pushes per call, times retries, times RESUMEs, all on the same worn spot.</td>
+    <td class="fix">Count no-progress at the same source position across the whole selection, not per call. Bench-test whether the encoder measures filament or motor.</td>
+    <td class="fail">Pause: "filament ground at slot N; cut past the damage and reseat".</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M5"><td>M5</td><td class="trig">PTFE tube popped at the hub or head intake</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Each retry spills learned + 300 mm of loose filament near the moving gantry.</td>
+    <td class="fix">See L1: after the second over-distance, stop. During unload, a clear edge far earlier than usual raises a fitting warning.</td>
+    <td class="fail">Pause: "tube disconnected?".</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M6"><td>M6</td><td class="trig">Nozzle clog during capture or purge</td>
+    <td class="today"><span class="chip c-unsound">undetected</span><br>The extruder skips; the purge "succeeds"; verification is record-only.</td>
+    <td class="fix">Verification failure plus near-zero ACE feed: heat +15 °C, one 10 mm re-purge. Never auto-unload a ground filament.</td>
+    <td class="fail">Pause: "nozzle clog suspected".</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M7"><td>M7</td><td class="trig">Head sensor fails absent mid-print (dead switch, loose connector)</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>False runout pause; RESUME marks a loaded head empty from that one reading, then feeds new filament into it.<span class="src">recovery.py:448-450</span></td>
+    <td class="fix">Never downgrade loaded to empty on the sensor alone while the slot is present. Test continuity: extrude 5–10 mm and watch the ACE. It moves: keep "loaded", report a sensor fault.</td>
+    <td class="fail">Pause: "inlet sensor on head H disagrees with the loaded filament".</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M8"><td>M8</td><td class="trig">Head sensor stuck present</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Covered piecemeal; post-restart identification still pulls every source back 50 mm, but the inlet can never clear.</td>
+    <td class="fix">After the first source whose measured retract gives no clear edge while its slot is present, stop: no more sources moved.</td>
+    <td class="fail">Pause: "inlet sensor stuck present".</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M9"><td>M9</td><td class="trig">Spool runs out mid-print</td>
+    <td class="today"><span class="chip c-ok">works by luck</span><br>Pause; RESUME records "empty" although a stub is in the gears; the reload pushes it through.</td>
+    <td class="fix">Record "stub below the inlet, same material". The reload feeds, captures and purges normally; no clearance owed for the old tail.</td>
+    <td class="fail">Pause.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M10"><td>M10</td><td class="trig">RESUME pressed without fixing anything</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Fresh budgets each time; extensions, retreats and grinding accumulate without limit.</td>
+    <td class="fix">5 fresh attempts per RESUME, but positions, floors, the extension cap and the grind counters carry over (rule 8). If nothing changed since the last failure, say so.</td>
+    <td class="fail">Pause at the floor: "no change detected since the last attempt".</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M11"><td>M11</td><td class="trig">RESUME pressed twice, or while not paused</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>A second RESUME mid-print runs recovery and re-selects the current tool while printing.<span class="src">openace_lifecycle.py:584-596</span></td>
+    <td class="fix">Do nothing unless the print is paused and no RESUME is already running.</td>
+    <td class="fail">n/a</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M12"><td>M12</td><td class="trig">Power loss mid-swap</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Disk says "interrupted"; which two filaments may be in the hub is not recorded.</td>
+    <td class="fix">Before each phase, write down which slots are involved. On restart both are suspects: pre-clear the old one first, then the new one, measured and floor-clamped, before any forward move.</td>
+    <td class="fail">Pause; ask to confirm.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M13"><td>M13</td><td class="trig">ACE firmware slot error (feed, rollback, assist, preload, motor)</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>RECOVER sends a 1 mm clearing rollback on every unit; <code>motor_error</code> cannot be cleared.</td>
+    <td class="fix">Clear only the operation's own slots, confirm the stop, retry within attempts. <code>motor_error</code> is not retryable.</td>
+    <td class="fail">Pause naming the error code.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M14"><td>M14</td><td class="trig">ACE busy (drying mode, front panel, another host)</td>
+    <td class="today"><span class="chip c-missing">no recovery</span><br>Treated as a failed move.</td>
+    <td class="fix">Classify as "unit busy", wait a bounded time, retry once without using an attempt.</td>
+    <td class="fail">Pause: "ACE unit busy".</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M15"><td>M15</td><td class="trig">An async pause (spool lost, link lost while printing) fails</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Only logged; the print keeps going without assist or filament.<span class="src">openace.py:2430-2431</span></td>
+    <td class="fix">Retry the native pause once; never continue silently.</td>
+    <td class="fail">The P14 halt.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-M16"><td>M16</td><td class="trig">Assist keeps feeding after a pause (ACE2 feeds without limit when nothing pulls; the 2026-09-19 incident)</td>
+    <td class="today"><span class="chip c-unsound">no alarm</span><br>An unconfirmed stop becomes an obligation; no operator-facing alarm.</td>
+    <td class="fix">Highest-severity notice: openACE cannot stop it; power off or unplug the ACE.</td>
+    <td class="fail">Operator action.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  </tbody></table></div>
+</section></details>
+<details class="audit"><summary>Audit detail: E · Pause, RESUME and RECOVER</summary><section style="display:grid;gap:10px">
+  <h2>E · Pause, RESUME and RECOVER</h2>
+  <div class="tablebox"><table>
+  <thead><tr><th>ID</th><th>Problem path</th><th>What the code does today</th><th>Correct programmed recovery</th><th>If recovery fails</th><th>Plan</th></tr></thead>
+  <tbody>
+  <tr id="row-P1"><td>P1</td><td class="trig">ACE disconnects (or a motion fault) during a print; you reconnect and press RESUME</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>The latched fault makes every RESUME raise and re-pause; only CANCEL_PRINT clears it. No test covers it.<span class="src">openace.py:1790, 2010; refusal.py:56</span></td>
+    <td class="fix">RESUME is your acknowledgement: run recovery, and if it succeeds, clear the latch and continue.</td>
+    <td class="fail">Stay paused with the reason shown.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-P2"><td>P2</td><td class="trig">A T or M109 line from the file is refused and saved for replay</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Never cleared. ZR: every RESUME redoes the swap and stays paused silently. U1: RESUME says to cancel the print.<span class="src">openace.py:2097, 2351</span></td>
+    <td class="fix">Replay the line through the normal selection; clear the record when it succeeds.</td>
+    <td class="fail">Stay paused with the reason shown.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-P3"><td>P3</td><td class="trig">Power-loss resume, then <code>OPENACE_JOB_MAP</code>, then RESUME</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>The swallowed tool change is dropped as "another job".<span class="src">openace.py:2332, 2540</span></td>
+    <td class="fix">JOB_MAP adopts the pending record; RESUME performs the swallowed tool change.</td><td class="fail">Stay paused.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-P4"><td>P4</td><td class="trig"><code>OPENACE_UNLOAD</code> fails while the print is paused</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Pause record has no tool; RESUME can print with an empty nozzle.<span class="src">unload_only.py:132; openace.py:2525, 2543</span></td>
+    <td class="fix">Keep the tool the print needs in the pause record; RESUME reloads it.</td><td class="fail">Stay paused.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-P5"><td>P5</td><td class="trig">A swap fails inside a vendor macro openACE does not know about (all of them on the U1)</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Pauses in place, then the rest of the macro keeps running (2026-09-22). The other branch (UNWIND_UNPROTECTED) ends the print.<span class="src">openace.py:1852, 2067-2077</span></td>
+    <td class="fix">Declare every tool-changing macro per printer as a protected boundary so it unwinds and replays. Warn at startup about unknown tool-changing macros. Then remove the print-ending branch.</td>
+    <td class="fail">Pause.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-P6"><td>P6</td><td class="trig">A failed swap pauses the print</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>An async PAUSE and a synchronous one: the vendor PAUSE macro can run twice and may overwrite the saved resume position.<span class="src">openace.py:2401-2431, 1838-1865</span></td>
+    <td class="fix">One pause path; the async path checks at run time whether the print is already paused.</td><td class="fail">n/a</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-P7"><td>P7</td><td class="trig">Spool reseated outside a print, or during a standalone pause</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Identity dropped; the next load fails with "no load temperature".<span class="src">recovery.py:237</span></td>
+    <td class="fix">Keep the identity while a failed-swap park record is open (approved). Otherwise the error names the reseat. Log every reinsert in the pause message, since a different material in the same slot would get the wrong temperatures.</td><td class="fail">n/a</td><td><span class="chip c-pause">in stage 5</span></td></tr>
+  <tr id="row-P8"><td>P8</td><td class="trig"><code>OPENACE_RECOVER CLEAR_PAUSE=1</code>, then RESUME</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Resumes on the previous tool.<span class="src">openace.py:2605-2612</span></td>
+    <td class="fix">CLEAR_PAUSE confirms the paused tool as hand-loaded, and is rejected if the inlet is clear or the slot empty. RESUME then only restarts the assist and purges.</td><td class="fail">Stay paused.</td><td><span class="chip c-rev">revised</span></td></tr>
+  <tr id="row-P9"><td>P9</td><td class="trig">A unit the print does not use is disconnected</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Blocks RESUME.<span class="src">openace.py:2514</span></td>
+    <td class="fix">Only units the print uses must be connected.</td><td class="fail">n/a</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-P10"><td>P10</td><td class="trig">Automatic reconnect replaces the driver</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Pending stop obligations are not carried over (the manual path does it).<span class="src">openace.py:635 vs 2947</span></td>
+    <td class="fix">Carry them over on every reconnect path.</td><td class="fail">n/a</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-P11"><td>P11</td><td class="trig">Klipper restarts with stops outstanding</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br>Stop obligations are memory-only; ACE1 units get no stop at reopen.</td>
+    <td class="fix">Stop every slot on every unit when it reopens, before any other command.</td><td class="fail">Hold the unit.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-P12"><td>P12</td><td class="trig">Error text after a pause</td>
+    <td class="today"><span class="chip c-unsound">unsound</span><br><code>last_error</code> is never cleared by a good RESUME, and everything is labelled "buffer assist". The latch and replay record are not in status, so P1/P2 look like a RESUME that does nothing.</td>
+    <td class="fix">Tag each error with its origin, clear it when that operation succeeds, and show the latch and replay state in status.</td><td class="fail">n/a</td><td><span class="chip c-pause">partly</span></td></tr>
+  <tr id="row-P13"><td>P13</td><td class="trig">Routed <code>M104/M109 T=</code> with a bad tool, or a vendor LOAD/UNLOAD macro called from the file</td>
+    <td class="today"><span class="chip c-unsound">ends print</span><br>Raises a G-code error from a file line.<span class="src">openace_heater.py:162, 173</span></td>
+    <td class="fix">Pause through the refusal path, like a T line.</td><td class="fail">Pause.</td><td><span class="chip c-gap">not in stage 5</span></td></tr>
+  <tr id="row-P14"><td>P14</td><td class="trig">The PAUSE itself cannot be confirmed</td>
+    <td class="today"><span class="chip c-ok">accept</span><br>G-code error; the print ends.</td>
+    <td class="fix">Retry the native pause once. Then evaluate blocking the tool-change command in place instead: heaters at standby, abort webhook still live, so you can intervene. End the print only if blocking is impossible.</td>
+    <td class="fail">Halt.</td><td><span class="chip c-rev">revised</span></td></tr>
+  </tbody></table></div>
+</section></details><script>
+const search=document.getElementById('search'), groups=[...document.querySelectorAll('details.audit')];
+search.addEventListener('input',()=>{const q=search.value.trim().toLowerCase();let count=0;for(const group of groups){let hit=false;for(const row of group.querySelectorAll('tbody tr')){const yes=!q||row.textContent.toLowerCase().includes(q);row.hidden=!yes;if(q&&yes){hit=true;count++;}}group.hidden=!!q&&!hit;group.open=!!q&&hit;}document.getElementById('search-note').textContent=q?count+' matching rows. Historical proposals still require the current track contract.':'Search opens matching sections. Clear it to return to the reading guide.';});
+function revealAnchor(){const el=document.getElementById(location.hash.slice(1));if(el){let p=el.parentElement;while(p){if(p.tagName==='DETAILS')p.open=true;p=p.parentElement;}el.scrollIntoView();}}window.addEventListener('hashchange',revealAnchor);if(location.hash)revealAnchor();
+</script></main></body></html>

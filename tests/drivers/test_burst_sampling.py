@@ -227,7 +227,7 @@ def test_unfinished_window_expires_and_polling_returns_to_idle(driver_rig):
     assert r.driver.begin_assist_window(0, op, "window-expire", "feed", .2,
                                         lambda ok, why: ready.append(ok)).ok
     assert r.run(lambda: ready)
-    r.driver._burst_windows["window-expire"].opened_at -= 31
+    r.driver._burst_windows["window-expire"].opened_at -= 601
     r.driver.poll()
     assert not r.driver._burst_windows
     assert r.driver.next_poll_interval() == IDLE_POLL_S

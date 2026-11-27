@@ -123,7 +123,7 @@ def test_single_attempt_classifier_has_all_five_public_verdicts():
     assert classify_load_verification(1, 5, .3, target, None, "baseline timed out").verdict == VERIFY_UNVERIFIED
 
 
-def test_failed_single_attempt_verification_is_published_but_still_commits_load(rig, caplog):
+def test_failed_single_attempt_verification_is_published_and_fails_the_load(rig, caplog):
     caplog.set_level("INFO")
     coordinator, unit, printer = rig["coord"], rig["unit"], rig["printer"]
     unit.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True),
@@ -132,14 +132,14 @@ def test_failed_single_attempt_verification_is_published_but_still_commits_load(
     printer.finish_load_report = {"extruded_mm": 100.0, "complete": True, "source": "target"}
     coordinator.config.print_active = lambda: True
     outcome = coordinator.select_tool(0)
-    assert outcome.ok, outcome
+    # 2026-11-26: a purge the unit did not feed is a failed feed, not a committed load.
+    assert not outcome.ok and outcome.stage == "finish_load" and "30 mm" in outcome.reason, outcome
     assert coordinator.load_verify == {
-        "attempt": 1, "of": 5, "verdict": "failed", "extruded_mm": 100.0,
+        "attempt": 1, "of": 1, "verdict": "failed", "extruded_mm": 100.0,
         "required_mm": 30.0, "ace_lower_bound_mm": 5.0,
         "sampler_verdict": "activity", "gaps": 0, "reset_epochs": 0,
         "reason": "ACE movement was below the verification threshold",
     }
     load = coordinator.loaded.get("h0")
-    assert load.state == "loaded" and load.verified and load.evidence == Evidence.BOTH
-    assert coordinator.buffer_owners["h0"].state == "enabled"
+    assert load.state == "unknown" and load.evidence == Evidence.IN_TRANSIT
     assert "load verification samples" in caplog.text

@@ -1,0 +1,370 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Historical snapshot \u00b7 original architecture",
+    "output": "openace-proposed.html",
+    "quality_profile": "showcase",
+    "views": [
+      {
+        "id": "print-path",
+        "label": "Tool command path",
+        "focus": [
+          "orca",
+          "moonraker",
+          "openace",
+          "model",
+          "coordinator",
+          "adapter",
+          "vendor_t",
+          "ace_transport",
+          "ace_units"
+        ],
+        "note": "Binding resolves once. Coordinator selects the physical head, parks, then changes filament and waits for final readiness."
+      },
+      {
+        "id": "config-path",
+        "label": "Configuration and inventory",
+        "focus": [
+          "orca",
+          "moonraker",
+          "openace",
+          "savevars",
+          "lane_data"
+        ],
+        "note": "Klipper owns wiring/default maps and publishes lane_data. Persisted configuration never proves physical loaded state."
+      },
+      {
+        "id": "feedback",
+        "label": "Hardware feedback",
+        "focus": [
+          "coordinator",
+          "ace_transport",
+          "adapter",
+          "vendor_t",
+          "ace_units"
+        ],
+        "note": "Session-correlated events and barriers govern reservations. Native macro waits yield to the reactor but hold the G-code mutex."
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "orca",
+      "type": "external",
+      "label": "OrcaSlicer",
+      "sublabel": "sync \u00b7 print start",
+      "pos": [
+        40,
+        300
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "moonraker",
+      "type": "backend",
+      "label": "Moonraker",
+      "sublabel": "HTTP API",
+      "pos": [
+        280,
+        300
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "lane_data",
+      "type": "database",
+      "label": "lane_data",
+      "sublabel": "Moonraker DB",
+      "pos": [
+        280,
+        500
+      ],
+      "size": [
+        120,
+        60
+      ],
+      "tag": "AFC schema"
+    },
+    {
+      "id": "openace",
+      "type": "backend",
+      "label": "openace.py",
+      "sublabel": "commands \u00b7 T<n>",
+      "pos": [
+        520,
+        300
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "model",
+      "type": "backend",
+      "label": "Core model",
+      "sublabel": "pure Python",
+      "pos": [
+        520,
+        110
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "protocol",
+      "type": "backend",
+      "label": "Protocol",
+      "sublabel": "ACE / ACE 2 frames",
+      "pos": [
+        1000,
+        110
+      ],
+      "size": [
+        120,
+        60
+      ],
+      "tag": "ported codecs"
+    },
+    {
+      "id": "savevars",
+      "type": "database",
+      "label": "save_variables",
+      "sublabel": "config \u00b7 identity",
+      "pos": [
+        520,
+        500
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "adapter",
+      "type": "backend",
+      "label": "Printer adapter",
+      "sublabel": "Printer API",
+      "pos": [
+        760,
+        500
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "vendor_t",
+      "type": "backend",
+      "label": "Klipper printer",
+      "sublabel": "macros \u00b7 sensors",
+      "pos": [
+        760,
+        700
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "ace_transport",
+      "type": "backend",
+      "label": "ACE drivers",
+      "sublabel": "FilamentUnit API",
+      "pos": [
+        1000,
+        300
+      ],
+      "size": [
+        120,
+        60
+      ]
+    },
+    {
+      "id": "ace_units",
+      "type": "external",
+      "label": "ACE units",
+      "sublabel": "USB, 4 slots each",
+      "pos": [
+        1220,
+        300
+      ],
+      "size": [
+        120,
+        60
+      ],
+      "tag": "explicit binding"
+    },
+    {
+      "id": "coordinator",
+      "type": "backend",
+      "label": "Coordinator",
+      "sublabel": "heat \u00b7 unload \u00b7 load",
+      "pos": [
+        760,
+        300
+      ],
+      "size": [
+        120,
+        60
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Printer host (Linux board)",
+      "wraps": [
+        "moonraker",
+        "lane_data",
+        "openace",
+        "model",
+        "protocol",
+        "savevars",
+        "adapter",
+        "vendor_t",
+        "ace_transport",
+        "coordinator"
+      ]
+    },
+    {
+      "kind": "security-group",
+      "label": "Klipper process (klippy)",
+      "wraps": [
+        "openace",
+        "model",
+        "protocol",
+        "savevars",
+        "adapter",
+        "vendor_t",
+        "ace_transport",
+        "coordinator"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "orca-moonraker",
+      "from": "orca",
+      "to": "moonraker",
+      "label": "upload \u00b7 sync",
+      "variant": "emphasis"
+    },
+    {
+      "id": "moonraker-openace",
+      "from": "moonraker",
+      "to": "openace",
+      "label": "gcode",
+      "variant": "emphasis"
+    },
+    {
+      "id": "openace-model",
+      "from": "openace",
+      "to": "model",
+      "label": "resolve"
+    },
+    {
+      "id": "openace-savevars",
+      "from": "openace",
+      "to": "savevars",
+      "label": "persist",
+      "labelDy": 60
+    },
+    {
+      "id": "openace-lane",
+      "from": "openace",
+      "to": "lane_data",
+      "label": "inventory",
+      "variant": "dashed",
+      "labelDy": 60
+    },
+    {
+      "id": "openace-coordinator",
+      "from": "openace",
+      "to": "coordinator",
+      "label": "execute",
+      "variant": "emphasis"
+    },
+    {
+      "id": "adapter-vendor",
+      "from": "adapter",
+      "to": "vendor_t",
+      "label": "physical actions",
+      "labelDy": 60,
+      "labelDx": -40
+    },
+    {
+      "id": "coordinator-transport",
+      "from": "coordinator",
+      "to": "ace_transport",
+      "label": "feed / retract",
+      "variant": "emphasis"
+    },
+    {
+      "id": "transport-protocol",
+      "from": "ace_transport",
+      "to": "protocol",
+      "label": "frames"
+    },
+    {
+      "id": "transport-units",
+      "from": "ace_transport",
+      "to": "ace_units",
+      "label": "USB",
+      "variant": "emphasis"
+    },
+    {
+      "id": "coordinator-adapter",
+      "from": "coordinator",
+      "to": "adapter",
+      "label": "head actions",
+      "variant": "emphasis",
+      "labelDy": 60,
+      "labelDx": -50
+    },
+    {
+      "id": "transport-feedback",
+      "from": "ace_transport",
+      "to": "coordinator",
+      "label": "unit events",
+      "variant": "dashed",
+      "labelDy": 35
+    },
+    {
+      "id": "printer-feedback",
+      "from": "adapter",
+      "to": "coordinator",
+      "label": "printer events",
+      "variant": "dashed",
+      "labelDx": 55
+    },
+    {
+      "id": "printer-state",
+      "from": "vendor_t",
+      "to": "adapter",
+      "label": "sensors / state",
+      "variant": "dashed",
+      "labelDx": 60
+    }
+  ],
+  "cards": [
+    {
+      "dot": "rose",
+      "title": "Historical \u2014 not a repair instruction",
+      "items": [
+        "Superseded for recovery design. Start at openace-recovery-catalogue.html; current proposals are in recovery-tracks/00-README.md."
+      ]
+    }
+  ]
+}

@@ -53,8 +53,8 @@ class AutoUnloadMixin:
             problems.append("automatic reverse step must be a whole number in 1..5")
         if adaptive and distance is None:
             distance = 0
-        if not self._whole(distance) or not (0 if adaptive else 1) <= distance <= 1000:
-            problems.append("[openace_path %s] path_clear_mm must be measured (1..1000)" % key)
+        if not self._whole(distance) or not (0 if adaptive else 1) <= distance <= 5000:
+            problems.append("[openace_path %s] path_clear_mm must be measured (1..5000)" % key)
         material = load.identity.material if load.identity else ""
         preflight = getattr(self.printer, "auto_unload_recipe", None)
         if preflight is None:

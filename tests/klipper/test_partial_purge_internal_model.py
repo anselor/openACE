@@ -56,7 +56,7 @@ def test_partial_purge_internal_failure_corrected_then_real_resume(rig, tmp_path
     r.printer.lookup_object('filament_switch_sensor filament0').set(False)
     r.run('OPENACE_RECOVER HEAD=h0')
     if storage_warning:
-        park = r.printer.lookup_object('gcode_macro ' + actions.macros['park'])
+        park = r.printer.lookup_object('gcode_macro ' + actions.macros['purge'])   # after the in-transit write
         original_park = park.on_call
         def failed_final_write(command):
             if original_park is not None:

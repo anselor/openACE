@@ -92,8 +92,8 @@ def validated_source_settings(key, sparse_dict):
                 raise PersistenceError('invalid unload_mode')
         elif name == 'path_clear_mm':
             result[name] = _integer(value, name)
-            if result[name] > 1000:
-                raise PersistenceError('path_clear_mm must be in 1..1000')
+            if result[name] > 5000:
+                raise PersistenceError('path_clear_mm must be in 1..5000')
         else:
             result[name] = _positive(value, name)
     if ('feeder_hold_mm' in result and 'feeder_to_inlet_mm' in result

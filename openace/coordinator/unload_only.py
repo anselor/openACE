@@ -32,7 +32,8 @@ class UnloadOnlyMixin:
             return Outcome(False, "preflight", stop_refusal, op)
         if head not in self.topology.heads:
             return Outcome(False, "preflight", "unknown head %s" % head, op)
-        load = self.loaded.get(head)
+        self._in_transit_recycle = None
+        load = self._corroborate_persisted(head, self.printer.capabilities().heads[head])
         if load.state == "empty" and load.verified_empty:
             return Outcome(True, "done", "head %s is already empty" % head, op)
         if load.state == "loaded" and load.destination is not None and load.destination.is_direct:
@@ -73,6 +74,8 @@ class UnloadOnlyMixin:
             return Outcome(False, "preflight", "; ".join(problems), op)
         operation.begin_printer(self._printer_operation_horizon())
         self.last_note = ""
+        self._progress("plan", ["position", "heat", "unload"])
+        self._progress("phase", "position")
         try:
             r = self.printer.set_temp(head, unload_temp, op + ":heat")
             if not r.ok:
@@ -93,8 +96,8 @@ class UnloadOnlyMixin:
                         operation_id=op).ok:
                     return self._fail("select", "head %s is the active extruder but is not mounted and could "
                                       "not be: %s" % (head, self._mount_evidence(head)), op, head)
-            # Same rule as a swap: the disk says unknown before any filament moves.
-            if self.loaded.mark_unknown(head, interrupted=True) is False:
+            # Same rule as a swap: the disk names the outgoing source before any filament moves.
+            if self.loaded.mark_in_transit(head, old, load.identity) is False:
                 out = self._fail("persist", "could not record the unload on disk before moving filament; "
                                  "fix persistence (save_variables) and retry", op, head)
                 self.loaded.set(head, load)         # nothing moved: the verified record still holds
@@ -107,10 +110,12 @@ class UnloadOnlyMixin:
             if quiet_problem:
                 return self._fail("quiet", quiet_problem, op, head)
             self._selection_adaptive_deadline = self.clock.now() + self.config.adaptive_timeout_s
+            self._progress("phase", "heat")
             if not self.motion_executor.heater_ready(
                     head, unload_temp, op + ":unload_heat", self.config.heat_timeout_s,
                     self.config.ready_band_c).ok:
                 return self._fail("unload", "head %s did not reach unload temperature %.0f" % (head, unload_temp), op, head)
+            self._progress("phase", "unload")
             why = self._automatic_unload(recipe, op)
             retry_reasons = []
             while why and self._unload_retryable(why, old.unit) and len(retry_reasons) < self.config.unload_retries \

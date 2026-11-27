@@ -1,0 +1,138 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "Proposed recovery: stop, establish evidence, then decide",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "legend": {
+      "entries": {
+        "backend": {
+          "label": "Workflow step"
+        }
+      }
+    }
+  },
+  "lanes": [
+    {
+      "id": "phase0",
+      "label": "Contain the failure"
+    },
+    {
+      "id": "phase1",
+      "label": "Check recovery authority"
+    },
+    {
+      "id": "phase2",
+      "label": "Choose the outcome"
+    }
+  ],
+  "mainPath": [
+    "fault",
+    "stop",
+    "facts",
+    "decision",
+    "outcome"
+  ],
+  "nodes": [
+    {
+      "id": "fault",
+      "lane": "phase0",
+      "col": 0,
+      "type": "backend",
+      "label": "A swap fails",
+      "sublabel": "Retain cause and operation",
+      "width": 190,
+      "height": 65
+    },
+    {
+      "id": "stop",
+      "lane": "phase0",
+      "col": 1,
+      "type": "backend",
+      "label": "Confirm stops",
+      "sublabel": "No further filament movement",
+      "width": 190,
+      "height": 65
+    },
+    {
+      "id": "facts",
+      "lane": "phase1",
+      "col": 1,
+      "type": "backend",
+      "label": "Establish evidence",
+      "sublabel": "Source, grip, position, budgets",
+      "width": 190,
+      "height": 65
+    },
+    {
+      "id": "decision",
+      "lane": "phase1",
+      "col": 2,
+      "type": "backend",
+      "label": "Admit a treatment?",
+      "sublabel": "Only with its required evidence",
+      "width": 190,
+      "height": 65
+    },
+    {
+      "id": "outcome",
+      "lane": "phase2",
+      "col": 2,
+      "type": "backend",
+      "label": "Retry or repair hold",
+      "sublabel": "Never invent a safe park",
+      "width": 190,
+      "height": 65
+    }
+  ],
+  "edges": [
+    {
+      "from": "fault",
+      "to": "stop",
+      "role": "main",
+      "variant": "emphasis"
+    },
+    {
+      "from": "stop",
+      "to": "facts",
+      "role": "main",
+      "variant": "emphasis"
+    },
+    {
+      "from": "facts",
+      "to": "decision",
+      "role": "main",
+      "variant": "emphasis"
+    },
+    {
+      "from": "decision",
+      "to": "outcome",
+      "role": "main",
+      "variant": "emphasis"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Retry is conditional",
+      "items": [
+        "A qualified treatment can retry inside reserved physical and command budgets. Attempts are opportunities, never permission to move."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Hold has an honest state",
+      "items": [
+        "PARKED or STOPPED_POSITION_UNCONFIRMED, with STOP_UNCONFIRMED and INTERNAL_ERROR_HOLD flags when needed."
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Design, not deployed behaviour",
+      "items": [
+        "Tracks 1\u20136 are the shared proposal. Operator decisions remain pending; Klipper safety failures and inability to suspend require separate escalation."
+      ]
+    }
+  ]
+}

@@ -258,7 +258,7 @@ def test_a_park_that_unlocks_the_tool_stops_the_change_before_unload_prep_and_fe
     assert "no longer mounted after park" in failed[0].data["reason"]
     assert not any(c[0] == "unload_prep" for c in r.obj.printer_actions.calls)
     assert feeds == []
-    assert r.obj.store.loaded.get("h0").state == "unknown"
+    assert r.obj.store.loaded.get("h0").state == "loaded"   # nothing moved filament: the record is kept
 
 
 # ================================================================== the adapter's state bracket

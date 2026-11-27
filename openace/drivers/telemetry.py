@@ -2,6 +2,7 @@
 import copy
 import math
 
+from ..transport.session import ERR_TIMEOUT
 from ..interfaces.types import AssistUse, EventKind, Observation, OBS_MEASURED, OBS_REJECTED, OBS_UNMEASURED
 
 QUANTUM_MM = 1.2342
@@ -98,6 +99,16 @@ class TelemetryMixin:
             return
         capture = (record, kind, op_id, data)
         self._captures[slot] = capture
+        attempts = [0]
+
+        def request_read(timeout):
+            attempts[0] += 1
+            record["read_requested_at"] = self._now()
+            accepted = self.session.send("get_feed_info", {}, timeout, finish,
+                                         op_id=op_id, parent_op=self.parent_of(op_id))
+            if not accepted.ok:
+                finish(refusal=accepted.error)
+
         def finish(result=None, refusal=None):
             if self._captures.get(slot) is not capture:
                 return
@@ -107,6 +118,12 @@ class TelemetryMixin:
                 return
             if result is not None and result.session != record["session"]:
                 return  # obsolete delivery cannot consume the live read
+            if (not refusal and result is not None and not result.ok
+                    and result.error == ERR_TIMEOUT and attempts[0] == 1):
+                left = min(CAPTURE_S, deadline - self._now())
+                if left > 0:
+                    request_read(left)     # one retry of the counter read; the slot stays reserved
+                    return
             self._captures.pop(slot, None)
             record["received_at"] = self._now()
             if refusal or result is None or not result.ok:
@@ -114,10 +131,7 @@ class TelemetryMixin:
             else:
                 self._telemetry_values(record, result.response.result, slot)
             emit()
-        accepted = self.session.send("get_feed_info", {}, remaining, finish,
-                                     op_id=op_id, parent_op=self.parent_of(op_id))
-        if not accepted.ok:
-            finish(refusal=accepted.error)
+        request_read(remaining)
 
     @staticmethod
     def _telemetry_values(record, payload, slot):

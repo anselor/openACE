@@ -143,7 +143,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         self._seq = 0
         self._poll = 0
         self._status = UnitStatus([])         # nothing observed yet: every slot is unknown
-        self._present = [False] * self.config.slots
+        self._present = [None] * self.config.slots  # no observed level yet: cold presence is not an insertion
         self._reported_presence = [None] * self.config.slots   # tri-state, as the last accepted sample said
         self._normalize = self.profile.normalize
         self._moves = {}              # type: Dict[int, _Move]
@@ -769,7 +769,9 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
     # Consecutive failed status polls tolerated before the unit is faulted and an assisting slot
     # gets a MOTION_FAULT. Live 2026-09-20: ONE 3 s timeout during an auto-advance load ended a
     # print; the ACE answered the next poll. Roughly STATUS_FAILURE_TOLERANCE x the poll period.
-    STATUS_FAILURE_TOLERANCE = 3
+    # 2026-11-27: the unit drops single replies routinely while an assist is feeding, and three in a
+    # row (about 9 s) happened by chance and failed loads whose filament was moving fine.
+    STATUS_FAILURE_TOLERANCE = 6
 
     def _on_status(self, poll_id: int, result: Result) -> None:
         self._status_in_flight = False
@@ -806,9 +808,9 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
                 continue                              # the device said nothing about this slot
             was_present = self._present[entry.index]
             self._present[entry.index] = entry.present
-            if entry.present and not was_present:
+            if entry.present is True and was_present is False:
                 self._emit(EventKind.SLOT_INSERTED, None, {"slot": entry.index})
-            elif was_present and not entry.present:
+            elif was_present is True and entry.present is False:
                 self._emit(EventKind.SLOT_REMOVED, None, {"slot": entry.index})
         for index in range(self.config.slots):
             self._settle_move(index, poll_id)

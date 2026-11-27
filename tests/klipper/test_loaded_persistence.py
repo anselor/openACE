@@ -53,10 +53,11 @@ def test_save_failure_keeps_the_live_record_and_reports(rig):
     sv = r.printer.lookup_object('save_variables')
     # Inject the failure AFTER the pre-motion invalidation write (which a failure would refuse on):
     # the park runs right after it, and the loaded-record write comes at the end of the load.
-    park = r.printer.lookup_object('gcode_macro _OPENACE_ZRU_PARK')
+    park = r.printer.lookup_object('gcode_macro _OPENACE_ZRU_PURGE')   # after the in-transit write
     original = park.on_call
     def park_then_break(gcmd):
-        original(gcmd)
+        if original is not None:
+            original(gcmd)
         sv.fail_next = 'injected disk full'
     park.on_call = park_then_break
     r.run('OPENACE_SELECT TOOL=0')
@@ -273,11 +274,11 @@ def test_a_change_refuses_to_move_when_the_unknown_cannot_be_saved(rig):
     r = booted(rig)
     sv = r.printer.lookup_object('save_variables')
     sv.fail_next = 'injected disk full'
-    parks = []
-    r.printer.lookup_object('gcode_macro _OPENACE_ZRU_PARK').on_call = lambda gcmd: parks.append(True)
+    r.printer.lookup_object('gcode_macro _OPENACE_ZRU_PARK').on_call = lambda gcmd: None
+    before = len(r.device.moves)
     with pytest.raises(FakeCommandError, match='could not record the change on disk'):
         r.run('OPENACE_SELECT TOOL=0')
-    assert parks == []                                   # nothing moved
+    assert not r.device.moves[before:]                   # no filament moved
     assert saved_load(r)['state'] == 'empty'
 
 

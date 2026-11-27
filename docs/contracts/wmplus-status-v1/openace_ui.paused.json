@@ -1,0 +1,114 @@
+{
+  "attention": {
+    "code": "feed_failed",
+    "head": "h1",
+    "message": "ace0:1 met resistance before reaching the h1 inlet on 5 attempts; filament pulled back; inspect the spool and path, then RESUME",
+    "resume": true,
+    "source": "ace0:1",
+    "tool": 2
+  },
+  "busy": null,
+  "config_revision": 3,
+  "editor_revision": 4,
+  "heads": [
+    {
+      "can": [],
+      "color": "#CD001A",
+      "feed": "direct",
+      "id": "h0",
+      "material": "PLA",
+      "name": "IC3D PLA Red",
+      "sensor": true,
+      "source": "external:h0",
+      "state": "loaded",
+      "temp": 220,
+      "vendor": "IC3D"
+    },
+    {
+      "can": [
+        "unload"
+      ],
+      "color": "#00CCCC",
+      "feed": "ace",
+      "id": "h1",
+      "material": "PLA",
+      "name": "ELEGOO PLA Teal",
+      "sensor": false,
+      "source": "ace0:1",
+      "state": "in_transit",
+      "temp": 220,
+      "vendor": "ELEGOO"
+    }
+  ],
+  "job": {
+    "active": true,
+    "paused_tool": 2
+  },
+  "revision": 12,
+  "schema": 1,
+  "session": "268000",
+  "tools": {
+    "0": {
+      "head": "h0",
+      "source": "external:h0"
+    },
+    "1": {
+      "head": "h1",
+      "source": "ace0:0"
+    },
+    "2": {
+      "head": "h1",
+      "source": "ace0:1"
+    }
+  },
+  "units": [
+    {
+      "connected": true,
+      "dryer": true,
+      "id": "ace0",
+      "name": "ACE 2",
+      "slots": [
+        {
+          "color": "#008060",
+          "head": "h1",
+          "index": 0,
+          "material": "PLA",
+          "name": "eSUN PLA Green",
+          "present": true,
+          "temp": 220,
+          "vendor": "eSUN"
+        },
+        {
+          "color": "#00CCCC",
+          "head": "h1",
+          "index": 1,
+          "material": "PLA",
+          "name": "ELEGOO PLA Teal",
+          "present": true,
+          "temp": 220,
+          "vendor": "ELEGOO"
+        },
+        {
+          "color": "",
+          "head": null,
+          "index": 2,
+          "material": "",
+          "name": "",
+          "present": false,
+          "temp": 0,
+          "vendor": ""
+        },
+        {
+          "color": "",
+          "head": null,
+          "index": 3,
+          "material": "",
+          "name": "",
+          "present": null,
+          "temp": 0,
+          "vendor": ""
+        }
+      ]
+    }
+  ]
+}

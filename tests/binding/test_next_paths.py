@@ -5,7 +5,7 @@ from openace.binding.config_model import parse_paths, UnitConfig, ConfigError
 @pytest.mark.parametrize('source,options', [('ace9:0', {'path_clear_mm': '50'}),
     ('ace0:4', {'path_clear_mm': '50'}), ('ace0:x', {'path_clear_mm': '50'}),
     ('ace0:0', {}), ('ace0:0', {'path_clear_mm': '0'}),
-    ('ace0:0', {'path_clear_mm': '1001'}), ('ace0:0', {'path_clear_mm': '2.5'}),
+    ('ace0:0', {'path_clear_mm': '5001'}), ('ace0:0', {'path_clear_mm': '2.5'}),
     ('ace0:0', {'path_clear_mm': '50', 'path_sensor': 'not-qualified'})])
 def test_source_clearance_rejects_invalid_config(source, options):
     with pytest.raises(ConfigError):

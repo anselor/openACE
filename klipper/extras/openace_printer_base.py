@@ -143,6 +143,11 @@ class KlipperPrinterBase:
         self.restore_resume_state(saved)
         return saved
 
+    def pause_macro_owns_native(self):
+        """True when the target's PAUSE macro itself calls the native pause (and does nothing when
+        the print is already paused), so the host must not pause natively before running it."""
+        return False
+
     def capture_resume_state(self):
         """Opaque metadata only; no motion. Vendor state names belong to the target subclass."""
         move = self.printer.lookup_object("gcode_move", None)

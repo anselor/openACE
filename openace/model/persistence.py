@@ -170,6 +170,15 @@ def _ident_from(o: Dict[str, Any]) -> FilamentIdentity:
                             str(o.get("line", "")), str(o.get("color_name", "")))
 
 
+def _evidence_from(value) -> Evidence:
+    """An evidence grade written by another build is history this build cannot interpret: it reads
+    as plain remembered state, never as a corrupt document (which would discard the whole topology)."""
+    try:
+        return Evidence(value)
+    except ValueError:
+        return Evidence.PERSISTED
+
+
 def to_document(state: RuntimeState) -> Dict[str, Any]:
     return {
         "schema": SCHEMA_VERSION,
@@ -218,7 +227,7 @@ def from_document(doc: Dict[str, Any]) -> RuntimeState:
             loads[h] = HeadLoad(l["state"],
                                 _dest_from(l["destination"]) if l.get("destination") else None,
                                 _ident_from(l["identity"]) if l.get("identity") else None,
-                                Evidence(l.get("evidence", "none")))
+                                _evidence_from(l.get("evidence", "none")))
         unit_names = {}
         for entry in doc.get("units", []):
             unit_names[entry["id"]] = str(entry.get("name", ""))

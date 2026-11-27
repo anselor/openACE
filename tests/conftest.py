@@ -59,7 +59,8 @@ def build_rig(second_unit=False):
     sims["ace0"].link_printer(printer, {0: "h0", 1: "h0", 2: "h1", 3: "h1"})
     if second_unit:
         sims["ace1"].link_printer(printer, {0: "h1"})
-    cfg = CoordinatorConfig(pump=lambda: clock.advance(0.05),
+    cfg = CoordinatorConfig(load_attempts=1, pump=lambda: clock.advance(0.05),   # one attempt: retries have their own tests
+                           
                             path_clear_mm={"%s:%d" % (u, i): 50 for u in units for i in range(4)})
     coord = Coordinator(topo, default, loaded, identities, sims, printer, clock, cfg)
     coord.set_job(None, ExpectationSet())
