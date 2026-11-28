@@ -101,6 +101,15 @@ class JobMap:
     def pairs(self) -> Dict[int, Destination]:
         return dict(self._resolved)
 
+    def with_substitution(self, old: Destination, new: Destination) -> "JobMap":
+        """The same print with every tool that used `old` now using `new` (endless spool: a slot ran
+        out and another one holds the same filament). The original map is not altered."""
+        resolved = {t: (new if d == old else d) for t, d in self._resolved.items()}
+        for tool, d in self._default.items():
+            if d == old and tool not in resolved:
+                resolved[tool] = new
+        return JobMap(resolved, self._default)
+
     def assigned(self) -> Dict[int, Destination]:
         """Every tool this map resolves: the captured default with the job's overrides on top."""
         out = dict(self._default)

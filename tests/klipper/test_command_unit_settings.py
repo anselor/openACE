@@ -190,3 +190,30 @@ def test_setting_change_and_remove_readd_wait_for_old_port_termination(manual_pr
     assert 'old port worker' in r.obj.units['ace0'].error
     r.obj._retry_unbound_units_once(r.printer.get_reactor().monotonic())
     assert events == ['wait-old'], 'background retry must not yield or open over retiring worker'
+
+
+def test_a_newly_plugged_unit_appears_without_a_scan_command(manual_printer, tmp_path):
+    """Owner, 2026-11-27: "don't we search for new ace units getting plugged in already?" A timer
+    lists the attached devices; the screen's candidates change with nothing pressed."""
+    from collections import namedtuple
+    r = manual_printer(state_path=tmp_path / 'scan.cfg')
+    host = r.obj
+    Candidate = namedtuple('Candidate', 'device generation serial_number by_path')
+    found = []
+    host.runtime.discover = lambda framings: list(found)
+    published = []
+    real = host._publish
+    host._publish = lambda *a, **k: (published.append(1), real(*a, **k))[1]
+    assert host._scan_candidates(0.0) > 0 and host.unit_candidates == [] and published == []
+    assert host._ui_content()["unclaimed_candidates"] == 0
+    found.append(Candidate('/dev/ttyACM7', 'ace2', 'NEW123', 'usb-1.4'))
+    host._scan_candidates(0.0)
+    assert [row['usb_serial'] for row in host.unit_candidates] == ['NEW123'] and len(published) == 1
+    assert host._editor_content()['candidates'][0]['device'] == '/dev/ttyACM7'
+    assert host._ui_content()["unclaimed_candidates"] == 1
+    host._scan_candidates(0.0)
+    assert len(published) == 1                        # unchanged: nothing republished
+    del found[:]
+    host._scan_candidates(0.0)
+    assert host.unit_candidates == [] and len(published) == 2
+    assert host._ui_content()["unclaimed_candidates"] == 0

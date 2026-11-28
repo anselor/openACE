@@ -186,6 +186,17 @@ class Printer(Protocol):
         """Move the mounted head to the target's filament-change position; never unmount it."""
         ...
 
+    def feed_positions(self, head: str) -> int:
+        """How many alternate feed positions this printer offers for `head` (0: none). When a load
+        does not make it into the head, the coordinator retries from each in turn."""
+        ...
+
+    def feed_position(self, head: str, index: int, op_id: str) -> OpResult:
+        """Move the mounted head to alternate feed position `index` (1..feed_positions), or back to
+        the filament-change position with `index` 0. Where the positions are and how the head gets
+        there are the target's business; ACTION_DONE when it is there."""
+        ...
+
     def settle_motion(self) -> Tuple[bool, str]:
         """The printer's motion barrier (`toolhead.wait_moves()`), run before anything reads position,
         mount or temperature: `gcode_position` is the commanded endpoint, not where the machine is.

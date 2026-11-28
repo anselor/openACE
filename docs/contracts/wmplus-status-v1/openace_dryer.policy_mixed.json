@@ -1,0 +1,67 @@
+{
+  "revision": 5,
+  "schema": 1,
+  "session": "268000",
+  "units": {
+    "ace0": {
+      "max": 65,
+      "max_min": 1440,
+      "min": 15,
+      "policy": {
+        "choices": [
+          {
+            "effective": 45,
+            "material": "PLA",
+            "minutes": 480,
+            "temp": 45
+          },
+          {
+            "effective": 45,
+            "material": "PVA",
+            "minutes": 480,
+            "temp": 45
+          }
+        ],
+        "feeding": false,
+        "feeding_limit": 40,
+        "limit": 45,
+        "limited_by": "ace0:0",
+        "recommended": "PLA"
+      },
+      "remaining_min": 0,
+      "state": "off",
+      "target": 0,
+      "temp": 29
+    },
+    "ace1": {
+      "max": 65,
+      "max_min": 1440,
+      "min": 15,
+      "policy": {
+        "choices": [
+          {
+            "effective": 40,
+            "material": "PLA",
+            "minutes": 480,
+            "temp": 45
+          },
+          {
+            "effective": 40,
+            "material": "PVA",
+            "minutes": 480,
+            "temp": 45
+          }
+        ],
+        "feeding": true,
+        "feeding_limit": 40,
+        "limit": 45,
+        "limited_by": "ace0:0",
+        "recommended": "PLA"
+      },
+      "remaining_min": 431,
+      "state": "holding",
+      "target": 40,
+      "temp": 40
+    }
+  }
+}

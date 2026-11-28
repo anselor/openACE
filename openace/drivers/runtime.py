@@ -43,6 +43,7 @@ from ..interfaces.types import (Event, EventKind, FailureClass, OpResult, SlotSn
                                 UnitCapabilities, UnitSnapshot)
 from ..transport.session import ERR_ENCODE, ERR_NO_ID, Result
 from .profiles import OpenReport, UnitIdentity
+from .dryer import DryerControl
 from .burst_sampling import BurstSamplingMixin
 from .status import UNKNOWN, UnitStatus
 from .stop_engine import StopEngine
@@ -144,6 +145,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         self._poll = 0
         self._status = UnitStatus([])         # nothing observed yet: every slot is unknown
         self._present = [None] * self.config.slots  # no observed level yet: cold presence is not an insertion
+        self._dryer = DryerControl(self)
         self._reported_presence = [None] * self.config.slots   # tri-state, as the last accepted sample said
         self._normalize = self.profile.normalize
         self._moves = {}              # type: Dict[int, _Move]
@@ -231,6 +233,17 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         accepted = self.session.send("get_feed_info", {}, self.config.request_timeout_s, finish)
         if not accepted.ok:
             on_done(None, accepted.error)
+
+    def feed_progress(self, slot: int, on_done: Callable[[Any], None]) -> None:
+        """The slot's filament encoder count right now: it changes while filament moves and holds
+        still when it does not. Read-only (`get_feed_info`); None when the row is not usable."""
+        def finish(rows, _error):
+            row = rows[slot] if isinstance(rows, list) and 0 <= slot < len(rows) else None
+            value = row.get("decoder") if isinstance(row, dict) else None
+            ok = (isinstance(value, (int, float)) and not isinstance(value, bool)
+                  and (row.get("fields_valid") or {}).get("decoder", True) is not False)
+            on_done(float(value) if ok else None)
+        self.read_feed_counters(finish)
 
     def _accept_identity(self, identity: UnitIdentity, on_done) -> bool:
         """Bind, or refuse a unit that is not the one recorded for this configured id."""
@@ -532,7 +545,10 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         # arrives in a status sample, so slowing down here would be slowing down the very evidence.
         active = any(m.kind != "assisting" or not m.acked or self.config.assist_mode != ASSIST_BUFFER
                      for m in self._moves.values())
-        return ACTIVE_POLL_S if (active or self._stops or self._burst_windows) else IDLE_POLL_S
+        if active or self._stops or self._burst_windows:
+            return ACTIVE_POLL_S
+        # A spent slot is watched closely enough to act within a few millimetres of printing.
+        return 0.5 if getattr(self, "_tail_watch", None) is not None else IDLE_POLL_S
 
     def poll(self) -> None:
         """One status sample. Called from a reactor timer; never more than one in flight.
@@ -793,8 +809,80 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         self._status_failures = 0
         self._apply_status(result.response.result, poll_id)
 
+    def dryer_status(self):
+        return self._dryer.status()
+
+    def set_dryer(self, temperature_c, duration_minutes, on_done):
+        """Start (or, with 0/0, stop) the dryer. Never rotates the spool."""
+        return self._dryer.set(temperature_c, duration_minutes, on_done)
+
+    TAIL_WATCH_S = 300.0
+    # 10 mm was accepted by the unit but did not clear the tail (live 2026-11-27: the tangle switch
+    # still tripped); the owner heard a 100 mm feed run on the emptied slot and asked for that. Once
+    # the tail has left the gears the rest of the feed turns the feeder on nothing.
+    TAIL_ADVANCE_MM = 100
+
+    def watch_spent_slot(self, slot: int) -> None:
+        """The spool in `slot` has just run out while its assist feeds a printing head. The unit keeps
+        assisting for a while and then lets go with the last of the filament still in its gears: the
+        head then pulls against a stopped feeder and the printer's tangle switch pauses the print
+        (live 2026-11-27, twice, each time ~80 mm of printing after the slot sensor cleared).
+
+        From now each status sample's assist indicators are logged when they change, and when the unit
+        reports the assist disengaged the slot is advanced `TAIL_ADVANCE_MM` once, to push that last
+        piece clear (owner: "watch for that ... and then manually advance"). The unit's answer is
+        logged either way."""
+        self._tail_watch = {"slot": int(slot), "until": self._now() + self.TAIL_WATCH_S, "seen": None,
+                            "engaged": False, "advanced": False}
+
+    def _observe_tail(self, status: dict) -> None:
+        watch = getattr(self, "_tail_watch", None)
+        if watch is None:
+            return
+        slot = watch["slot"]
+        if self._now() > watch["until"] or self._present[slot]:
+            self._tail_watch = None
+            return
+        rows = status.get("slots") or []
+        word = rows[slot].get("slot_status") if slot < len(rows) and isinstance(rows[slot], dict) else None
+        count, held = status.get("feed_assist_count"), status.get("cont_assist_time")
+        seen = (word, count)
+        if seen != watch["seen"]:
+            watch["seen"] = seen
+            logging.info("openace: %s: emptied slot %d: state %s, assist count %r, continuous assist time %r",
+                         self.unit_id, slot, word, count, held)
+        engaged = bool(count) or word in ("assisting", "feeding")
+        if engaged:
+            watch["engaged"] = True
+            return
+        if watch["engaged"] and not watch["advanced"]:
+            watch["advanced"] = True
+            self.feed_emptied(slot, self.TAIL_ADVANCE_MM, "tail-advance:%d:%d" % (slot, self._seq))
+
+    def feed_emptied(self, slot: int, length_mm: int, op_id: str, on_reply=None) -> OpResult:
+        """Feed `length_mm` on a slot whatever its filament flag says: the unit accepts a feed on a slot
+        it reads as empty (live 2026-11-27, code 0), which is how the last of a spool is pushed out of
+        its gears. Nothing is tracked or waited for; the unit's answer is logged and handed to
+        `on_reply`."""
+        if not self._usable(slot):
+            return OpResult(False, op_id, self._unusable_reason(slot))
+        def answered(reply):
+            logging.info("openace: %s: %d mm feed on slot %d regardless of its filament flag: %r",
+                         self.unit_id, int(length_mm), slot, reply)
+            if on_reply is not None:
+                on_reply(reply)
+        sent = self.session.send("feed_filament", {"index": slot, "length": int(length_mm),
+                                                   "speed": int(self.config.feed_speed)},
+                                 self.config.request_timeout_s, answered, op_id=op_id)
+        if not sent.ok:
+            logging.info("openace: %s: feed on slot %d was not sent: %s", self.unit_id, slot, sent.error)
+            return OpResult(False, op_id, "the request was not sent: %s" % sent.error)
+        return OpResult(True, op_id)
+
     def _apply_status(self, status: dict, poll_id: int = 0) -> None:
         self._seq += 1
+        self._dryer.observe(status)
+        self._observe_tail(status)
         self._fault = ("unexpected motion after stop; run OPENACE_RECOVER"
                        if self._unexpected_motion else None)
         self._status = self._normalize(status, self.config.slots)

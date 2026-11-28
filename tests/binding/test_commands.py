@@ -178,3 +178,39 @@ def test_a_named_head_beside_an_unrouted_slot_must_exist():
     assert e.set_filament(None, "ace0", 2, "PLA", "ff0000", 210, 60, "", None, False, False).ok
     r = e.set_filament("typo", "ace0", 2, "PLA", "ff0000", 210, 60, "", None, False, False)
     assert not r.ok and "typo" in r.message
+
+
+def test_assign_slots_picks_the_tool_numbers_itself():
+    """Owner, 2026-11-27: "It would be better for openACE to manage Tn assignments"; the screen shows
+    slots and heads only and never a tool number."""
+    s, e, saver = editor()
+    assert e.map_tool(0, "h1", None, None).ok                          # a hand-fed head holds T0
+    rev = s.config_revision
+    out = e.assign_slots(rev, [{"unit": "ace0", "slot": 0, "head": "h0"},
+                               {"unit": "ace0", "slot": 1, "head": "h0"}])
+    assert out.ok, out.message
+    assert s.default_map.get(1) == Destination("h0", "ace0", 0)        # lowest free numbers, in order
+    assert s.default_map.get(2) == Destination("h0", "ace0", 1)
+    assert "T" not in out.message and "slot 1 -> h0" in out.message    # no tool number in what is said
+    assert s.config_revision == rev + 1                                # one edit
+
+
+def test_assign_slots_moves_a_slot_keeping_its_tool_and_unassigns_with_no_head():
+    s, e, saver = editor()
+    assert e.map_tool(5, "h0", "ace0", 0).ok and e.map_tool(6, "h0", "ace0", 1).ok
+    assert e.assign_slots(s.config_revision, [{"unit": "ace0", "slot": 0, "head": "h1"}]).ok
+    assert s.default_map.get(5) == Destination("h1", "ace0", 0)        # same tool, new head
+    assert s.default_map.get(6) == Destination("h0", "ace0", 1)
+    assert e.assign_slots(s.config_revision, [{"unit": "ace0", "slot": 1, "head": None}]).ok
+    assert s.default_map.get(6) is None and ("ace0", 1) not in dict(s.topology.wiring)
+
+
+def test_assign_slots_is_all_or_nothing_and_fenced():
+    s, e, saver = editor()
+    rev = s.config_revision
+    bad = e.assign_slots(rev, [{"unit": "ace0", "slot": 0, "head": "h0"},
+                               {"unit": "ace0", "slot": 1, "head": "no-such-head"}])
+    assert not bad.ok and s.default_map.assigned() == {} and s.config_revision == rev
+    assert not e.assign_slots(rev + 7, [{"unit": "ace0", "slot": 0, "head": "h0"}]).ok
+    assert not e.assign_slots(rev, [{"unit": "ace0", "slot": 0, "head": "h0"},
+                                    {"unit": "ace0", "slot": 0, "head": "h1"}]).ok

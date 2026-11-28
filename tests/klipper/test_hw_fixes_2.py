@@ -197,13 +197,16 @@ def test_the_defaults_are_entry_points_that_exist(make):
     module = make()["module"]
     assert dict(module.DEFAULT_MACROS) == {
         "change_tool": "_CHANGE_TOOL", "park": "_OPENACE_ZRU_PARK",
-        "unload_prep": "_OPENACE_ZRU_UNLOAD_PREP", "purge": "_OPENACE_ZRU_PURGE", "wipe": "WIPE_NOZZLE"}
+        "unload_prep": "_OPENACE_ZRU_UNLOAD_PREP", "purge": "_OPENACE_ZRU_PURGE", "wipe": "WIPE_NOZZLE",
+        "feed_position": "_OPENACE_ZRU_FEED_POSITION"}       # optional: absent means no alternate positions
 
 
 def test_the_template_ships_every_macro_the_defaults_name():
     macros = template_macros()
     assert set(macros) >= {"_OPENACE_ZRU_PARK", "_OPENACE_ZRU_EXTRUDE", "_OPENACE_ZRU_PURGE",
-                           "_OPENACE_ZRU_UNLOAD_PREP", "_OPENACE_ZRU_UNLOAD_CLEAR"}
+                           "_OPENACE_ZRU_UNLOAD_PREP", "_OPENACE_ZRU_UNLOAD_CLEAR",
+                           "_OPENACE_ZRU_FEED_POSITION"}
+    assert macros["_OPENACE_ZRU_FEED_POSITION"]["variable_positions"] == "2"
     assert macros["_OPENACE_ZRU_PURGE"]["variable_load_mm"] == "100"
 
 

@@ -1,0 +1,16 @@
+{
+  "revision": 4,
+  "schema": 1,
+  "session": "285222",
+  "units": {
+    "ace0": {
+      "max": 65,
+      "max_min": 1440,
+      "min": 15,
+      "remaining_min": 567,
+      "state": "holding",
+      "target": 45,
+      "temp": 45
+    }
+  }
+}

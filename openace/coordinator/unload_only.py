@@ -33,6 +33,7 @@ class UnloadOnlyMixin:
         if head not in self.topology.heads:
             return Outcome(False, "preflight", "unknown head %s" % head, op)
         self._in_transit_recycle = None
+        self._in_transit_reseat = None
         load = self._corroborate_persisted(head, self.printer.capabilities().heads[head])
         if load.state == "empty" and load.verified_empty:
             return Outcome(True, "done", "head %s is already empty" % head, op)
@@ -97,7 +98,7 @@ class UnloadOnlyMixin:
                     return self._fail("select", "head %s is the active extruder but is not mounted and could "
                                       "not be: %s" % (head, self._mount_evidence(head)), op, head)
             # Same rule as a swap: the disk names the outgoing source before any filament moves.
-            if self.loaded.mark_in_transit(head, old, load.identity) is False:
+            if self.loaded.mark_in_transit(head, old, load.identity, outgoing=True) is False:
                 out = self._fail("persist", "could not record the unload on disk before moving filament; "
                                  "fix persistence (save_variables) and retry", op, head)
                 self.loaded.set(head, load)         # nothing moved: the verified record still holds
@@ -116,7 +117,8 @@ class UnloadOnlyMixin:
                     self.config.ready_band_c).ok:
                 return self._fail("unload", "head %s did not reach unload temperature %.0f" % (head, unload_temp), op, head)
             self._progress("phase", "unload")
-            why = self._automatic_unload(recipe, op)
+            why = self._reseat_stranded(head, old, load, unload_temp, op)
+            why = why or self._automatic_unload(recipe, op)
             retry_reasons = []
             while why and self._unload_retryable(why, old.unit) and len(retry_reasons) < self.config.unload_retries \
                     and not self._aborting(op) and not self._closed(op) \

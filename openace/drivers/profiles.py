@@ -131,9 +131,10 @@ class AceProfile:
     stop_strategy: Any
     identity: Any
     unloaded_probe_firmware: Tuple[str, ...] = ()
+    dryer_limits: Optional[Tuple[int, int, int]] = None    # (min C, max C, max minutes) when controllable
 
 
 ACE2 = AceProfile("ACE 2", "ace2", False, normalize_v2, True, True, True, True, True, True, True,
-                  DelayedDuplicateStops, Ace2Identity(), ("V1.1.31",))
+                  DelayedDuplicateStops, Ace2Identity(), ("V1.1.31",), dryer_limits=(15, 65, 1440))
 ACE1 = AceProfile("ACE 1", "ace", True, normalize_v1, False, False, False, False, True, True, False,
                   QuietStops, Ace1Identity())

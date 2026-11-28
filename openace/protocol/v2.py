@@ -255,7 +255,11 @@ class V2Framing(Framing):
         if method == 'drying':
             temp = int(params.get('temp', 50))
             duration = int(params.get('duration', 0))
-            payload = pb_uint32(1, temp) + pb_uint32(2, duration) + pb_bool(3, True)
+            # Drying alone must not opt into periodic spool rotation on an occupied route.
+            auto_roll = params.get('auto_roll', False)
+            if type(auto_roll) is not bool:
+                raise ProtocolError('drying auto_roll must be a bool')
+            payload = pb_uint32(1, temp) + pb_uint32(2, duration) + pb_bool(3, auto_roll)
             return Cmd.DRYING, payload
         if method == 'drying_stop':
             return Cmd.DRYING, pb_uint32(1, 0) + pb_uint32(2, 0)
@@ -476,15 +480,22 @@ class V2Framing(Framing):
 
         dry_status = {'status': 'stop', 'target_temp': 0,
                       'duration': 0, 'remain_time': 0}
+        dry_reported = False
+        dry_present = 2 in fields
         for wtype, dry_payload in fields.get(2, []):
             if wtype != 2:
                 continue
-            dsub = pb_decode(dry_payload)
+            try:
+                dsub = pb_decode(dry_payload)
+            except Exception:
+                dry_status = dict(dry_status, status='unknown')
+                break
+            dry_reported = any(wt == 0 for wt, _ in dsub.get(1, []))
             dry_status = {
-                'status': DRY_STATES.get(_fval(dsub, 1, 0), 'stop'),
-                'target_temp': _fval(dsub, 2, 0),
-                'duration': _fval(dsub, 3, 0),
-                'remain_time': _fval(dsub, 4, 0),
+                'status': DRY_STATES.get(_fval(dsub, 1, 0), 'unknown'),
+                'target_temp': _fval(dsub, 2, None),
+                'duration': _fval(dsub, 3, None),
+                'remain_time': _fval(dsub, 4, None),
             }
             break
 
@@ -494,6 +505,10 @@ class V2Framing(Framing):
         return {
             'status': 'busy' if any_busy else 'ready',
             'dryer_status': dry_status,
+            'dryer_status_reported': dry_reported,
+            'dryer_status_present': dry_present,
+            'temp_reported': 3 in fields,
+            'humidity_reported': 4 in fields,
             'temp': _fval(fields, 3, 0),
             'humidity': _fval(fields, 4, 0),
             'enable_rfid': 1 if _fval(fields, 5, 0) else 0,

@@ -93,10 +93,44 @@ def test_the_pull_back_is_given_the_remaining_budget_and_its_catch_ups_are_count
     def pull(dd, op, serial, mm, frozen, command_limit=None):
         seen.append(command_limit)
         return {'reason': 'attempt budget exhausted while pulling the filament back',
-                'withdrawn_mm': mm - 3, 'remaining_mm': 3.0, 'command_count': command_limit}
+                'withdrawn_mm': 0.0, 'remaining_mm': float(mm), 'command_count': command_limit}   # nothing came back
     c._overfeed_retract = pull
     c.config.adaptive_attempts = 4
     why = c._assist_load(d, 'load', retries=4)
     assert seen == [1]                             # probe 1 + nudge 2 used; exactly one left
     assert 'could not be pulled all the way back' in why
     assert len(probes) == 1                        # no retry after an incomplete withdrawal
+
+
+def test_a_stall_backs_off_50_mm_and_pushes_again_twice_before_the_full_pull_back(rig, monkeypatch):
+    """Owner, 2026-11-27: "a short pullback of 50mm and repush on a stall twice to see if a short
+    repush gets past the issue"."""
+    c, d, probes, calls = _rig(rig, monkeypatch, nudge_result(False, 0.0, [1, 2], True, 'no-progress', STALL))
+    travel = iter([1400.0, 0.0, 0.0, 0.0])
+    def probe(dd, op, serial, time_s, frozen, **kw):
+        mm = next(travel)
+        probes.append(mm)
+        return {'reason': '', 'travel_mm': mm, 'arrived': False, 'contact': mm < 5}
+    c._adaptive_assist_probe = probe
+    pulls = []
+    def pull(dd, op, serial, mm, frozen, command_limit=None):
+        pulls.append(round(mm))
+        return {'reason': '', 'withdrawn_mm': float(mm), 'remaining_mm': 0.0, 'command_count': 1}
+    c._overfeed_retract = pull
+    why = c._assist_load(d, 'load', retries=0)
+    assert pulls == [50, 50, 1235]                 # two short ones, then 95% of what is still out (never chased to "all")
+    assert len(probes) == 4 and 'met resistance' in why
+
+
+def test_a_short_re_push_that_gets_through_completes_the_load(rig, monkeypatch):
+    c, d, probes, calls = _rig(rig, monkeypatch, nudge_result(False, 0.0, [1, 2], True, 'no-progress', STALL))
+    steps = iter([(1400.0, False), (0.0, False), (62.0, True)])
+    def probe(dd, op, serial, time_s, frozen, **kw):
+        mm, arrived = next(steps)
+        return {'reason': '', 'travel_mm': mm, 'arrived': arrived, 'contact': not arrived and mm < 5}
+    c._adaptive_assist_probe = probe
+    pulls = []
+    c._overfeed_retract = lambda dd, op, serial, mm, frozen, command_limit=None: (
+        pulls.append(round(mm)), {'reason': '', 'withdrawn_mm': float(mm), 'remaining_mm': 0.0, 'command_count': 1})[1]
+    assert c._assist_load(d, 'load', retries=0) == ''
+    assert pulls == [50]

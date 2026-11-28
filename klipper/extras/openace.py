@@ -6,6 +6,7 @@ function in openace/binding/ or openace/model/; this module translates, register
 import importlib
 import importlib.util
 import logging
+import math
 import time
 import weakref
 import re
@@ -24,7 +25,7 @@ if getattr(core, "__file__", "").replace("\\", "/").endswith("extras/openace.py"
 
 from openace.binding.commands import CORRUPT_STATE, NO_PERSISTENCE, Editor, EditError, resolve_lane_key  # noqa: E402
 from openace.binding.unit_settings import UnitSettingsEditor
-from openace.binding.ui_status import UiPublication, build_ui, source_key
+from openace.binding.ui_status import UiPublication, build_ui, same_filament_source, source_key, user_text
 from openace.binding.progress_status import ID_PATTERN, Progress
 from openace.binding.config_model import ConfigError, build_topology, parse_config, parse_paths, parse_unload_modes   # noqa: E402
 from openace.binding.target import FILAMENT_ROLES, resolve_target                    # noqa: E402
@@ -49,7 +50,8 @@ from openace.binding.unit_identity import overlay_unit                          
 from openace.drivers.runtime import AceConfig                                        # noqa: E402
 from openace.interfaces.printer import PrinterHead, PrinterHeads, missing_printer_methods  # noqa: E402
 from openace.model.loaded import Evidence, FilamentIdentity, HeadLoad                  # noqa: E402
-from openace.model.maps import resolve                                               # noqa: E402
+from openace.model import drying                                                    # noqa: E402
+from openace.model.maps import JobMap, resolve                                               # noqa: E402
 from openace.model.topology import Destination                                       # noqa: E402
 from openace.coordinator.motion_executor import MotionExecutor                       # noqa: E402
 
@@ -62,9 +64,11 @@ MAIN_KEYS = ("printer_adapter", "max_virtual_tools", "own_tool_commands", "stock
              "adaptive_timeout_s", "adaptive_probe_s", "adaptive_attempts", "adaptive_corrections",
              "adaptive_backoff_mm", "adaptive_clearance_mm", "adaptive_travel_mm",
              "load_attempts", "load_verify_fraction", "unload_attempts",
-             "hub_spring_mm", "preclear_mm", "retract_mm", "assisted_reverse_step_mm", "fast_load_speed",
+             "hub_spring_mm", "preclear_mm", "retract_mm", "runout_purge_mm", "assisted_reverse_step_mm", "fast_load_speed",
              "fast_load_fraction", "feed_to_sensor_mm")
 UNBOUND_RETRY_S = 10.0   # how often a unit that was absent at start is looked for
+# How often the attached USB devices are listed for units nobody has added yet (a few sysfs reads).
+CANDIDATE_SCAN_S = 10.0
 SETTLE_HEADS_S = 3.0    # after ready, before an unrecorded head is read: a switch's first report can lag ready
 HEAD_KEYS = ("extruder", "feed", "toolhead_sensor", "nozzle", "dock_sensor", "capture_mm",
              "capture_step_mm", "extruder_index")
@@ -105,6 +109,61 @@ def _load_adapter(name):
 # single module object is also what lets a test patch it (`mod.runtime.UnitRuntime.open`) the way it
 # would patch any other module.
 runtime = _load_sibling("openace_runtime")
+
+
+class _ToolMaps:
+    """In-process port for a screen: `apply(expected_revision, changes)` commits several tool rows as
+    one edit. Returns {"ok", "state": "committed"|"refused", "reason", "config_revision"}."""
+
+    def __init__(self, host):
+        self._host = host
+
+    def apply(self, expected_revision, changes):
+        host = self._host
+        if host.operation is not None:
+            result_ok, message = False, "%s is in progress; wait for it to finish" % host.operation
+        else:
+            result = host.editor.map_tools(expected_revision, changes)
+            result_ok, message = result.ok, result.message
+            if result_ok:
+                host.state_revision += 1
+                host._publish()
+        return {"ok": bool(result_ok), "state": "committed" if result_ok else "refused",
+                "reason": "" if result_ok else message, "config_revision": host.store.config_revision}
+
+    def assign_slots(self, expected_revision, changes):
+        """Slot -> head assignments as one edit; openACE picks the tool numbers. Rows
+        {"unit", "slot", "head"} (head None unassigns). Same result shape as `apply`."""
+        host = self._host
+        if host.operation is not None:
+            result_ok, message = False, "%s is in progress; wait for it to finish" % host.operation
+        else:
+            result = host.editor.assign_slots(expected_revision, changes)
+            result_ok, message = result.ok, result.message
+            if result_ok:
+                host.state_revision += 1
+                host._publish()
+        return {"ok": bool(result_ok), "state": "committed" if result_ok else "refused",
+                "reason": "" if result_ok else message, "config_revision": host.store.config_revision}
+
+
+class _EditorLookup:
+    """Klipper object `openace_editor`: rebuilt only when the editor revision moves."""
+
+    def __init__(self, host):
+        self._host, self._cached = host, None
+
+    def get_status(self, eventtime=None):
+        host = self._host
+        try:
+            revision = host._refresh_editor_revision()
+            if self._cached is None or self._cached["revision"] != revision \
+                    or self._cached["session"] != str(host.session_id):
+                self._cached = host._editor_content()
+        except Exception:
+            logging.exception("openace: editor lookup could not be built")
+            return self._cached or {"schema": 1, "revision": 0}
+        return self._cached
 
 
 class _MacroFacade:
@@ -263,6 +322,14 @@ class OpenACE:
         self.progress_status.MIN_INTERVAL_S = 0.0     # cheap to build, and phase changes should not lag
         if self.printer.lookup_object("openace_progress", None) is None:
             self.printer.add_object("openace_progress", self.progress_status)
+        self.tool_maps = _ToolMaps(self)
+        self.dryer_status = UiPublication(self._dryer_content, time.monotonic)
+        self.dryer_status.MIN_INTERVAL_S = 2.0
+        if self.printer.lookup_object("openace_dryer", None) is None:
+            self.printer.add_object("openace_dryer", self.dryer_status)
+        self.editor_status = _EditorLookup(self)
+        if self.printer.lookup_object("openace_editor", None) is None:
+            self.printer.add_object("openace_editor", self.editor_status)
         self.ui_status = UiPublication(self._ui_content, time.monotonic)
         if self.printer.lookup_object("openace_ui", None) is None:
             self.printer.add_object("openace_ui", self.ui_status)
@@ -390,6 +457,21 @@ class OpenACE:
         self._publish()
         self._start_units()
         self._register_abort_endpoint()
+        self.reactor.register_timer(self._settle_direct_heads, self.reactor.monotonic() + 3.0)
+        self.reactor.register_timer(self._scan_candidates, self.reactor.monotonic() + 4.0)
+
+    def _settle_direct_heads(self, eventtime=None):
+        """Shortly after start: a hand-fed head whose sensor reads filament is loaded, with nothing to
+        confirm. Never during an operation; a failure here costs nothing but the convenience."""
+        try:
+            if self.coordinator is None or self.operation is not None or self.printer.is_shutdown():
+                return self.reactor.NEVER
+            for head in self.coordinator.settle_direct_heads():
+                logging.info("openace: %s: hand-fed head, sensor reads filament -> loaded", head)
+                self.state_revision += 1
+        except Exception:
+            logging.exception("openace: settling hand-fed heads failed")
+        return self.reactor.NEVER
 
     def _on_disconnect(self):
         self._shut_down_background("klippy:disconnect")
@@ -1014,7 +1096,10 @@ class OpenACE:
     @staticmethod
     def _settings_options(gcmd, names, source=False):
         parameters = gcmd.get_command_parameters()
-        unknown = set(parameters) - ({"UNIT", "SLOT"} if source else {"UNIT"}) - {name.upper() for name in names}
+        # EXPECT_CONTEXT and ID are a screen's own correlation tokens: accepted and not interpreted.
+        # EXPECT_SESSION / EXPECT_REVISION are the write fence, checked by `_fence`.
+        unknown = (set(parameters) - ({"UNIT", "SLOT"} if source else {"UNIT"}) - {name.upper() for name in names}
+                   - {"EXPECT_CONTEXT", "ID", "EXPECT_SESSION", "EXPECT_REVISION"})
         if unknown:
             raise gcmd.error("openace: unknown setting(s): %s" % ", ".join(sorted(unknown)))
         result = {name: parameters[name.upper()] for name in names if name.upper() in parameters}
@@ -1026,12 +1111,30 @@ class OpenACE:
             result["usb_serial"] = None
         return result
 
-    def cmd_UNIT_SCAN(self, gcmd):
+    def _refresh_candidates(self):
+        """List the supported USB devices attached right now (no port is opened) and record them for
+        the screen. Returns (candidates, claimed, changed)."""
         candidates = self.runtime.discover(list(self.runtime.FRAMINGS.values()))
         claimed = {rt.candidate.device: uid for uid, rt in self.units.items() if rt.candidate is not None}
-        self.unit_candidates = [{"device": item.device, "generation": item.generation,
-                                 "usb_serial": item.serial_number, "usb_path": item.by_path,
-                                 "claimed_by": claimed.get(item.device)} for item in candidates]
+        rows = [{"device": item.device, "generation": item.generation,
+                 "usb_serial": item.serial_number, "usb_path": item.by_path,
+                 "claimed_by": claimed.get(item.device)} for item in candidates]
+        changed = rows != list(getattr(self, "unit_candidates", ()))
+        self.unit_candidates = rows
+        return candidates, claimed, changed
+
+    def _scan_candidates(self, eventtime=None):
+        """Owner, 2026-11-27: a newly plugged-in ACE shows up on its own, with nothing to press. The
+        same listing OPENACE_UNIT_SCAN does, on a timer; published only when it changed."""
+        try:
+            if self._refresh_candidates()[2]:
+                self._publish()
+        except Exception:
+            logging.exception("openace: scanning for newly attached units failed")
+        return self.reactor.monotonic() + CANDIDATE_SCAN_S
+
+    def cmd_UNIT_SCAN(self, gcmd):
+        candidates, claimed, _changed = self._refresh_candidates()
         rows = ["%s generation=%s serial=%s path=%s claimed_by=%s" % (
                     item.device, item.generation, item.serial_number, item.by_path, claimed.get(item.device))
                 for item in candidates]
@@ -1039,23 +1142,28 @@ class OpenACE:
         gcmd.respond_info("openace: " + ("; ".join(rows) if rows else "no supported USB candidates attached"))
 
     def cmd_UNIT_ADD(self, gcmd):
+        self._fence(gcmd)
         options = self._settings_options(gcmd, UNIT_KEYS)
         self._apply(gcmd, self._unit_settings_editor().add(gcmd.get("UNIT"), options))
 
     def cmd_UNIT_SET(self, gcmd):
+        self._fence(gcmd)
         options = self._settings_options(gcmd, UNIT_KEYS)
         self._apply(gcmd, self._unit_settings_editor().set_unit(gcmd.get("UNIT"), options))
 
     def cmd_UNIT_REMOVE(self, gcmd):
+        self._fence(gcmd)
         self._apply(gcmd, self._unit_settings_editor().remove(gcmd.get("UNIT")))
 
     def cmd_SOURCE_SET(self, gcmd):
+        self._fence(gcmd)
         names = ("path_clear_mm", "unload_mode", "feeder_hold_mm", "feeder_to_inlet_mm")
         options = self._settings_options(gcmd, names, source=True)
         self._apply(gcmd, self._unit_settings_editor().set_source(
             gcmd.get("UNIT"), gcmd.get_int("SLOT", minval=0), options))
 
     def cmd_SOURCE_RESET(self, gcmd):
+        self._fence(gcmd)
         fields = tuple(field.strip().lower() for field in gcmd.get("FIELDS").split(",") if field.strip())
         self._apply(gcmd, self._unit_settings_editor().reset_source(
             gcmd.get("UNIT"), gcmd.get_int("SLOT", minval=0), fields))
@@ -1109,6 +1217,7 @@ class OpenACE:
         Identity only: the filament in this unit's slots is not the filament that was in the old one's,
         so every head fed by it becomes `unknown` and needs OPENACE_RECOVER.
         """
+        self._fence(gcmd)
         unit_id = gcmd.get("UNIT")
         unit = self.units.get(unit_id)
         if unit is None:
@@ -1412,6 +1521,8 @@ class OpenACE:
             self.progress.phase(value)
         elif event == "attempt":
             self.progress.attempt(*value)
+        elif event == "detail":
+            self.progress.detail(value)
 
     def _operation_id(self, gcmd):
         """The caller's ID= (echoed in openace_progress), or None for openACE's own."""
@@ -1431,10 +1542,108 @@ class OpenACE:
             return
         if ok:
             self.progress.finish("complete")
+            try:
+                self.derate_dryers_for_print()          # a load may have just put this unit's filament in a head
+            except Exception:
+                logging.exception("openace: dryer check after the operation failed")
+            return
+        if self.__dict__.get("_stop_requested") == self.progress.operation["id"]:
+            self._stop_requested = None
+            if not self.job_active and getattr(self.coordinator, "paused", None):
+                # Outside a print, the operator's stop is the whole story: nothing is waiting on a
+                # RESUME, so no pause is left behind to block the next command.
+                self.coordinator.resume()
+            self.progress.finish("stopped", "stopped by the operator")
             return
         paused = getattr(self.coordinator, "paused", None) if self.coordinator is not None else None
         message = str(error) if error is not None else (paused or {}).get("reason") or self.last_error or ""
-        self.progress.finish("paused" if paused else "failed", message)
+        self.progress.finish("paused" if paused else "failed",
+                             user_text(message, self.store.topology.units, self.store.topology.heads))
+
+    def _refresh_editor_revision(self, identities=None):
+        """Moves when anything an editor shows changes; `openace_ui.editor_revision` is the signal and
+        `openace_editor.revision` is the same number."""
+        identities = self.identity_view() if identities is None else identities
+        try:
+            empty = sorted(k for k, there in self._publication_presence().items() if there is False)
+        except Exception:
+            empty = []
+        signature = repr((self.store.config_revision, sorted((k, repr(v)) for k, v in identities.items()),
+                          sorted(self.store.unit_names.items()),
+                          repr(list(getattr(self, "unit_candidates", ()))), empty))
+        if signature != self.__dict__.get("_editor_signature"):
+            self._editor_signature = signature
+            self._editor_revision = self.__dict__.get("_editor_revision", 0) + 1
+        return self._editor_revision
+
+    def _editor_content(self):
+        """The on-demand lookup an editor screen reads (contract v1): what can be edited and what a
+        change would affect. Not for live drawing; `openace_ui` is."""
+        identities = self.identity_view()
+        topo = self.store.topology
+        tools = dict(self.store.default_map.assigned())
+
+        def filament(ident):
+            if ident is None:
+                return None
+            return {"material": ident.material or "", "color": ident.color or "",
+                    "name": ident.display_name() or "", "vendor": ident.vendor or "", "line": ident.line or "",
+                    "color_name": ident.color_name or "", "temp": int(ident.nozzle_temp or 0),
+                    "bed": int(ident.bed_temp or 0), "spool_id": ident.spool_id}
+
+        empty = self._publication_presence()
+        units = {}
+        for unit in sorted(topo.units.values(), key=lambda u: u.id):
+            runtime = self.units.get(unit.id)
+            view = getattr(runtime, "view", None)
+            try:
+                connected = bool(view.snapshot().connected)
+            except Exception:
+                connected = False
+            registration = self.store.effective_registrations().get(unit.id, {})
+            observed = self.store.unit_identities.get(unit.id, {})
+            try:
+                described = runtime.describe() if runtime is not None else {}
+            except Exception:
+                described = {}
+            slots = []
+            for index in range(unit.slots):
+                key = "%s:%d" % (unit.id, index)
+                row = {"index": index, "head": topo.wiring.get((unit.id, index)),
+                       "tools": sorted(t for t, d in tools.items()
+                                       if d.unit == unit.id and d.slot == index),
+                       "filament": filament(identities.get(key))}
+                if empty.get(key) is False and row["filament"] is not None:
+                    # The slot is empty: these are the LAST filament's details, offered as the default
+                    # when editing, not what the slot holds (openace_ui shows the slot blank).
+                    row["last_known"] = True
+                slots.append(row)
+            units[unit.id] = {"name": self.store.unit_names.get(unit.id, unit.id),
+                              "generation": unit.generation, "connected": connected,
+                              "usb_serial": registration.get("usb_serial"),
+                              "usb_path": registration.get("usb_path"),
+                              "device": observed.get("device"),
+                              # True only when the device now on this unit's connection is not the
+                              # one that was accepted: the one case OPENACE_UNIT_ACCEPT is for.
+                              "replacement": bool(described.get("replacement_suspected")),
+                              "observed_device": described.get("identity"),
+                              "slots": slots}
+        heads = {}
+        for head in sorted(topo.heads.values(), key=lambda h: h.id):
+            feed = topo.feed(head.id)
+            heads[head.id] = {"feed": feed,
+                              "tools": sorted(t for t, d in tools.items() if d.head == head.id and d.is_direct),
+                              "filament": filament(identities.get(head.id)) if feed == "direct" else None}
+        return {"schema": 1, "session": str(self.session_id),
+                # Capabilities a screen checks before enabling writes: 1 = every editing command
+                # enforces EXPECT_SESSION / EXPECT_REVISION; `tool_maps` = the atomic map edit exists.
+                "write_fence": 1, "tool_maps": 1, "slot_assign": 1,
+                "max_virtual_tools": int(self.store.default_map.max_tools),
+                "config_revision": int(self.store.config_revision),
+                "revision": self._refresh_editor_revision(identities),
+                "units": units, "heads": heads,
+                "candidates": [dict(row) for row in getattr(self, "unit_candidates", ())],
+                "tools": {str(t): {"head": d.head, "source": source_key(d)} for t, d in sorted(tools.items())}}
 
     def _ui_content(self):
         connected, dryers = {}, set()
@@ -1451,26 +1660,69 @@ class OpenACE:
                 pass
         coordinator = self.coordinator
         paused = getattr(coordinator, "paused", None) if coordinator is not None else None
+        if paused is None:
+            paused = self._feed_path_pause()
         try:
             alerts = list(coordinator.assist_alerts()) if coordinator is not None else []
         except Exception:
             alerts = []
         identities = self.identity_view()
+        self._refresh_editor_revision(identities)
         job_map = self._job_map if self.job_active else None
         try:
             job_tools = dict(job_map.assigned()) if job_map is not None else None
         except Exception:
             job_tools = None
-        signature = repr((self.store.config_revision, sorted((k, repr(v)) for k, v in identities.items()),
-                          sorted(self.store.unit_names.items()),
-                          repr(list(getattr(self, "unit_candidates", ())))))
-        if signature != self.__dict__.get("_editor_signature"):
-            self._editor_signature = signature
-            self._editor_revision = self.__dict__.get("_editor_revision", 0) + 1
-        return build_ui(self.session_id, self.store.config_revision, self.store, self.operation,
+        try:
+            spent = [source_key(o.destination) for o in coordinator.buffer_owners.values()
+                     if getattr(o, "spent", False)] if coordinator is not None else []
+        except Exception:
+            spent = []
+        content = build_ui(self.session_id, self.store.config_revision, self.store, self.operation,
                         bool(self.job_active), paused, connected, self._publication_presence(),
                         self._head_sensor_readings(), identities, dryers, alerts,
-                        job_tools=job_tools, editor_revision=self._editor_revision)
+                        job_tools=job_tools, editor_revision=self._editor_revision, spent=spent)
+        content["unclaimed_candidates"] = sum(
+            row["claimed_by"] is None and bool(row["usb_serial"] or row["usb_path"])
+            for row in getattr(self, "unit_candidates", ()))
+        return content
+
+    def _feed_path_pause(self):
+        """A pause openACE did not make, with the printer's own feed-path switch reading tension on a
+        head fed from a unit: the printer paused for a snag or tangle. Live 2026-11-27: the vendor's
+        tangle pause (ZRU-M006) left the screen with nothing from openACE to show. The finding is
+        kept until the print leaves the pause, because the switch releases once someone frees the
+        filament. None when there is nothing to say; never raises."""
+        try:
+            if self._print_state() != "paused":
+                self._feed_path_latch = None
+                return None
+            latch = getattr(self, "_feed_path_latch", None)
+            if latch is not None:
+                return latch
+            printer = getattr(self.coordinator, "printer", None)
+            check = getattr(printer, "feed_path_problem", None)
+            if check is None:
+                return None
+            job_map = self._job_map if self.job_active else None
+            tools = dict((job_map or self.store.default_map).assigned())
+            for head, load in sorted(self.store.loaded.all().items()):
+                d = load.destination
+                if load.state != "loaded" or d is None or d.is_direct or not check(head):
+                    continue
+                tool = next((t for t, dest in sorted(tools.items()) if dest == d), None)
+                self._feed_path_latch = {
+                    "stage": "tangle", "head": head, "tool": tool,
+                    "reason": "The filament feeding %s is snagged or tangled, and the printer paused. Free "
+                              "the spool, the tube and the feeder so the filament pulls easily, then "
+                              "press Resume." % head}
+                return self._feed_path_latch
+        except Exception:
+            logging.exception("openace: could not read the feed path for a pause")
+        return None
+
+    # How long a (warning, critical) alert must stand before it is said on the console.
+    ALERT_SAY_AFTER_S = (20.0, 6.0)
 
     def _alerts(self):
         """Top-severity operator alerts (track 1 I9), always a list. Shown whatever print_stats says: a
@@ -1483,9 +1735,23 @@ class OpenACE:
             except Exception:
                 logging.exception("openace: assist alerts could not be built")
         keys = {(a["kind"], a["unit"], a["slot"]) for a in alerts}
-        known = self.__dict__.get("_alerts_known", set())
+        known = self.__dict__.get("_alerts_known", set()) & keys
+        # Every stop openACE sends is "unconfirmed" for the second or two until a status sample
+        # confirms it, so an alert is SAID only once it has stood for a while (owner, 2026-11-27: the
+        # console was flooded with "could not confirm ... stopped" during ordinary loads, and "unplug
+        # it now" was printed for stops that confirmed moments later). It is still listed at once.
+        now = self.reactor.monotonic()
+        first = self.__dict__.setdefault("_alerts_first_seen", {})
+        for key in list(first):
+            if key not in keys:
+                del first[key]
         for alert in alerts:
-            if (alert["kind"], alert["unit"], alert["slot"]) not in known:
+            key = (alert["kind"], alert["unit"], alert["slot"])
+            grace = self.ALERT_SAY_AFTER_S[alert.get("severity") == "critical"]
+            if now - first.setdefault(key, now) < grace:
+                continue
+            if key not in known:
+                known.add(key)
                 critical = alert.get("severity") == "critical"
                 msg = "openace: %s: %s" % ("CRITICAL" if critical else "WARNING", alert["message"])
                 (logging.error if critical else logging.warning)("%s", msg)
@@ -1493,7 +1759,7 @@ class OpenACE:
                     self.gcode.respond_info(msg)
                 except Exception:
                     pass
-        self._alerts_known = keys
+        self._alerts_known = known
         return alerts
 
     def _json_safe(self, value, path="openace"):
@@ -1610,12 +1876,18 @@ class OpenACE:
     def _register_commands(self):
         self._register("OPENACE_MAP_TOOL", self.cmd_MAP_TOOL, "Assign a virtual tool to a destination")
         self._register("OPENACE_UNMAP_TOOL", self.cmd_UNMAP_TOOL, "Unassign a virtual tool")
+        self._register("OPENACE_ASSIGN_SLOT", self.cmd_ASSIGN_SLOT,
+                       "Say which head an ACE slot feeds (HEAD=none unassigns); openACE picks the tool number")
         self._register("OPENACE_SET_FILAMENT", self.cmd_SET_FILAMENT, "Set filament identity for a slot or direct head (COLOR=RRGGBB without the hash: Klipper drops everything after a #)")
         self._register("OPENACE_RENAME_UNIT", self.cmd_RENAME_UNIT, "Set a unit display name")
         self._register("OPENACE_SET_CLEARANCE", self.cmd_SET_CLEARANCE,
                        "Seed a head's hub clearance by hand instead of measuring it")
         self._register("OPENACE_LOAD_DIRECT", self.cmd_LOAD_DIRECT,
                        "Prepare a directly-fed head for a filament you push in by hand (DONE=1 to confirm)")
+        self._register("OPENACE_DRY", self.cmd_DRY, "Start a unit's dryer: UNIT= TEMP= MINUTES=")
+        self._register("OPENACE_DRY_STOP", self.cmd_DRY_STOP, "Stop a unit's dryer: UNIT=")
+        self._register("OPENACE_UNLOADED_DIRECT", self.cmd_UNLOADED_DIRECT,
+                       "Record that a hand-fed head's filament was pulled out by hand")
         self._register("OPENACE_CHECKPOINT", self.cmd_CHECKPOINT,
                        "Act on a filament fault latched since the last checkpoint (for vendor macros)")
         self._register("OPENACE_STATUS", self.cmd_STATUS, "Print openACE topology, maps, and loaded state")
@@ -1628,6 +1900,7 @@ class OpenACE:
         self._register("_OPENACE_ROLLBACK_ASSIST_OFF", self.cmd_ROLLBACK_ASSIST_OFF,
                        "Hook for the tip-shape macro: end the ACE's assisted unload after the last pull")
         self._register("OPENACE_ACE_RETRACT", self.cmd_ACE_RETRACT, "Maintenance: pull a slot back a bounded distance at the ACE only (UNIT= SLOT= MM= CONFIRM=1)")
+        self._register("OPENACE_ACE_FEED", self.cmd_ACE_FEED, "Maintenance: push a slot forward a bounded distance at the ACE only, even when it reads empty (UNIT= SLOT= MM= CONFIRM=1)")
         self._register("OPENACE_RECOVER", self.cmd_RECOVER,
                        "Reconcile loaded state and resolve stops after a failure (CLEAR_PAUSE=1 drops a pending swap retry)")
         self._register('OPENACE_CONFIRM_RESUME_REPAIR', self.resume_transaction.confirm_repair,
@@ -1652,6 +1925,21 @@ class OpenACE:
         self._register("OPENACE_QUALIFY", self.cmd_QUALIFY,
                        "Maintenance and measurement: step-by-step supervised filament moves (clear a jam, measure a "
                        "path, test capture); grants nothing, reports candidate measurements")
+
+    def _fence(self, gcmd):
+        """EXPECT_SESSION= / EXPECT_REVISION= (the `session` and `revision` of the openace_editor read
+        the edit was reviewed against): a write made against superseded data is refused before it
+        changes anything. Both optional, for a console."""
+        try:
+            session = gcmd.get("EXPECT_SESSION", None)
+            revision = gcmd.get("EXPECT_REVISION", None)
+        except Exception:
+            return
+        if session is not None and session != str(self.session_id):
+            raise gcmd.error("openace: this edit was prepared in an earlier session; read the editor data again")
+        if revision is not None and revision != str(self._refresh_editor_revision()):
+            raise gcmd.error("openace: the editor data changed since this edit was prepared "
+                             "(revision %s, now %d); read it again" % (revision, self._refresh_editor_revision()))
 
     def _apply(self, gcmd, result):
         if not result.ok:
@@ -1688,16 +1976,34 @@ class OpenACE:
         return unit, slot                       # non-integer, or negative
 
     def cmd_MAP_TOOL(self, gcmd):
+        self._fence(gcmd)
         unit, slot = self._destination_args(gcmd)
         result = self._editor_call(gcmd, self.editor.map_tool, gcmd.get_int("TOOL"), gcmd.get("HEAD"), unit, slot)
         self._apply(gcmd, result)
 
+    def cmd_ASSIGN_SLOT(self, gcmd):
+        """OPENACE_ASSIGN_SLOT UNIT= SLOT= HEAD=<head>|none: which head a slot feeds. openACE picks and
+        keeps the tool number; nobody has to know it."""
+        self._fence(gcmd)
+        unit, slot = gcmd.get("UNIT"), gcmd.get_int("SLOT", minval=0)
+        head = gcmd.get("HEAD")
+        head = None if head.strip().lower() in ("", "none") else head
+        self._apply(gcmd, self.editor.assign_slots(
+            self.store.config_revision, [{"unit": unit, "slot": slot, "head": head}]))
+
     def cmd_UNMAP_TOOL(self, gcmd):
+        self._fence(gcmd)
         self._apply(gcmd, self.editor.unmap_tool(gcmd.get_int("TOOL")))
 
     def cmd_SET_FILAMENT(self, gcmd):
+        self._fence(gcmd)
         unit, slot = self._destination_args(gcmd)
-        result = self._editor_call(gcmd, self.editor.set_filament, gcmd.get("HEAD"), unit, slot,
+        # HEAD is needed only for a hand-fed head; an ACE slot is named by UNIT and SLOT alone, whether
+        # or not a tool routes it yet (the screen's slot editor sends exactly that).
+        head = gcmd.get("HEAD", None)
+        if head is None and unit is None:
+            raise gcmd.error("openace: OPENACE_SET_FILAMENT needs UNIT and SLOT (an ACE slot) or HEAD (a hand-fed head)")
+        result = self._editor_call(gcmd, self.editor.set_filament, head, unit, slot,
                                    gcmd.get("MATERIAL"), gcmd.get("COLOR", ""), gcmd.get_int("TEMP"),
                                    gcmd.get_int("BED", 0), gcmd.get("NAME", ""),
                                    gcmd.get_int("SPOOL_ID", None),
@@ -1707,6 +2013,7 @@ class OpenACE:
         self._apply(gcmd, result)
 
     def cmd_RENAME_UNIT(self, gcmd):
+        self._fence(gcmd)
         self._apply(gcmd, self.editor.rename_unit(gcmd.get("UNIT"), gcmd.get("NAME")))
 
     def cmd_SET_CLEARANCE(self, gcmd):
@@ -1785,6 +2092,198 @@ class OpenACE:
             raise gcmd.error("openace: head %s holds filament from %s; run OPENACE_UNLOAD HEAD=%s first, "
                              "then load it by hand" % (head_id, load.destination, head_id))
         return head
+
+    _DRYER_STATES = {"stop": "off", "starting": "heating", "keeping": "holding", "stopping": "off",
+                     "ptc_error": "error", "ntc_error": "error"}
+
+    def _dryer_driver(self, unit_id):
+        runtime = self.units.get(unit_id)
+        driver = getattr(runtime, "driver", None)
+        return driver if driver is not None and hasattr(driver, "set_dryer") else None
+
+    def _dryer_content(self):
+        """`openace_dryer` (contract v1): whole numbers only, so it changes when a degree or a minute
+        does, not on every poll."""
+        units = {}
+        for unit_id in sorted(self.units):
+            driver = self._dryer_driver(unit_id)
+            if driver is None:
+                continue
+            try:
+                row = driver.dryer_status()
+            except Exception:
+                continue
+            if not row.get("supported"):
+                continue
+            limits = row.get("limits") or {}
+            whole = lambda v: None if v is None else int(round(v))
+            units[unit_id] = {"state": self._DRYER_STATES.get(row.get("state"), "unknown"),
+                              "target": whole(row.get("target_c")), "temp": whole(row.get("temperature_c")),
+                              "remaining_min": whole(row.get("remaining_minutes")),
+                              "min": limits.get("minimum_c"), "max": limits.get("maximum_c"),
+                              "max_min": limits.get("maximum_minutes")}
+            block = self._dryer_policy(unit_id, limits)
+            if block is not None:
+                units[unit_id]["policy"] = block
+        return {"schema": 1, "session": str(self.session_id), "units": units}
+
+    def _dryer_policy(self, unit_id, limits=None):
+        """What this unit's dryer may be set to now, from the materials in the slots that read present
+        and whether a print is feeding from it (`openace.model.drying`). None when its limits are
+        not known."""
+        if limits is None:
+            driver = self._dryer_driver(unit_id)
+            try:
+                limits = (driver.dryer_status().get("limits") or {}) if driver is not None else {}
+            except Exception:
+                limits = {}
+        low, high, longest = limits.get("minimum_c"), limits.get("maximum_c"), limits.get("maximum_minutes")
+        if None in (low, high, longest):
+            return None
+        identities = self.identity_view()
+        present = {}
+        for key, there in self._publication_presence().items():
+            if there is True and key.split(":")[0] == unit_id:
+                ident = identities.get(key)
+                present[key] = getattr(ident, "material", None) if ident is not None else None
+        feeding = False
+        if self.job_active:
+            for load in self.store.loaded.all().values():
+                d = load.destination
+                if load.state == "loaded" and d is not None and not d.is_direct and d.unit == unit_id:
+                    feeding = True
+        return drying.policy(present, int(low), int(high), int(longest), feeding)
+
+    def derate_dryers_for_print(self):
+        """A print is now feeding from a unit whose dryer is set hotter than filament should sit at
+        while gripped in a feeder: lower it, keeping the time that was left (owner, 2026-11-27, after
+        Bambu). The unit only accepts a new setting when stopped, so this stops it and starts it again
+        at the lower temperature once it reports stopped. Nothing waits on it."""
+        if not self.job_active:
+            return
+        for unit_id in sorted(self.units):
+            driver = self._dryer_driver(unit_id)
+            block = self._dryer_policy(unit_id)
+            if driver is None or block is None or not block["feeding"]:
+                continue
+            try:
+                row = driver.dryer_status()
+            except Exception:
+                continue
+            target, left = row.get("target_c"), row.get("remaining_minutes")
+            cap = block["feeding_limit"]
+            if row.get("state") not in ("starting", "keeping") or target is None or target <= cap:
+                continue
+            minutes = max(1, int(math.ceil(left or 1)))
+            self.gcode.respond_info("openace: %s dryer lowered from %d C to %d C while this print feeds from it"
+                                    % (unit_id, int(round(target)), cap))
+            driver.set_dryer(0, 0, lambda result: None)
+            deadline = self.reactor.monotonic() + 30.0
+
+            def restart(eventtime, driver=driver, unit_id=unit_id, cap=cap, minutes=minutes, deadline=deadline):
+                try:
+                    if driver.dryer_status().get("state") == "stop":
+                        sent = driver.set_dryer(int(cap), int(minutes), lambda result: None)
+                        if not sent.ok:
+                            logging.warning("openace: %s dryer could not be restarted at %d C: %s",
+                                            unit_id, cap, sent.reason)
+                        self.dryer_status._at = None
+                        return self.reactor.NEVER
+                except Exception:
+                    logging.exception("openace: lowering the dryer on %s failed", unit_id)
+                    return self.reactor.NEVER
+                if eventtime > deadline:
+                    logging.warning("openace: %s dryer did not report stopped; left off", unit_id)
+                    return self.reactor.NEVER
+                return eventtime + 1.0
+            self.reactor.register_timer(restart, self.reactor.monotonic() + 1.0)
+
+    def _dryer_command(self, gcmd, name, temperature, minutes):
+        unit_id = gcmd.get("UNIT")
+        driver = self._dryer_driver(unit_id)
+        if driver is None:
+            raise gcmd.error("openace: %s: unit %s is not connected or has no dryer control" % (name, unit_id))
+        self._operation_id(gcmd)                      # ID= is accepted; a dryer request has no progress row
+        answered = []
+        submitted = driver.set_dryer(temperature, minutes, answered.append)
+        if not submitted.ok:
+            raise gcmd.error("openace: %s refused: %s" % (name, submitted.reason))
+        deadline = self.reactor.monotonic() + 8.0
+        while not answered and self.reactor.monotonic() < deadline:
+            self.reactor.pause(self.reactor.monotonic() + 0.1)
+        result = answered[0] if answered else {"state": "unknown", "reason": "the unit did not answer in time"}
+        if result.get("state") != "acknowledged":
+            raise gcmd.error("openace: %s %s: %s" % (name, result.get("state"), result.get("reason") or ""))
+        self.dryer_status._at = None                  # show the new state on the next read
+        return unit_id
+
+    def cmd_DRY(self, gcmd):
+        """Start a unit's dryer. The spool is never rotated (no auto-roll). Refused when the unit is
+        already drying or reports a dryer fault: stop it and look at the status first."""
+        minutes = gcmd.get_int("MINUTES", minval=1)
+        requested = gcmd.get_int("TEMP", None, minval=1)
+        material = gcmd.get("MATERIAL", None)
+        if requested is not None and material is not None:
+            raise gcmd.error("openace: OPENACE_DRY takes TEMP or MATERIAL, not both")
+        temperature, note = requested, ""
+        block = self._dryer_policy(gcmd.get("UNIT"))
+        if block is not None:
+            # The materials in the unit decide what it may be heated to (owner, 2026-11-27); checked
+            # here, against the slots as they are now, so the console is protected like the screen.
+            nominal, effective, why = drying.resolve(block, material, requested)
+            if why == "limit":
+                unit_id, slot = (block["limited_by"] or ":0").split(":") if block["limited_by"] else ("", "0")
+                held = self.identity_view().get(block["limited_by"]) if block["limited_by"] else None
+                what = (getattr(held, "material", "") or "filament with no material set") if block["limited_by"] else ""
+                raise gcmd.error(
+                    "openace: OPENACE_DRY refused: %d C is above this unit's limit of %d C%s"
+                    % (requested, block["limit"],
+                       ", set by slot %d (%s)" % (int(slot) + 1, what) if block["limited_by"] else " (the unit's maximum)"))
+            if why:
+                raise gcmd.error("openace: OPENACE_DRY refused: %s" % why)
+            temperature = effective
+            if effective < nominal:
+                note = " (lowered from %d C while a print is feeding from this unit)" % nominal
+        elif temperature is None:
+            raise gcmd.error("openace: OPENACE_DRY needs TEMP: this unit's limits are not known")
+        unit_id = self._dryer_command(gcmd, "OPENACE_DRY", temperature, minutes)
+        gcmd.respond_info("openace: %s drying at %d C for %d minutes%s" % (unit_id, temperature, minutes, note))
+
+    def cmd_DRY_STOP(self, gcmd):
+        unit_id = self._dryer_command(gcmd, "OPENACE_DRY_STOP", 0, 0)
+        gcmd.respond_info("openace: %s dryer stopped" % unit_id)
+
+    def cmd_UNLOADED_DIRECT(self, gcmd):
+        """The other half of OPENACE_LOAD_DIRECT: a person pulled the filament out of a hand-fed head.
+
+        openACE cannot unload hand-fed filament; whoever did (the operator, or the printer's own unload
+        procedure driven from the screen) reports it here. The head sensor decides: clear records the
+        head empty; filament still at the sensor is refused, because the report would be wrong.
+        """
+        name = "OPENACE_UNLOADED_DIRECT"
+        head = self._direct_head(gcmd, name)
+        self._reconcile_print_state()
+        if self.job_active and self.lifecycle._print_state() != "paused":
+            raise gcmd.error("openace: %s is refused while a print is running" % name)
+        if self.operation is not None:
+            raise gcmd.error("openace: %s is in progress; wait for it to finish" % self.operation)
+        load = self.store.loaded.get(head.id)
+        if load.state == "loaded" and load.destination is not None and not load.destination.is_direct:
+            raise gcmd.error("openace: head %s holds ACE filament from %s; use OPENACE_UNLOAD HEAD=%s"
+                             % (head.id, load.destination, head.id))
+        present = None
+        if self.printer_actions is not None:
+            try:
+                present = self.printer_actions.read_presence(head.id)
+            except Exception:
+                present = None
+        if present is True:
+            raise gcmd.error("openace: head %s still reads filament at its sensor; pull it clear first" % head.id)
+        evidence = Evidence.TOOLHEAD_SENSOR if present is False else Evidence.USER_CONFIRMED
+        if self.store.loaded.set(head.id, HeadLoad.empty(evidence)) is False:
+            raise gcmd.error("openace: head %s is empty, but the record could not be saved" % head.id)
+        gcmd.respond_info("openace: %s recorded empty (%s)" % (
+            head.id, "sensor reads clear" if present is False else "on your word; this head has no readable sensor"))
 
     def cmd_LOAD_DIRECT(self, gcmd):
         """Bring a directly-fed head to where a person can push filament into it, and record the result.
@@ -2230,7 +2729,7 @@ class OpenACE:
         target = resolve(tool, self._job_map, self.store.default_map)
         op_id = self._operation_id(gcmd)
         self.progress.begin("select", head=getattr(target, "head", None), source=source_key(target),
-                            tool=tool, op_id=op_id)
+                            tool=tool, op_id=op_id, origin=self.__dict__.pop("_next_select_origin", None))
         try:
             ok = self._select_impl(gcmd, tool, stream, preserve_temperature)
         except Exception as exc:
@@ -2295,7 +2794,19 @@ class OpenACE:
                        else self.routing.select(tool, d))
         except Exception as exc:
             logging.exception("openace: selecting T%d raised", tool)
-            if self.printer.is_shutdown() or isinstance(exc, self.printer.command_error):
+            if self.printer.is_shutdown():
+                raise
+            if isinstance(exc, self.printer.command_error):
+                # openACE's own control-flow interruptions unwind as they are. Any other command error
+                # here is a printer macro failing part-way through the change (live 2026-11-27: one
+                # ended the print): inside a print that pauses like every other failed change, and
+                # RESUME retries it.
+                own = (self.SelectionInterrupted, self.ResumeInterrupted, self.PauseInterrupted,
+                       self.FilamentActionInterrupted)
+                if isinstance(exc, own) or not in_job:
+                    raise
+                if self._pause_print_after_failure(gcmd, tool, d, "printer", str(exc)):
+                    return False
                 raise
             if in_job and self._pause_print_after_failure(gcmd, tool, d, "internal", "%s: %s" % (type(exc).__name__, exc)):
                 return False
@@ -3157,8 +3668,20 @@ class OpenACE:
     def _webhook_abort(self, web_request):
         """Runs on the reactor, holds no G-code mutex. Sets the flag the operation checks (R28)."""
         reason = web_request.get_str("reason", None) or "abort requested through openace/abort"
+        op_id = web_request.get_str("id", None)
+        if op_id is not None:
+            answer = self.stop_operation(op_id, reason)
+            web_request.send({"aborting": answer["accepted"], "reason": answer["reason"] or reason})
+            return
         requested = self.abort_operation(reason)
         web_request.send({"aborting": bool(requested), "reason": reason})
+
+    def note_spool_spent(self, head, destination):
+        """The ACE slot feeding a printing head ran out: say so and keep printing. The pause comes
+        when the tail reaches the head's sensor (`_runout_after_pause`)."""
+        self.gcode.respond_info(
+            "openace: the spool in %s slot %d ran out; printing continues on what is left in the tube and "
+            "pauses for a new spool when it reaches head %s" % (destination.unit, destination.slot + 1, head))
 
     def _assist_fault(self, reason):
         if self._background_stopped:
@@ -3260,7 +3783,85 @@ class OpenACE:
         record = self.resume_transaction.retain(self._current_tool)
         self._retain_pause_evidence(record)
         self.native_suspension.request("pause requested through " + origin)
-        return self._pause_print_for_fault("pause requested through " + origin, gcmd=gcmd)
+        paused = self._pause_print_for_fault("pause requested through " + origin, gcmd=gcmd)
+        if paused:
+            self._runout_after_pause()
+        return paused
+
+    def _runout_after_pause(self):
+        """A pause with the printing head's sensor clear while openACE has an ACE filament recorded in
+        it is a spool that ran out (the printer's own runout switch is what paused). Clear the tail
+        and leave the print paused for the operator to replace the spool; RESUME reloads."""
+        coordinator = self.coordinator
+        if coordinator is None or self.printer_actions is None or getattr(coordinator, "paused", None):
+            return
+        head = self._active_head()
+        if head is None:
+            return
+        load = self.store.loaded.get(head)
+        if load.state != "loaded" or load.destination is None or load.destination.is_direct:
+            return
+        try:
+            if self.printer_actions.read_presence(head) is not False:
+                return
+        except Exception:
+            return
+        source, tool = load.destination, self._current_tool
+        self.operation = "runout %s" % head
+        self.progress.begin("runout", head=head, source=source_key(source), tool=tool)
+        try:
+            outcome = coordinator.purge_runout_tail(head)
+        except Exception as exc:
+            logging.exception("openace: runout tail purge raised")
+            outcome = None
+            self._progress_result(False, exc)
+        finally:
+            self.operation = None
+        detail = "" if outcome is None or outcome.ok else " (%s)" % outcome.reason
+        # Owner, 2026-11-27: a replacement already in the slot is loaded and the print continues, with
+        # no wait for RESUME. The pause below still stands if that load fails.
+        presence = self._publication_presence()
+        refilled = outcome is not None and outcome.ok and presence.get(source_key(source)) is True
+        # Endless spool (owner, 2026-11-27): the slot is still empty, but another slot on this head
+        # holds the same maker, material and colour. The print's map moves to it and the print continues.
+        other = None
+        if outcome is not None and outcome.ok and not refilled:
+            key = same_filament_source(source_key(source), self.store.topology.wiring, self.identity_view(), presence)
+            if key:
+                unit_id, index = key.split(":")
+                other = Destination(head, unit_id, int(index))
+                base = self._job_map if self._job_map is not None else JobMap({}, self.store.default_map.assigned())
+                self._job_map = base.with_substitution(source, other)
+                self.state_revision += 1
+        if other is not None:
+            what = "continuing on slot %d, which holds the same filament" % (other.slot + 1)
+        elif refilled:
+            what = "loading the new spool and continuing"
+        else:
+            what = "replace it, then RESUME"
+        reason = "the spool in %s slot %d ran out%s; %s" % (source.unit, source.slot + 1, detail, what)
+        refilled = refilled or other is not None
+        coordinator.paused = {"tool": tool, "destination": str(other or source), "stage": "runout", "reason": reason,
+                              "head": head, "from_tool": tool, "job": getattr(coordinator, "job_key", None)}
+        self.last_error = reason
+        if self.progress.running():
+            self.progress.finish("paused", user_text(reason, self.store.topology.units, self.store.topology.heads))
+        self.gcode.respond_info("openace: " + reason)
+        if refilled:
+            scope = (self._job_generation, self._job_identity())
+            def resume(eventtime):
+                try:
+                    if (self.job_active and not self.printer.is_shutdown()
+                            and scope == (self._job_generation, self._job_identity())
+                            and (getattr(self.coordinator, "paused", None) or {}).get("stage") == "runout"):
+                        self._next_select_origin = "runout_auto_load"
+                        self.gcode.run_script("RESUME")
+                except Exception as exc:        # the print stays paused; the reason is already on screen
+                    logging.warning("openace: automatic continuation after the runout did not finish: %s", exc)
+                finally:
+                    self.__dict__.pop("_next_select_origin", None)
+                return self.reactor.NEVER
+            self.reactor.register_timer(resume, self.reactor.monotonic() + 1.0)
 
     def _pause_print_for_fault(self, reason, owns_job=None, gcmd=None):
         """An asynchronous filament fault (spool lost, assist error, link lost) pauses the print
@@ -3311,6 +3912,20 @@ class OpenACE:
             else:
                 self.coordinator.stop_buffers(reason)
         return bool(self.operation) or self.coordinator.has_aborting_operations()
+
+    def stop_operation(self, op_id, reason="stopped by the operator"):
+        """Stop the running operation, but only the one the caller means (contract v1: a delayed tap
+        must not stop a successor). Does not go through the G-code stream, so it reaches an operation
+        that holds the G-code mutex. Returns {"accepted", "reason"}; the outcome arrives as
+        `openace_progress.operation.result == "stopped"`."""
+        current = self.progress.operation if self.progress.running() else None
+        if current is None:
+            return {"accepted": False, "reason": "no openACE operation is running"}
+        if not op_id or current["id"] != op_id:
+            return {"accepted": False, "reason": "operation %s is not the one running" % (op_id or "(none)")}
+        self._stop_requested = current["id"]
+        self.abort_operation(reason)
+        return {"accepted": True, "reason": ""}
 
     def _unit_blocked(self, destination):
         if destination.is_direct:
@@ -3717,7 +4332,7 @@ class OpenACE:
             finally:
                 self._resuming = False
             if not ok:
-                gcmd.respond_raw("!! openace: T%s could not be restored; the print stays paused" % tool)
+                gcmd.respond_info("openace: T%s could not be loaded; the print stays paused" % tool)   # the failure itself is the attention row; a second raw error only lingers in the stock banner
                 return False
             return True
         except Exception as exc:
@@ -3870,6 +4485,44 @@ class OpenACE:
         gcmd.respond_info("openace: %s:%d retract commanded %d mm, observed %g mm; "
                          "stop confirmed; head state unknown, assess before loading"
                          % (unit, slot, mm, result["actual_mm"]))
+
+    def cmd_ACE_FEED(self, gcmd):
+        """The counterpart of OPENACE_ACE_RETRACT: the ACE alone pushes a slot forward, including a
+        slot it reads as empty -- the way to push the last of a spool out of the unit's gears, or to
+        hear whether a slot's feeder turns. Nothing is measured and no record changes."""
+        self._reconcile_print_state()
+        if self.job_active and self.lifecycle._print_state() != "paused":
+            raise gcmd.error("openace: ACE-only feed refused while a print is running (pause it first)")
+        if self.operation is not None:
+            raise gcmd.error("openace: %s is in progress" % self.operation)
+        if set(gcmd.get_command_parameters()) - {"UNIT", "SLOT", "MM", "CONFIRM"}:
+            raise gcmd.error("openace: expected UNIT SLOT MM CONFIRM only")
+        if gcmd.get("CONFIRM", None) != "1":
+            raise gcmd.error("openace: CONFIRM=1 is required")
+        unit_id = gcmd.get("UNIT")
+        slot = gcmd.get_int("SLOT", minval=0)
+        mm = gcmd.get_int("MM", minval=1, maxval=300)
+        runtime = self.units.get(unit_id)
+        driver = getattr(runtime, "driver", None)
+        if driver is None or not hasattr(driver, "feed_emptied"):
+            raise gcmd.error("openace: unit %s is not connected or cannot do this" % unit_id)
+        answered = []
+        sent = driver.feed_emptied(slot, mm, "ace-feed:%s:%d:%d" % (unit_id, slot, int(self.reactor.monotonic())),
+                                   answered.append)
+        if not sent.ok:
+            raise gcmd.error("openace: " + sent.reason)
+        deadline = self.reactor.monotonic() + 5.0
+        while not answered and self.reactor.monotonic() < deadline:
+            self.reactor.pause(self.reactor.monotonic() + 0.1)
+        reply = answered[0] if answered else None
+        response = getattr(reply, "response", None)
+        code, text = getattr(response, "code", None), getattr(response, "msg", "")
+        if reply is None:
+            raise gcmd.error("openace: the unit did not answer the feed request")
+        if code != 0:
+            raise gcmd.error("openace: the unit refused the feed on %s slot %d: %s (code %s)"
+                             % (unit_id, slot + 1, text, code))
+        gcmd.respond_info("openace: %s slot %d: unit accepted a %d mm feed" % (unit_id, slot + 1, mm))
 
     def cmd_ASSIST_OFF(self, gcmd):
         self._reconcile_print_state()

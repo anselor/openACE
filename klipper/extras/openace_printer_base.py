@@ -950,6 +950,33 @@ class KlipperPrinterBase:
         self._emit(EventKind.ACTION_DONE, op_id, {"op": "park", "head": head})
         return OpResult(True, op_id)
 
+    def feed_positions(self, head):
+        """Alternate feed positions come from the target's own macro (`feed_position` in its macro
+        map), which declares how many it offers in `variable_positions`. No macro: none."""
+        name = self.macros.get("feed_position")
+        macro = self.printer.lookup_object("gcode_macro %s" % name, None) if name else None
+        if macro is None:
+            return 0
+        try:
+            return max(0, int(macro.get_status(self.reactor.monotonic()).get("positions", 0)))
+        except Exception:
+            return 0
+
+    def feed_position(self, head, index, op_id):
+        name = self.macros.get("feed_position")
+        if not name or self.printer.lookup_object("gcode_macro %s" % name, None) is None:
+            return OpResult(False, op_id, "this printer offers no alternate feed positions")
+        self.calls.append(("feed_position", head, op_id))
+        if not self._run_bracketed("%s POS=%d" % (name, int(index)), "feed_position", head, op_id):
+            return OpResult(True, op_id)
+        ok, evidence = self._mount_check(head)
+        if not ok:
+            self._fail(op_id, "feed_position", head,
+                       "head %s is no longer mounted after moving to a feed position: %s" % (head, evidence))
+            return OpResult(True, op_id)
+        self._emit(EventKind.ACTION_DONE, op_id, {"op": "feed_position", "head": head})
+        return OpResult(True, op_id)
+
     def finish_load(self, head, purge_mm3, op_id):
         """Purge then wipe. Both must be qualified: a load that silently skips its purge is worse than
         a refusal, and a purge whose units were never checked is worse still."""

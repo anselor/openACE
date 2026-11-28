@@ -1,4 +1,6 @@
 """ACE2 buffer-mode ownership. Regulation is not a length bound or a disconnect guarantee."""
+import logging
+
 from ..interfaces.types import AssistUse, slot_presence_refusal, EventKind
 from ..model.loaded import Evidence, HeadLoad
 from .reservations import unit_keys
@@ -32,8 +34,29 @@ class BufferAssistMixin:
     def _buffer_mode(self, unit):
         return buffer_assist(unit)
 
+    def _on_tail(self, d) -> bool:
+        """The head holds filament from `d`, its sensor reads it, and `d`'s slot reads empty: the
+        spool ran out and the head is printing what is left in the tube. Nothing can or need be fed
+        from the slot; the head simply carries on (live 2026-11-27: a RESUME in this state was refused
+        with "slot is empty", so any pause on the tail was final)."""
+        if d.is_direct:
+            return False
+        load = self.loaded.get(d.head)
+        if load.state != "loaded" or load.destination != d:
+            return False
+        try:
+            snap = self.units[d.unit].snapshot()
+            if not snap.connected or d.slot >= len(snap.slots) or snap.slots[d.slot].present is not False:
+                return False
+            caps = self.printer.capabilities().heads[d.head]
+            return bool(caps.toolhead_sensor and self.printer.read_presence(d.head) is True)
+        except Exception:
+            return False
+
     def _buffer_preflight(self, d):
         if not self._buffer_required(d):
+            return ""
+        if self._on_tail(d):
             return ""
         if not self._buffer_mode(self.units[d.unit]):
             return "ACE2 load requires assist_mode: buffer; idle ACE2 blocks extruder pulling"
@@ -110,6 +133,32 @@ class BufferAssistMixin:
         if callback is not None and not already:
             callback(reason)
 
+    def _spool_spent(self, owner) -> bool:
+        """The slot feeding a loaded head reports no filament: the spool's end has left the ACE and
+        the rest is in the tube. That is the start of a runout, not a fault (operator, 2026-11-26:
+        print until the head's sensor trips). The head keeps its record and the print keeps going;
+        the tail reaching the head sensor is what pauses. Live 2026-11-27: this used to raise
+        "cannot stop the feed assist ... power the unit off" and pause at once."""
+        load = self.loaded.get(owner.head)
+        if load.state != "loaded" or load.destination != owner.destination \
+                or self.operation_manager.head_in_flight(owner.head):
+            return False                 # mid-change, or not what the head holds: the fault path
+        if not getattr(owner, "spent", False):
+            owner.spent = True
+            try:
+                self.units[owner.unit].watch_spent_slot(owner.slot)
+            except Exception:
+                logging.exception("openace: could not start watching the spent slot")
+            logging.info("openace: the spool in %s slot %d ran out; %s keeps printing until the tail "
+                         "reaches its sensor", owner.unit, owner.slot + 1, owner.head)
+            notice = getattr(self.config, "spool_spent", None)
+            if notice is not None:
+                try:
+                    notice(owner.head, owner.destination)
+                except Exception:
+                    logging.exception("openace: spool-spent notice failed")
+        return True
+
     def _on_buffer_event(self, ev):
         for owner in list(self.buffer_owners.values()):
             if ev.source != owner.unit or ev.session < owner.session:
@@ -118,9 +167,18 @@ class BufferAssistMixin:
                 self._buffer_fault(owner, "assist connection lost; stop unconfirmed", preserve_load=True)
             elif ev.session == owner.session and ev.kind == EventKind.SLOT_REMOVED \
                     and ev.data.get("slot") == owner.slot:
+                if self._spool_spent(owner):
+                    continue
                 self._buffer_fault(owner, "assist slot lost filament; stop unconfirmed")
             elif ev.session == owner.session and ev.kind == EventKind.MOTION_FAULT \
                     and ev.op_id == owner.owner_id + ":start":
+                if getattr(owner, "spent", False):
+                    # The assist of an emptied slot ending is expected, not a fault. (The unit refuses a
+                    # new assist on a slot it reads as empty -- error code 2, live 2026-11-27 -- so there
+                    # is nothing to restart.)
+                    logging.info("openace: assist on %s:%d ended after its spool ran out: %s",
+                                 owner.unit, owner.slot, ev.data.get("reason", ""))
+                    continue
                 self._buffer_fault(owner, str(ev.data.get("reason", "assist fault")))
 
     def _start_buffer(self, d, op, qualification=False, direction="feed"):
@@ -137,6 +195,8 @@ class BufferAssistMixin:
             # Operator (2026-09-20): rollback assist is the default unload on ACE 2; the driver's
             # stop protocol (confirmed stops, watchdogs) is the safeguard, not a config token.
         if not qualification and direction == "feed":
+            if self._on_tail(d):
+                return ""                           # nothing to assist: the head pulls the tail itself
             why = self._buffer_preflight(d)
             if why:
                 return why

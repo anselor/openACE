@@ -86,3 +86,82 @@ def test_revision_moves_only_when_content_changes(ui_rig):
     now[0] += 0.1                                     # inside the minimum interval: not even rebuilt
     content[0] = scene(ui_rig)
     assert pub.get_status() is changed
+
+
+def test_a_strand_no_longer_held_by_its_slot_is_standing_attention(ui_rig):
+    ui_rig["store"].loaded.mark_in_transit("h1", T, TEAL)
+    doc = check("openace_ui.slot_empty.json", scene(
+        ui_rig, presence={"ace0:0": True, "ace0:1": False, "ace0:2": False, "ace0:3": None}), 15)
+    assert doc["attention"]["code"] == "slot_empty" and doc["attention"]["head"] == "h1"
+    assert doc["attention"]["resume"] is False and doc["tools"]["2"]["blocked"] == "slot_empty"
+
+
+def test_a_spool_running_out_at_the_ace_mid_print_says_what_happens_next(ui_rig):
+    """Owner, 2026-11-27: an alert that the runout was detected, and the action the printer will take."""
+    ui_rig["store"].loaded.set("h1", HeadLoad.loaded(T, TEAL, Evidence.BOTH))
+    doc = check("openace_ui.runout_pending.json", scene(
+        ui_rig, job_active=True, presence={"ace0:0": True, "ace0:1": False, "ace0:2": False, "ace0:3": None}), 16)
+    a = doc["attention"]
+    assert a["code"] == "runout_pending" and a["head"] == "h1" and a["source"] == "ace0:1"
+    assert a["resume"] is False and a["next"] == "pause" and "pauses for a new spool" in a["message"]
+    # A replacement pushed into the slot before the tail reaches the head: it will be loaded and the
+    # print continues, with no RESUME.
+    refilled = scene(ui_rig, job_active=True, spent=["ace0:1"])
+    r = refilled["attention"]
+    assert r["code"] == "runout_pending" and r["next"] == "load" and "loads the new spool" in r["message"]
+    # ... and a slot that never ran out says nothing.
+    assert scene(ui_rig, job_active=True)["attention"] is None
+    # Outside a print an empty slot under a loaded head is not a runout in progress.
+    idle = scene(ui_rig, presence={"ace0:0": True, "ace0:1": False, "ace0:2": False, "ace0:3": None})
+    assert idle["attention"] is None
+
+
+def test_a_pause_names_the_source_the_print_was_using_not_the_configured_one(ui_rig):
+    """WM+ review, 2026-11-27: the job mapped T1 to slot 2, the configured map says slot 1, and the
+    paused attention told the operator to look at slot 1."""
+    doc = check("openace_ui.paused_job_map.json", scene(
+        ui_rig, job_active=True, job_tools={1: T},
+        paused={"tool": 1, "stage": "feed", "head": "h1", "reason": "ace0:1 met resistance"}), 17)
+    a = doc["attention"]
+    assert a["source"] == "ace0:1" and a["tool"] == 1
+    assert a["message"].startswith("Slot 2") and "ace0 slot 2 met resistance" in a["message"]
+
+
+def test_endless_spool_names_the_slot_the_print_continues_on(ui_rig):
+    """Owner, 2026-11-27: another slot on the head with the same maker, material and colour takes over."""
+    from openace.binding.ui_status import same_filament_source
+    ui_rig["store"].loaded.set("h1", HeadLoad.loaded(T, TEAL, Evidence.BOTH))
+    presence = {"ace0:0": True, "ace0:1": False, "ace0:2": False, "ace0:3": None}
+    same = {"ace0:0": TEAL, "ace0:1": TEAL, "h0": RED}          # slot 1 relabelled as the same Teal
+    doc = check("openace_ui.runout_pending_endless.json",
+                scene(ui_rig, job_active=True, presence=presence, identities=same), 18)
+    a = doc["attention"]
+    assert a["code"] == "runout_pending" and a["next"] == "load" and a["next_source"] == "ace0:0"
+    assert "then loads slot 1, which holds the same filament" in a["message"]
+    wiring = ui_rig["store"].topology.wiring
+    assert same_filament_source("ace0:1", wiring, {"ace0:0": GREEN, "ace0:1": TEAL}, presence) is None   # other colour
+    assert same_filament_source("ace0:1", wiring, same, dict(presence, **{"ace0:0": False})) is None      # not present
+
+
+def test_an_empty_slot_shows_no_filament_details(ui_rig):
+    """Owner, 2026-11-27: the last filament's details are kept as the editing default, but shown on an
+    empty slot they "would be kind of a lie"."""
+    doc = scene(ui_rig, presence={"ace0:0": True, "ace0:1": False, "ace0:2": False, "ace0:3": None})
+    slots = doc["units"][0]["slots"]
+    assert slots[0]["material"] == "PLA" and slots[0]["color"] == "#008060"
+    assert slots[1]["present"] is False and slots[1]["material"] == "" and slots[1]["color"] == "" and slots[1]["temp"] == 0
+
+
+def test_an_unload_that_did_not_clear_the_head_says_what_to_do_first(ui_rig):
+    """Owner, 2026-11-27: "inlet did not provide a fresh clear edge within reverse envelope ..." was
+    what the screen showed when a spool could not take its filament back."""
+    ui_rig["store"].loaded.mark_in_transit("h1", G, GREEN, outgoing=True)
+    doc = check("openace_ui.unload_stuck.json", scene(
+        ui_rig, job_active=True, job_tools={2: T},
+        paused={"tool": 2, "stage": "unload", "head": "h1",
+                "reason": "inlet did not provide a fresh clear edge within reverse envelope (118 mm; head "
+                          "sensor on h1 reads present after extruder 118 mm, ACE 0 mm commanded)"}), 19)
+    m = doc["attention"]["message"]
+    assert doc["attention"]["code"] == "unload_stuck"
+    assert m.startswith("Head 2 could not unload the filament from slot 1: it is still at the head.")
+    assert "press Resume. Details: inlet did not" in m and "Head 2 reads present" in m

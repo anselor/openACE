@@ -13,17 +13,25 @@ RESULTS = ("complete", "failed", "paused", "stopped")
 ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
 
 
+# Optional `operation.detail` values.
+DETAILS = ("pull_back", "repush", "reposition", "return")
+
+
 class Progress:
     def __init__(self):
         self.session = "0"
         self.operation = None
         self._serial = 0
 
-    def begin(self, kind, head=None, source=None, tool=None, op_id=None):
+    def begin(self, kind, head=None, source=None, tool=None, op_id=None, origin=None):
         self._serial += 1
         self.operation = {"id": op_id or "oa-%s-%d" % (self.session, self._serial), "kind": kind,
                           "head": head, "source": source, "tool": tool, "phases": [],
                           "attempt": 1, "of": 1, "result": None, "message": ""}
+        if origin:
+            # Present only when openACE started this operation itself (contract v1, optional):
+            # "runout_auto_load" is the reload after a runout with a replacement already in the slot.
+            self.operation["origin"] = str(origin)
         return self.operation["id"]
 
     def running(self):
@@ -40,11 +48,18 @@ class Progress:
         phases = self.operation["phases"]
         if not any(p["key"] == key for p in phases):
             phases.append({"key": key, "state": "pending"})
+        self.operation.pop("detail", None)
         for row in phases:
             if row["key"] == key:
                 row["state"] = "active"
             elif row["state"] == "active":
                 row["state"] = "done"
+
+    def detail(self, key):
+        """What the active phase is doing right now, when that is more than its name says (contract v1,
+        optional): a retry's pull-back, a short re-push, a move to another feed position or back."""
+        if self.running() and key in DETAILS:
+            self.operation["detail"] = key
 
     def attempt(self, number, of):
         """A load attempt starts: its phases go back to pending for a retry."""
@@ -64,6 +79,7 @@ class Progress:
                 row["state"] = "done"
             elif row["state"] == "active":
                 row["state"] = "failed"
+        self.operation.pop("detail", None)
         self.operation["result"] = result
         self.operation["message"] = "" if result == "complete" else str(message or "")[:400]
 

@@ -79,7 +79,9 @@ def test_recovery_clears_only_resolved_unexpected_motion_abort_scope(rig):
     assert observed[0]['seq'] > 0 and observed[0]['reason'] == reason
     # Unrelated loaded-head questions do not keep a resolved source abort latched.
     r.printer.lookup_object('filament_switch_sensor filament1').set(True)
-    refused(r, 'OPENACE_RECOVER UNIT=ace0', 'recovery incomplete')
+    # (A hand-fed head whose sensor reads filament is settled as loaded since 2026-11-27, so this
+    # no longer leaves a question behind.)
+    r.run('OPENACE_RECOVER UNIT=ace0')
     r.run('OPENACE_RECOVER HEAD=h0')
     assert not c.stop_pending.get('ace0')
     assert not c.operation_manager.unresolved_status() and not c.operation_manager.reservations.all()

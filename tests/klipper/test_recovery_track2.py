@@ -1194,20 +1194,34 @@ def test_secondary_safety_error_takes_precedence_over_internal_error(rig):
     assert raised.value.__cause__ is original
 
 
-def test_unclassified_klipper_error_from_selection_is_not_converted_into_filament_pause(rig, tmp_path):
+def test_a_printer_command_error_during_an_in_print_change_pauses_the_print(rig, tmp_path):
+    """2026-11-27: a printer macro failing part-way through a change ended a real print. Nothing a
+    filament change does may kill a print: it pauses, and RESUME retries the change."""
     r = rig()
     r.setup_map()
     pr, events, path = vendor_printer(r, tmp_path)
     r.run('SDCARD_PRINT_FILE FILENAME="%s"' % path)
-    error = FakeCommandError("injected Klipper motion safety error")
+    error = FakeCommandError("injected printer macro error")
+    def fail(tool, destination):
+        raise error
+    r.obj.routing.select = fail
+    r.printer.lookup_object("virtual_sdcard").run_sd_line(r.printer.lookup_object("gcode"), "T0")
+    assert pr.is_paused
+    assert r.obj.operation is None
+    assert r.obj.coordinator.paused["stage"] == "printer"
+    assert "injected printer macro error" in r.obj.coordinator.paused["reason"]
+
+
+def test_a_printer_command_error_outside_a_print_is_raised_unchanged(rig):
+    r = rig()
+    r.setup_map()
+    error = FakeCommandError("injected printer macro error")
     def fail(tool, destination):
         raise error
     r.obj.routing.select = fail
     with pytest.raises(FakeCommandError) as raised:
-        r.printer.lookup_object("virtual_sdcard").run_sd_line(r.printer.lookup_object("gcode"), "T0")
-    assert raised.value is error
-    assert not pr.is_paused and "vendor_pause" not in events
-    assert r.obj.operation is None and r.obj._selection_pause_evidence is None
+        r.run("OPENACE_SELECT TOOL=0")
+    assert raised.value is error and r.obj.operation is None
 
 
 def test_internal_selection_error_gets_only_one_automatic_reattempt_after_recovery(rig, tmp_path):

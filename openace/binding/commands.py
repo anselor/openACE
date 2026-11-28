@@ -132,6 +132,89 @@ class Editor:
             return EditResult(False, str(e))
         return self._commit(topo, dm, ids, names, layout, "T%d -> %s" % (tool, d))
 
+    def map_tools(self, expected_revision, changes) -> EditResult:
+        """Several tool rows as ONE edit: all applied and saved together or none, so a reviewed change
+        (a slot moved to another head, with every tool that uses it) never exists half-applied.
+        `changes` rows: {"tool", "head", "unit", "slot"} to assign, {"tool", "remove": True} to
+        unassign. Refused unless `expected_revision` is the configuration the review was made against."""
+        if type(expected_revision) is not int or expected_revision != self.store.config_revision:
+            return EditResult(False, "the configuration changed since this edit was reviewed "
+                                     "(revision %s, now %d); read it again" % (expected_revision,
+                                                                             self.store.config_revision))
+        if not isinstance(changes, (list, tuple)) or not changes:
+            return EditResult(False, "no tool changes were given")
+        topo, dm, ids, names, layout = self._copies()
+        said = []
+        try:
+            removals = [row for row in changes if isinstance(row, dict) and row.get("remove")]
+            assigns = [row for row in changes if isinstance(row, dict) and not row.get("remove")]
+            if len(removals) + len(assigns) != len(changes):
+                return EditResult(False, "each tool change must be a mapping")
+            for row in removals:                      # removals first: they free slots and heads
+                dm.unassign(int(row["tool"]), topo)
+                said.append("T%d unassigned" % int(row["tool"]))
+            for row in assigns:
+                unit, slot = row.get("unit"), row.get("slot")
+                check_destination_args(unit, slot)
+                d = Destination(row["head"], unit, slot)
+                dm.assign(int(row["tool"]), d, topo)
+                said.append("T%d -> %s" % (int(row["tool"]), d))
+        except (MapError, TopologyError, EditError, KeyError, TypeError, ValueError) as e:
+            return EditResult(False, str(e) or type(e).__name__)
+        return self._commit(topo, dm, ids, names, layout, "; ".join(said))
+
+    def assign_slots(self, expected_revision, changes) -> EditResult:
+        """Say which head each slot feeds, as ONE edit, without the caller naming tool numbers (owner,
+        2026-11-27: "It would be better for openACE to manage Tn assignments"; the screen shows slots
+        and heads only). `changes` rows: {"unit", "slot", "head"}; head None unassigns the slot.
+
+        A slot that tools already use keeps those tools, moved to the new head. A slot nothing uses
+        gets the lowest free tool number. Refused unless `expected_revision` is current."""
+        if type(expected_revision) is not int or expected_revision != self.store.config_revision:
+            return EditResult(False, "the configuration changed since this edit was reviewed "
+                                     "(revision %s, now %d); read it again" % (expected_revision,
+                                                                             self.store.config_revision))
+        if not isinstance(changes, (list, tuple)) or not changes:
+            return EditResult(False, "no slot assignments were given")
+        topo, dm, ids, names, layout = self._copies()
+        said = []
+        try:
+            rows = []
+            for row in changes:
+                if not isinstance(row, dict):
+                    return EditResult(False, "each slot assignment must be a mapping")
+                unit, slot, head = row.get("unit"), row.get("slot"), row.get("head")
+                if type(slot) is not int or not isinstance(unit, str) or not unit:
+                    return EditResult(False, "each slot assignment needs a unit and a whole-number slot")
+                check_destination_args(unit, slot)
+                rows.append((unit, slot, head or None))
+            if len({(u, sl) for u, sl, _h in rows}) != len(rows):
+                return EditResult(False, "a slot is named twice in this edit")
+            users = lambda unit, slot: sorted(t for t, d in dm.assigned().items()
+                                              if not d.is_direct and d.unit == unit and d.slot == slot)
+            moves = []
+            for unit, slot, head in rows:               # free everything first: a move must not collide
+                tools = users(unit, slot)
+                for tool in tools:
+                    dm.unassign(tool, topo)
+                moves.append((unit, slot, head, tools))
+            for unit, slot, head, tools in moves:
+                if head is None:
+                    said.append("%s slot %d unassigned" % (unit, slot + 1))
+                    continue
+                if not tools:
+                    taken = set(dm.assigned())
+                    free = next((n for n in range(int(dm.max_tools)) if n not in taken), None)
+                    if free is None:
+                        return EditResult(False, "no free tool is left for %s slot %d" % (unit, slot + 1))
+                    tools = [free]
+                for tool in tools:
+                    dm.assign(tool, Destination(head, unit, slot), topo)
+                said.append("%s slot %d -> %s" % (unit, slot + 1, head))
+        except (MapError, TopologyError, EditError, KeyError, TypeError, ValueError) as e:
+            return EditResult(False, str(e) or type(e).__name__)
+        return self._commit(topo, dm, ids, names, layout, "; ".join(said))
+
     def unmap_tool(self, tool: int) -> EditResult:
         topo, dm, ids, names, layout = self._copies()
         try:

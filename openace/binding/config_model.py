@@ -60,6 +60,7 @@ class OpenACEConfig:
     hub_spring_mm: int = D.HUB_SPRING_MM            # the hub merger's spring travel a retreating filament must clear
     preclear_mm: int = D.PRECLEAR_MM              # unknown-position recovery: each source's identifying withdrawal (> hub_spring_mm)
     retract_mm: int = D.RETRACT_MM              # the normal full rollback of a departing filament
+    runout_purge_mm: int = 100                  # extruded at the purge position after a spool runs out, to clear the tail
     assisted_reverse_step_mm: int = D.ASSISTED_REVERSE_STEP_MM # one extruder reverse step with rollback assist (bounded by the target's retract contract)
     fast_load_speed: int = D.FAST_LOAD_SPEED         # mm/s for the first leg of a load over a remembered route (0 = off)
     fast_load_fraction: float = D.FAST_LOAD_FRACTION   # that leg covers this fraction of the remembered arrival distance
@@ -244,6 +245,7 @@ def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: 
         hub_spring_mm=_whole_mm("openace", "hub_spring_mm", main.get("hub_spring_mm", D.HUB_SPRING_MM), 0, 200),
         preclear_mm=_whole_mm("openace", "preclear_mm", main.get("preclear_mm", D.PRECLEAR_MM), 10, 500),
         retract_mm=_whole_mm("openace", "retract_mm", main.get("retract_mm", D.RETRACT_MM), 50, 3000),
+        runout_purge_mm=_whole_mm("openace", "runout_purge_mm", main.get("runout_purge_mm", 100), 0, 300),
         assisted_reverse_step_mm=_whole_mm("openace", "assisted_reverse_step_mm",
                                            main.get("assisted_reverse_step_mm", D.ASSISTED_REVERSE_STEP_MM), 1, MAX_TARGET_RETRACT_MM),
         fast_load_speed=_whole_mm("openace", "fast_load_speed", main.get("fast_load_speed", D.FAST_LOAD_SPEED), 0, 200),

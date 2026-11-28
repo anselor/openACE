@@ -133,6 +133,15 @@ class PrinterSim:
     def park(self, head: str, op_id: str) -> OpResult:
         return self._action("park", head, op_id)
 
+    feed_position_count = 0
+
+    def feed_positions(self, head: str) -> int:
+        return self.feed_position_count
+
+    def feed_position(self, head: str, index: int, op_id: str) -> OpResult:
+        self.feed_position_at = index
+        return self._action("feed_position", head, op_id)
+
     def auto_unload_recipe(self, head, material):
         return {"remainders": {"pla": 76}, "classes": ("pla",), "total_mm": 133}, []
 

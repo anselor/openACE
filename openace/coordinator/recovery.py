@@ -21,6 +21,12 @@ class RecoveryReport:
 
 
 class RecoveryMixin:
+    def _slot_grips(self, d) -> bool:
+        unit = self.units.get(d.unit)
+        snap = unit.snapshot() if unit is not None else None
+        return bool(snap is not None and snap.connected and d.slot < len(snap.slots)
+                    and snap.slots[d.slot].present is not False)
+
     def hold_external_printer_motion(self, op_id: str, reason: str) -> None:
         """A vendor handoff may have queued moves before raising, outside an operation body."""
         self.operation_manager.adopt_hold(op_id, None, reason=reason)
@@ -240,15 +246,10 @@ class RecoveryMixin:
             if ident is not None and ident.source == "rfid":
                 self.identities["%s:%d" % (ev.source, ev.data["slot"])] = ident
         elif ev.kind == EventKind.SLOT_REMOVED:
-            # Operator (2026-09-20): a spool pulled and replaced MID-PRINT is assumed to be the same
-            # material, so the identity stays and a paused print resumes without re-declaring it
-            # (an RFID read on insertion overrides it). Outside a print nothing is assumed: the
-            # identity is dropped, as before.
-            # "A print exists" (printing or PAUSED) is the predicate here, not "pulling now": a spool
-            # swapped while the print is paused is the very case.
-            active = getattr(self.config, "job_active", None) or getattr(self.config, "print_active", None)
-            if not (active is not None and active()):
-                self.identities.pop("%s:%d" % (ev.source, ev.data["slot"]), None)
+            # Operator (2026-09-20, widened 2026-11-27): an emptied slot keeps its filament details,
+            # in a print or out of one. A spool pulled and pushed back is almost always the same spool,
+            # a paused print resumes without re-declaring it, and a slot that ran out still says what
+            # it held. An RFID read on insertion, or an edit, replaces them.
             for op_id in self.operation_manager.operations_for_slot(ev.source, ev.data["slot"]):
                 if op_id in {o.owner_id for o in self.buffer_owners.values()}:
                     continue  # persistent owners retain their obligation until explicit assist-off
@@ -410,6 +411,9 @@ class RecoveryMixin:
         resolves (a clear inlet read must not become a verified empty underneath it)."""
         heads = [head] if head else list(self.topology.heads)
         heads = [h for h in heads if h not in set(skip)]
+        for h in self.settle_direct_heads():
+            if h in heads:
+                report.applied.append("%s: hand-fed head, sensor reads filament -> loaded" % h)
         if confirm is not None and head is not None and confirm.head != head:
             report.ok = False
             report.questions.append("%s is not a destination of %s" % (confirm, head))
@@ -501,11 +505,20 @@ class RecoveryMixin:
                        " -- the record and the sensor contradict each other" if present is True else "",
                        self._head_options(h, caps)))
                 continue
-            if has_sensor and present is True and load.evidence == Evidence.IN_TRANSIT \
+            if has_sensor and present is True and load.moving \
                     and load.destination is not None:
                 report.applied.append("%s: an interrupted change left filament from %s at the head; the next "
                                       "selection or OPENACE_UNLOAD pulls it back (and a selection loads again)"
                                       % (h, load.destination))
+                continue
+            if has_sensor and present is False and load.evidence == Evidence.IN_TRANSIT_OUT \
+                    and load.destination is not None and not load.destination.is_direct \
+                    and self._slot_grips(load.destination):
+                # The clear reading speaks for the head, not the tube: the change was cut short with this
+                # filament on the move, and its slot still holds it.
+                report.applied.append("%s: an interrupted change left filament from %s in the tube, short of "
+                                      "the head; the next selection or OPENACE_UNLOAD brings it back and "
+                                      "unloads it" % (h, load.destination))
                 continue
             if has_sensor and present is False:
                 held = self.loaded.is_held_unknown(h)
@@ -541,6 +554,33 @@ class RecoveryMixin:
                 hint = "; ".join("OPENACE_RECOVER HEAD=%s%s CONFIRM=1" % (h, "" if d.is_direct else " UNIT=%s SLOT=%d" % (d.unit, d.slot)) for d in cands)
                 why = self._why_unverified(h, caps, present)
                 report.questions.append("head %s: %s; candidates %s. Confirm with one of: %s" % (h, why, [str(d) for d in cands], hint))
+
+    def settle_direct_heads(self) -> list:
+        """A hand-fed head has exactly one possible source: itself. When its qualified sensor reads
+        filament and nothing is on record, the head is loaded from that source -- there is nothing for
+        an operator to confirm (owner, 2026-11-27: such heads published as "unknown" with blank
+        filament, and every RECOVER ended "recovery incomplete" over them). An unknown held on
+        purpose (FORGET) is left alone. Returns the heads it settled."""
+        settled = []
+        heads = self.printer.capabilities().heads
+        for h in self.topology.heads:
+            cands = [d for d in self.topology.destinations() if d.head == h]
+            caps = heads.get(h)
+            if len(cands) != 1 or not cands[0].is_direct or caps is None or not caps.toolhead_sensor:
+                continue
+            load = self.loaded.get(h)
+            if load.state != "unknown" or load.destination is not None or self.loaded.is_held_unknown(h):
+                continue
+            try:
+                present = self._presence(h, caps)
+            except Exception:
+                present = None
+            if present is not True:
+                continue
+            ident = self.identities.get(identity_key(cands[0]), FilamentIdentity())
+            self.loaded.set(h, HeadLoad.loaded(cands[0], ident, Evidence.TOOLHEAD_SENSOR))
+            settled.append(h)
+        return settled
 
     def _head_options(self, head: str, caps) -> str:
         """The operator's ways out of a head openACE will not settle on its own (I7). An empty head with

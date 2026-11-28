@@ -68,12 +68,14 @@ Not part of the contract (may change): `capabilities`, `layout`, `ownership_*`, 
 | `OPENACE_STATUS` | Topology, maps, loaded state, learned hub clearances, route fingerprints. | none | no |
 | `OPENACE_ASSIST_OFF` | Stop persistent feed assist with a confirmed stop. | none | no |
 | `OPENACE_ACE_RETRACT UNIT= SLOT= MM= CONFIRM=1` | Maintenance: pull a slot back a bounded distance at the ACE only (e.g. seat a filament before RESUME). | none | no |
+| `OPENACE_ACE_FEED UNIT= SLOT= MM= CONFIRM=1` | Maintenance: push a slot forward a bounded distance (1..300 mm) at the ACE only, even when the slot reads empty (e.g. push the last of a spool out of the unit's gears). Nothing is measured and no record changes. | none | no |
 | `OPENACE_QUALIFY STAGE=...` | Maintenance and measurement: step-by-step supervised filament moves (clear a jam, measure a hub path, test capture/reverse). It grants nothing and gates nothing; it reports what it observed as candidate measurements for the operator to put into the config (nothing is written automatically). | none | no |
 
 ## Configuration and topology (persisted)
 
 | Command | Purpose | Slicer |
 |---|---|---|
+| `OPENACE_ASSIGN_SLOT UNIT= SLOT= HEAD=<head>\|none` | Say which head an ACE slot feeds, without naming a tool: openACE picks the tool number (and keeps the existing one when the slot is moved). `HEAD=none` unassigns the slot. This is what a screen uses. |
 | `OPENACE_MAP_TOOL TOOL= HEAD= [UNIT= SLOT=]` / `OPENACE_UNMAP_TOOL` | Define a printer tool as a source plus a head. With `UNIT` and `SLOT` the tool is fed from that ACE slot; without them it is loaded by hand. **Defining a tool IS declaring the route**: there is no separate wiring step, and which head a slot reaches is whatever its tools say. One rule is enforced: an ACE slot cannot fork, so the same slot may not appear with two different heads. Several slots may feed one head (the hub), and several tools may share one source. Re-running `MAP_TOOL` for an existing tool replaces its source in one step. | no |
 | `OPENACE_SET_FILAMENT HEAD= [UNIT= SLOT=] MATERIAL= COLOR=RRGGBB TEMP= [BED= VENDOR= LINE= COLOR_NAME= | NAME=] [SPOOL_ID=]` | The fully addressed native identity command (COLOR without `#`: Klipper treats `#` as a comment). The display name is built as `<VENDOR> <LINE> <MATERIAL> <COLOR_NAME>`, e.g. `VENDOR=Sunlu LINE=Basic COLOR_NAME=Green` gives "Sunlu Basic PLA Green"; the parts are kept separately and the name follows a later material change. `NAME=` is a free-form alternative for a spool that fits no pattern; give one or the other. Front ends that know openACE topology use it; Orca uses the AFC lane commands above. | no |
 | `OPENACE_RENAME_UNIT` | Display name. | no |

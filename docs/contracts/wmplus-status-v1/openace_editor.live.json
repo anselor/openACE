@@ -1,0 +1,158 @@
+{
+  "candidates": [],
+  "config_revision": 0,
+  "heads": {
+    "h0": {
+      "feed": "direct",
+      "filament": {
+        "bed": 0,
+        "color": "#CD001A",
+        "color_name": "Red",
+        "line": "",
+        "material": "PLA",
+        "name": "IC3D PLA Red",
+        "spool_id": null,
+        "temp": 220,
+        "vendor": "IC3D"
+      },
+      "tools": [
+        0
+      ]
+    },
+    "h1": {
+      "feed": "ace",
+      "filament": null,
+      "tools": []
+    },
+    "h2": {
+      "feed": "direct",
+      "filament": {
+        "bed": 0,
+        "color": "#333333",
+        "color_name": "Charcoal Black",
+        "line": "",
+        "material": "Matte PLA",
+        "name": "Polymaker Matte PLA Charcoal Black",
+        "spool_id": null,
+        "temp": 220,
+        "vendor": "Polymaker"
+      },
+      "tools": [
+        5
+      ]
+    },
+    "h3": {
+      "feed": "ace",
+      "filament": null,
+      "tools": []
+    }
+  },
+  "max_virtual_tools": 32,
+  "revision": 2,
+  "schema": 1,
+  "session": "286379",
+  "tool_maps": 1,
+  "tools": {
+    "0": {
+      "head": "h0",
+      "source": "external:h0"
+    },
+    "1": {
+      "head": "h1",
+      "source": "ace0:0"
+    },
+    "2": {
+      "head": "h1",
+      "source": "ace0:1"
+    },
+    "3": {
+      "head": "h3",
+      "source": "ace0:2"
+    },
+    "4": {
+      "head": "h1",
+      "source": "ace0:3"
+    },
+    "5": {
+      "head": "h2",
+      "source": "external:h2"
+    }
+  },
+  "units": {
+    "ace0": {
+      "connected": true,
+      "device": "uid:8f3b4b9749b091083536364b",
+      "generation": "ace2",
+      "name": "ace0",
+      "observed_device": "device uid:8f3b4b9749b091083536364b",
+      "replacement": false,
+      "slots": [
+        {
+          "filament": {
+            "bed": 0,
+            "color": "#008060",
+            "color_name": "Green",
+            "line": "",
+            "material": "PLA",
+            "name": "eSUN PLA Green",
+            "spool_id": null,
+            "temp": 220,
+            "vendor": "eSUN"
+          },
+          "head": "h1",
+          "index": 0,
+          "tools": [
+            1
+          ]
+        },
+        {
+          "filament": {
+            "bed": 0,
+            "color": "#00CCCC",
+            "color_name": "Teal",
+            "line": "",
+            "material": "PLA",
+            "name": "ELEGOO PLA Teal",
+            "spool_id": null,
+            "temp": 220,
+            "vendor": "ELEGOO"
+          },
+          "head": "h1",
+          "index": 1,
+          "tools": [
+            2
+          ]
+        },
+        {
+          "filament": {
+            "bed": 0,
+            "color": "#97999B",
+            "color_name": "Grey",
+            "line": "",
+            "material": "PLA",
+            "name": "SUNLU PLA Grey",
+            "spool_id": null,
+            "temp": 220,
+            "vendor": "SUNLU"
+          },
+          "head": "h3",
+          "index": 2,
+          "tools": [
+            3
+          ]
+        },
+        {
+          "filament": null,
+          "head": "h1",
+          "index": 3,
+          "tools": [
+            4
+          ]
+        }
+      ],
+      "usb_path": null,
+      "usb_serial": "5B5F011090"
+    }
+  },
+  "write_fence": 1
+}

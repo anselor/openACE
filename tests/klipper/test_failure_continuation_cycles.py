@@ -60,7 +60,9 @@ def test_load_failure_corrected_then_real_reload_and_next_file_command(rig, tmp_
     # inferred from a stop or credited as an automatic treatment.
     r.printer.lookup_object('filament_switch_sensor filament0').set(False)
     r.run('OPENACE_RECOVER HEAD=h0')
-    assert r.obj.store.loaded.get('h0').verified_empty
+    # A clear head sensor does not say the tube is empty: the source stays on record until it is
+    # loaded or unloaded (2026-11-27), and RESUME feeds it on.
+    assert not r.obj.store.loaded.get('h0').verified
     before = len(r.device.moves)
     r.run('RESUME')
     assert not pr.is_paused and r.obj.resume_transaction.pending is None
@@ -101,7 +103,9 @@ def test_public_paused_unload_failure_keeps_required_tool_and_resume_reloads(rig
     # Person removes the interrupted strand; no inferred automatic park.
     r.printer.lookup_object('filament_switch_sensor filament0').set(False)
     r.run('OPENACE_RECOVER HEAD=h0')
-    assert r.obj.store.loaded.get('h0').verified_empty
+    # A clear head sensor does not say the tube is empty: the source stays on record until it is
+    # loaded or unloaded (2026-11-27), and RESUME feeds it on.
+    assert not r.obj.store.loaded.get('h0').verified
     before = len(r.device.moves)
     r.run('RESUME')
     assert not pr.is_paused and r.obj.resume_transaction.pending is None

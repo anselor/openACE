@@ -59,6 +59,7 @@ Two more rules from the machine (hardware fixes round 2, read on the ZR-Ultra 20
 """
 from contextlib import contextmanager
 import importlib.util
+import logging
 import math
 import hashlib
 import os
@@ -113,6 +114,7 @@ DEFAULT_MACROS = {
     "unload_prep": "_OPENACE_ZRU_UNLOAD_PREP",
     "purge": "_OPENACE_ZRU_PURGE",
     "wipe": "WIPE_NOZZLE",
+    "feed_position": "_OPENACE_ZRU_FEED_POSITION",   # optional: alternate feed positions (config file)
 }
 ACTIONS = ("change_tool", "park", "unload_prep", "purge", "wipe")
 # openACE's own macros (config/openace-zr_ultra.cfg). `preflight_load` names each one that is missing:
@@ -246,6 +248,61 @@ class ZrUltraPrinter(KlipperPrinterBase):
                     % (head, total, load_mm, float(capture_mm), float(purge_mm3), MM3_PER_MM,
                        section, settings["max_extrude_only_distance"])]
         return []
+
+    # The ZR-Ultra's feed-path ("tangle") switch per head: `filament_switch_sensor path_<n>` with
+    # pause_on_runout. It reads filament_detected=False while the path is under tension. openACE's own
+    # unload and feed put the path under tension for moments, and the vendor monitor then pauses the
+    # print after an otherwise good swap (live 2026-11-27, ZRU-M006 during a swap). So it is quieted
+    # with the runout sensor for the duration of a filament change, and read once the load is done.
+    PATH_SENSOR = "path_%d"
+
+    def _path_sensor(self, head):
+        short = self.PATH_SENSOR % self._index(head)
+        return short, self.printer.lookup_object("filament_switch_sensor " + short, None)
+
+    def quiet_sensor(self, head):
+        ok, reason = KlipperPrinterBase.quiet_sensor(self, head)
+        try:
+            short, sensor = self._path_sensor(head)
+            quieted = self.__dict__.setdefault("_path_quieted", set())
+            if sensor is not None and head not in quieted and self._sensor_enabled(sensor):
+                self.gcode.run_script_from_command("SET_FILAMENT_SENSOR SENSOR=%s ENABLE=0" % short)
+                quieted.add(head)
+        except Exception as exc:
+            if self._critical_exception(exc):
+                raise
+            logging.warning("openace: could not quiet the feed-path sensor of %s: %s", head, exc)
+        return ok, reason
+
+    def restore_sensor(self, head):
+        quieted = self.__dict__.setdefault("_path_quieted", set())
+        if head in quieted and not self.printer.is_shutdown():
+            try:
+                short, _sensor = self._path_sensor(head)
+                self.gcode.run_script_from_command("SET_FILAMENT_SENSOR SENSOR=%s ENABLE=1" % short)
+                quieted.discard(head)
+            except Exception as exc:
+                if self._critical_exception(exc):
+                    raise
+                logging.warning("openace: could not re-enable the feed-path sensor of %s: %s", head, exc)
+        return KlipperPrinterBase.restore_sensor(self, head)
+
+    def feed_path_problem(self, head):
+        """"" when the head's feed path is free, else why not: the switch still reads tension after a
+        load, which is a snag or tangle between the spool and the head."""
+        try:
+            short, sensor = self._path_sensor(head)
+            if sensor is None:
+                return ""
+            detected = sensor.get_status(self.reactor.monotonic()).get("filament_detected")
+        except Exception as exc:
+            if self._critical_exception(exc):
+                raise
+            return ""
+        if detected is False:
+            return ("the feed path to head %s is under tension (its tangle switch is tripped): the spool, "
+                    "tube or feeder is snagged" % head)
+        return ""
 
     def _cancel_vendor_runout_pause(self, head):
         """Retracting past the inlet switch schedules a `PAUSE` through `delayed_gcode delayed_pause<n>`

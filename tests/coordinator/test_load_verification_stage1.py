@@ -143,3 +143,50 @@ def test_failed_single_attempt_verification_is_published_and_fails_the_load(rig,
     load = coordinator.loaded.get("h0")
     assert load.state == "unknown" and load.evidence == Evidence.IN_TRANSIT
     assert "load verification samples" in caplog.text
+
+
+def test_a_feed_slice_ends_once_the_filament_has_stood_still(rig):
+    """Owner, 2026-11-27: "A whole minute standing still with no movement is quite a long wait".
+    The slice used to run out its full time against a stopped filament; now the unit's own reading
+    holding still for `feed_stall_s` ends it, and that counts as contact."""
+    coordinator, _printer, unit = assist_ready(rig)
+    destination = Destination("h0", "ace0", 1)
+    trial = coordinator.current_trial()
+    coordinator.config.feed_stall_s = 3.0
+    unit.progress_reading = 412.0                      # never changes: the filament is not moving
+    started = coordinator.clock.now()
+    result = coordinator._adaptive_assist_probe(
+        destination, trial.op, 0, time_s=30,
+        frozen=coordinator._adaptive_freeze(destination), require_park=False)
+    assert result["reason"] == "" and result.get("stalled") is True and result["contact"] is True
+    assert coordinator.clock.now() - started < 10      # not the 30 s slice
+
+
+def test_a_moving_filament_is_not_cut_short(rig):
+    coordinator, _printer, unit = assist_ready(rig)
+    destination = Destination("h0", "ace0", 1)
+    trial = coordinator.current_trial()
+    coordinator.config.feed_stall_s = 3.0
+    readings = iter(range(1, 10000))
+    type(unit).progress_reading = property(lambda self: float(next(readings)))
+    try:
+        started = coordinator.clock.now()
+        result = coordinator._adaptive_assist_probe(
+            destination, trial.op, 0, time_s=8,
+            frozen=coordinator._adaptive_freeze(destination), require_park=False)
+    finally:
+        del type(unit).progress_reading
+    assert "stalled" not in result and coordinator.clock.now() - started >= 8
+
+
+def test_a_pull_back_is_allowed_at_an_alternate_feed_position(rig):
+    """Live 2026-11-27: at the right-side feed position every pull-back was refused with "head not
+    verified at purge position", so 1.7 m stayed out and the load ended."""
+    coordinator, printer, _unit = assist_ready(rig)
+    destination = Destination("h0", "ace0", 1)
+    frozen = coordinator._adaptive_freeze(destination)
+    trial = coordinator.current_trial()
+    printer.at_park = lambda head: (False, "away")
+    assert "purge position" in str(coordinator._adaptive_guard(destination, trial.op, frozen, require_park=True))
+    coordinator._feed_at = {"h0": 1}
+    assert not coordinator._adaptive_guard(destination, trial.op, frozen, require_park=True)

@@ -1,0 +1,118 @@
+{
+  "attention": {
+    "code": "feed_failed",
+    "head": "h1",
+    "message": "Slot 2 is not feeding. Check that the filament end is pushed fully into the slot and the spool turns freely, then press Resume. Details: ace0 slot 2 met resistance",
+    "resume": true,
+    "source": "ace0:1",
+    "tool": 1
+  },
+  "busy": null,
+  "config_revision": 3,
+  "editor_revision": 4,
+  "heads": [
+    {
+      "can": [],
+      "color": "",
+      "feed": "direct",
+      "id": "h0",
+      "material": "",
+      "name": "",
+      "sensor": true,
+      "source": null,
+      "state": "unknown",
+      "temp": 0,
+      "vendor": ""
+    },
+    {
+      "can": [],
+      "color": "",
+      "feed": "ace",
+      "id": "h1",
+      "material": "",
+      "name": "",
+      "sensor": true,
+      "source": null,
+      "state": "unknown",
+      "temp": 0,
+      "vendor": ""
+    }
+  ],
+  "job": {
+    "active": true,
+    "paused_tool": 1,
+    "tools": {
+      "1": {
+        "head": "h1",
+        "source": "ace0:1"
+      }
+    }
+  },
+  "revision": 17,
+  "schema": 1,
+  "session": "268000",
+  "tools": {
+    "0": {
+      "head": "h0",
+      "source": "external:h0"
+    },
+    "1": {
+      "head": "h1",
+      "source": "ace0:0"
+    },
+    "2": {
+      "head": "h1",
+      "source": "ace0:1"
+    }
+  },
+  "units": [
+    {
+      "connected": true,
+      "dryer": true,
+      "id": "ace0",
+      "name": "ACE 2",
+      "slots": [
+        {
+          "color": "#008060",
+          "head": "h1",
+          "index": 0,
+          "material": "PLA",
+          "name": "eSUN PLA Green",
+          "present": true,
+          "temp": 220,
+          "vendor": "eSUN"
+        },
+        {
+          "color": "#00CCCC",
+          "head": "h1",
+          "index": 1,
+          "material": "PLA",
+          "name": "ELEGOO PLA Teal",
+          "present": true,
+          "temp": 220,
+          "vendor": "ELEGOO"
+        },
+        {
+          "color": "",
+          "head": null,
+          "index": 2,
+          "material": "",
+          "name": "",
+          "present": false,
+          "temp": 0,
+          "vendor": ""
+        },
+        {
+          "color": "",
+          "head": null,
+          "index": 3,
+          "material": "",
+          "name": "",
+          "present": null,
+          "temp": 0,
+          "vendor": ""
+        }
+      ]
+    }
+  ]
+}

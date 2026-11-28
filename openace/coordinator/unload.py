@@ -30,11 +30,15 @@ C = UnloadClass
 
 
 class AutoUnloadMixin:
-    def _unload_recipe(self, old, load, adaptive=False):
+    def _unload_recipe(self, old, load, adaptive=False, path_clear=None):
+        """`path_clear`: a route length the caller already has (the learned one), used when nothing
+        is configured for this source."""
         key = "%s:%d" % (old.unit, old.slot)
         caps = self.printer.capabilities().heads[old.head]
         step = caps.capture_step_mm
         distance = self.config.path_clear_mm.get(key)
+        if distance is None and path_clear is not None:
+            distance = int(math.ceil(path_clear))
         unit_caps = self.units[old.unit].capabilities()
         # Operator rule (2026-09-20): with the ACE's assisted retract available there is no reason
         # for coordinated 5 mm pairs. Default to rollback assist wherever the unit supports it and
@@ -527,10 +531,12 @@ class AutoUnloadMixin:
             if edge_stop["error"]:
                 return UnloadFailure({C.STOP_UNCONFIRMED}, edge_stop["error"])
             present = self._presence(old.head, caps)
-            if edge.result != "event" or present is not False:
+            if present is not False:
                 # Still present after the whole qualified envelope: the reverse made no progress at the
-                # inlet (the operator's re-seat-and-retry case). Clear without our fresh edge, or
-                # unreadable, is not that: it establishes nothing.
+                # inlet (the operator's re-seat-and-retry case), or the sensor cannot be read. A sensor
+                # that reads CLEAR is trusted whether or not this code saw the edge itself (operator,
+                # 2026-10-04: trust the head sensor; live 2026-11-27: the tip-shaping macro alone took
+                # the filament past the sensor and the unload then failed for want of a "fresh edge").
                 cls = (C.NO_PROGRESS if present is True else
                        C.SENSOR_UNREADABLE if present is None else C.INSPECT)
                 return UnloadFailure({cls}, "inlet did not provide a fresh clear edge within reverse envelope "

@@ -9,9 +9,23 @@ from tests.klipper.fake_klippy import FakeCommandError
 from tests.klipper.test_full_extra import rig  # noqa: F401
 
 
+def test_an_alert_is_listed_at_once_but_said_only_after_it_has_stood_a_while(rig, monkeypatch):
+    """Owner, 2026-11-27: every stop is "unconfirmed" for a second or two, and the console filled with
+    "could not confirm ... stopped" and "unplug it now" for stops that confirmed moments later."""
+    r = assisted(rig)
+    r.obj.ALERT_SAY_AFTER_S = (20.0, 6.0)
+    unconfirmed_assist_off(r)
+    assert len(r.obj.get_status(0)['alerts']) == 1 and alert_lines(r) == []
+    r.printer.get_reactor().advance(7)
+    assert len(r.obj.get_status(0)['alerts']) == 1 and len(alert_lines(r)) == 1
+    r.obj.get_status(0)
+    assert len(alert_lines(r)) == 1
+
+
 def assisted(rig):
     r = rig()
     r.setup_map()
+    r.obj.ALERT_SAY_AFTER_S = (0.0, 0.0)    # these tests are about what is said; the wait has its own test
     r.obj.coordinator.config.print_active = lambda: True   # loaded assist exists only while a print is active
     r.run('OPENACE_SELECT TOOL=0')
     assert r.obj.coordinator.buffer_owners['h0']['state'] == 'enabled'

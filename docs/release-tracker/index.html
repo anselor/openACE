@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>openACE release tracker</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1620;--panel:#162333;--line:#304358;--ink:#eff5fb;--soft:#b1c1d3;--accent:#81d9ce}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,sans-serif}main{max-width:1480px;margin:auto;padding:32px clamp(16px,4vw,54px)}header,.tools,.lane header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}h1,h2,h3,p{margin:0}h1{font-size:clamp(26px,4vw,38px);letter-spacing:-.04em}h2{font-size:17px}h3{font-size:16px;line-height:1.32}.quiet,small{color:var(--soft)}.banner{margin:24px 0;padding:17px 20px;border:1px solid #3b5964;border-left:4px solid var(--accent);background:#152a32;border-radius:9px}.banner strong{color:var(--accent)}.banner p{margin-top:5px}.facts{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.facts section,.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:15px}.facts p{margin-top:5px}.tools{margin:22px 0 16px;justify-content:start}input,select,button{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:8px 11px}input{flex:1;min-width:180px}button,select,summary{cursor:pointer}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.board{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;align-items:start}.lane>header{border-bottom:2px solid var(--marker);padding:2px 0 9px;margin-bottom:11px}.lane{--marker:#a1b3c7}.lane[data-state=working]{--marker:#f0bd82}.lane[data-state=verify]{--marker:#8ac7ff}.lane[data-state=done]{--marker:#81d9ae}.card{margin-bottom:11px}.card small{display:block;color:var(--marker);margin-bottom:6px}.card p{margin-top:8px;color:var(--soft)}.card .next{padding-top:8px;border-top:1px solid var(--line)}.card b{color:var(--ink)}details{margin-top:9px;color:var(--soft);overflow-wrap:anywhere}summary{color:var(--ink)}ul{padding-left:18px}.empty{color:var(--soft)}footer{border-top:1px solid var(--line);margin-top:24px;padding-top:14px;color:var(--soft)}@media(max-width:1050px){.board{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:620px){.board,.facts{grid-template-columns:1fr}}
+.overview{margin-top:28px}.overview>h2{margin-bottom:12px}.milestones{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,305px),1fr));gap:12px}.milestone .label{display:block;margin-top:10px;color:var(--accent);font-weight:bold}.milestone button{margin-top:12px}
+</style>
+</head>
+<body>
+<main>
+<header><h1>openACE release tracker</h1><small id="sync" role="status">Loading tracker…</small></header>
+<section class="banner" aria-label="Release readiness"><strong id="readiness"></strong><p id="focus"></p></section>
+<div class="facts" id="facts"></div>
+<section class="overview" aria-labelledby="overview-title"><h2 id="overview-title">Progress across openACE</h2><div id="milestones" class="milestones"></div></section>
+<p><a href="ace-ui-checklist.html">WM+ acceptance checklist for ACE-connected heads</a></p>
+<div class="tools"><input type="search" id="search" aria-label="Search tasks" placeholder="Search tasks or evidence"><select id="area" aria-label="Filter by area"><option value="">All areas</option></select><button type="button" id="refresh">Refresh</button></div>
+<div id="board" class="board"></div>
+<footer>Read-only project record. The page refreshes from the tracker file every 15 seconds. It never contacts or controls the printer.</footer>
+</main>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const states = [['working','In progress'],['verify','Needs verification'],['todo','Remaining work'],['done','Verified']];
+let snapshot;
+let selectedTrack;
+function renderMilestones() {
+    const overview = el('milestones');
+    overview.replaceChildren();
+    for (const milestone of snapshot.milestones) {
+        const card = add(overview, 'article', undefined, 'card milestone');
+        add(card, 'h3', milestone.title);
+        for (const [key, label] of [['completed','Completed'],['current','Current status'],['remaining','Remaining']]) {
+            add(card, 'strong', label, 'label');
+            add(card, 'p', milestone[key]);
+        }
+        const selected = selectedTrack?.title === milestone.title;
+        const button = add(card, 'button', selected ? 'Show all tasks' : 'Show related tasks');
+        button.type = 'button';
+        button.setAttribute('aria-pressed', String(selected));
+        button.addEventListener('click', () => {
+            selectedTrack = selected ? undefined : milestone;
+            el('search').value = '';
+            el('area').value = '';
+            renderMilestones();
+            render();
+        });
+    }
+}
+function add(parent, tag, value, className) {
+    const node = document.createElement(tag);
+    if (value !== undefined) node.textContent = value;
+    if (className) node.className = className;
+    parent.append(node);
+    return node;
+}
+function render() {
+    if (!snapshot) return;
+    el('readiness').textContent = snapshot.readiness;
+    el('focus').textContent = snapshot.focus;
+    el('facts').replaceChildren();
+    for (const [label, fact] of Object.entries(snapshot.facts)) {
+        const section = add(el('facts'), 'section');
+        add(section, 'h2', label);
+        add(section, 'p', fact, 'quiet');
+    }
+    const board = el('board');
+    board.replaceChildren();
+    const search = el('search').value.toLowerCase().trim();
+    const area = el('area').value;
+    const visible = snapshot.tasks.filter(t => (!selectedTrack || selectedTrack.tasks.includes(t.id)) && (!area || t.area === area) &&
+        (!search || JSON.stringify(t).toLowerCase().includes(search)));
+    for (const [state, label] of states) {
+        const lane = add(board, 'section', undefined, 'lane');
+        lane.dataset.state = state;
+        const header = add(lane, 'header');
+        const tasks = visible.filter(t => t.state === state);
+        add(header, 'h2', label);
+        add(header, 'small', String(tasks.length));
+        if (!tasks.length) add(lane, 'p', 'No matching tasks.', 'empty');
+        for (const task of tasks) {
+            const card = add(lane, 'article', undefined, 'card');
+            add(card, 'small', task.area + ' · ' + task.id);
+            add(card, 'h3', task.title);
+            add(card, 'p', task.detail);
+            if (task.next) {
+                const next = add(card, 'p', undefined, 'next');
+                add(next, 'b', 'Next ');
+                next.append(document.createTextNode(task.next));
+            }
+            if (task.evidence.length) {
+                const details = add(card, 'details');
+                add(details, 'summary', 'Evidence');
+                const list = add(details, 'ul');
+                for (const source of task.evidence) add(list, 'li', source);
+            }
+        }
+    }
+}
+async function refresh() {
+    try {
+        const response = await fetch('status.json', {cache:'no-store'});
+        if (!response.ok) throw Error('HTTP ' + response.status);
+        const data = await response.json();
+        if (!Array.isArray(data.tasks) || !Number.isFinite(Date.parse(data.updated_at))) throw Error('Invalid tracker data');
+        if (JSON.stringify(data) !== JSON.stringify(snapshot)) {
+            const area = el('area');
+            const selected = area.value;
+            area.replaceChildren(new Option('All areas', ''));
+            for (const label of [...new Set(data.tasks.map(t => t.area))].sort()) area.add(new Option(label, label));
+            if ([...area.options].some(option => option.value === selected)) area.value = selected;
+            snapshot = data;
+            selectedTrack = data.milestones.find(track => track.title === selectedTrack?.title);
+            renderMilestones();
+            render();
+        }
+        el('sync').textContent = 'Updated ' + new Date(data.updated_at).toLocaleString();
+    } catch {
+        el('sync').textContent = snapshot ? 'Refresh failed. Showing last received record.' : 'Tracker data unavailable. Open through the local server.';
+    }
+}
+el('search').addEventListener('input', render);
+el('area').addEventListener('change', render);
+el('refresh').addEventListener('click', refresh);
+refresh();
+setInterval(refresh, 15000);
+</script>
+</body>
+</html>

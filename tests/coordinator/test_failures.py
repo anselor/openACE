@@ -110,18 +110,18 @@ def test_failed_head_selection_reports_promptly_not_after_timeout(rig):
     assert clock.now() - t0 < 5.0
 
 
-def test_slot_removal_keeps_the_identity_for_the_refill_only_mid_print(rig):
+def test_slot_removal_keeps_the_identity_for_the_refill(rig):
     """Operator (2026-09-20): a spool pulled and replaced MID-PRINT is assumed to be the same
     material, so the identity stays (a paused print resumes without re-declaring it) and the lane
-    keeps publishing it; an RFID identification on insertion overrides it. Outside a print nothing
-    is assumed and the identity is dropped."""
+    keeps publishing it; an RFID identification on insertion overrides it. Since 2026-11-27 the
+    same holds outside a print: an emptied slot keeps its details until a read or an edit replaces them."""
     from openace.model.lane_data import project_lane_data
     unit, coord = rig["unit"], rig["coord"]
     unit.remove(1)
     unit.insert(1, FilamentIdentity("PETG", "#00FF00", 240, 80, source="rfid"))
     assert coord.identities["ace0:1"].material == "PETG"
-    unit.remove(1)                                        # idle: dropped
-    assert "ace0:1" not in coord.identities
+    unit.remove(1)                                        # idle: kept too (owner, 2026-11-27)
+    assert coord.identities["ace0:1"].material == "PETG"
     unit.insert(1, FilamentIdentity("PETG", "#00FF00", 240, 80, source="rfid"))
     coord.config.job_active = lambda: True                # a print exists (printing or paused)
     coord.config.print_active = lambda: False             # ... even while it is paused

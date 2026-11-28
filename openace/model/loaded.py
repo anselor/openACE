@@ -26,6 +26,9 @@ class Evidence(enum.Enum):
     # next selection or OPENACE_RECOVER settles this record from the sensor alone, with no question
     # for the operator (2026-11-26: a failed swap must not erase what the head holds).
     IN_TRANSIT = "in_transit"
+    # The same statement for the filament LEAVING a head: it was in the head when the change began, so
+    # a clear sensor afterwards does not say the tube is empty.
+    IN_TRANSIT_OUT = "in_transit_out"
 
 
 VERIFIED = (Evidence.ACE_ONLY, Evidence.TOOLHEAD_SENSOR, Evidence.BOTH, Evidence.LENGTH_ONLY, Evidence.USER_CONFIRMED)
@@ -51,8 +54,14 @@ class HeadLoad:
         return cls("loaded", destination, identity, evidence)
 
     @classmethod
-    def in_transit(cls, destination: Destination, identity: Optional[FilamentIdentity]) -> "HeadLoad":
-        return cls("unknown", destination, identity, Evidence.IN_TRANSIT)
+    def in_transit(cls, destination: Destination, identity: Optional[FilamentIdentity],
+                   outgoing: bool = False) -> "HeadLoad":
+        return cls("unknown", destination, identity, Evidence.IN_TRANSIT_OUT if outgoing else Evidence.IN_TRANSIT)
+
+    @property
+    def moving(self) -> bool:
+        """A change was recorded as moving this source and has not been recorded as finished."""
+        return self.evidence in (Evidence.IN_TRANSIT, Evidence.IN_TRANSIT_OUT)
 
     @property
     def verified(self) -> bool:
@@ -117,15 +126,16 @@ class LoadedRegistry:
         last verified fact. Returns the owner's answer: False when the persist was attempted and
         failed, so a caller about to move filament can refuse."""
         current = self._loads.get(head)
-        if current is not None and current.evidence == Evidence.IN_TRANSIT:
+        if current is not None and current.moving:
             # The change already recorded which source is in play; an abort or a lost link does not
             # make that less true. The record stays for the sensor to settle.
             return None
         return self._replace(head, HeadLoad.unknown(), interrupted=interrupted)
 
-    def mark_in_transit(self, head: str, destination: Destination, identity: Optional[FilamentIdentity]):
+    def mark_in_transit(self, head: str, destination: Destination, identity: Optional[FilamentIdentity],
+                        outgoing: bool = False):
         """Persisted before filament moves. Returns the owner's answer, as `mark_unknown` does."""
-        return self._replace(head, HeadLoad.in_transit(destination, identity), interrupted=True)
+        return self._replace(head, HeadLoad.in_transit(destination, identity, outgoing), interrupted=True)
 
     def mark_continuity_unestablished(self, head: str, destination: Optional[Destination],
                                       identity: Optional[FilamentIdentity]):

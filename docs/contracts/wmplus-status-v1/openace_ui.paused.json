@@ -2,7 +2,7 @@
   "attention": {
     "code": "feed_failed",
     "head": "h1",
-    "message": "ace0:1 met resistance before reaching the h1 inlet on 5 attempts; filament pulled back; inspect the spool and path, then RESUME",
+    "message": "Slot 2 is not feeding. Check that the filament end is pushed fully into the slot and the spool turns freely, then press Resume. Details: ace0 slot 2 met resistance before reaching the Head 2 inlet on 5 attempts; filament pulled back; inspect the spool and path, then RESUME",
     "resume": true,
     "source": "ace0:1",
     "tool": 2

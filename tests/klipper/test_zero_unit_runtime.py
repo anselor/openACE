@@ -167,7 +167,9 @@ def test_zero_units_compose_printer_services_without_unit_retry_timer(manual_pri
     assert r.obj.units == {} and r.obj.coordinator.units == {}
     assert getattr(r.obj, "_hotplug_timer", None) is None
     r.printer.get_reactor().advance(10)
-    assert r.unit_calls == [] and r.discovery_calls == []
+    # Owner, 2026-11-27: a newly plugged-in ACE must show up on its own, and with no units added that
+    # is exactly when it matters. The listing reads sysfs only; it never opens or commands a port.
+    assert r.unit_calls == [] and r.discovery_calls
 
 
 def test_registered_absent_unit_keeps_manual_services_and_retry(manual_printer):
@@ -427,3 +429,17 @@ def test_public_manual_prime_missing_terminal_receipt_keeps_unknown_and_motion_h
     assert r.obj.operation is None and not r.obj.coordinator.has_aborting_operations()
     assert not any(row.state == "active" for row in r.obj.coordinator.operation_manager.statuses())
     assert r.unit_calls == []
+
+
+def test_unloaded_direct_records_empty_only_when_the_sensor_reads_clear(manual_printer):
+    r = manual_printer()
+    r.prepare_heads()
+    r.run("OPENACE_LOAD_DIRECT HEAD=h2 TEMP=215")
+    r.run("OPENACE_LOAD_DIRECT HEAD=h2 DONE=1 PRIME=0")
+    assert r.obj.store.loaded.get("h2").state == "loaded"
+    with pytest.raises(FakeCommandError, match="still reads filament"):
+        r.run("OPENACE_UNLOADED_DIRECT HEAD=h2")
+    assert r.obj.store.loaded.get("h2").state == "loaded"
+    r.printer.lookup_object("filament_switch_sensor filament2").set(False)
+    r.run("OPENACE_UNLOADED_DIRECT HEAD=h2")
+    assert r.obj.store.loaded.get("h2").state == "empty"

@@ -57,6 +57,8 @@ class AssistOwner(MutableMapping):
     regulation: str = "device buffer; no length bound or USB-loss guarantee"
     edge_stop_issued: bool = False
     abort_scope: Optional[str] = None
+    # The slot ran out while feeding a loaded head: the print continues to the head sensor.
+    spent: bool = False
 
     _LEGACY = {
         "id": "owner_id", "edge_stop": "edge_stop_issued", "parent": "abort_scope",

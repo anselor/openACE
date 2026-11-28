@@ -283,6 +283,22 @@ class UnitSim:
     def cancel_assist_window(self, window_id, reason):
         self._burst_windows.pop(window_id, None)
 
+    def dryer_status(self) -> Dict:
+        return {"unit": self.unit_id, "supported": False, "connected": self._connected, "state": "unknown"}
+
+    def feed_progress(self, slot, on_done):
+        on_done(getattr(self, "progress_reading", None))
+
+    def feed_emptied(self, slot, length_mm, op_id, on_reply=None):
+        self.calls.append(("feed_emptied", slot, length_mm))
+        return OpResult(True, op_id)
+
+    def watch_spent_slot(self, slot):
+        self.calls.append(("watch_spent_slot", slot))
+
+    def set_dryer(self, temperature_c, duration_minutes, on_done):
+        return OpResult(False, "", UNSUPPORTED)
+
     def diagnostics(self) -> Dict:
         return {"connected": self._connected, "session": self._session,
                 "motion": {str(k): v for k, v in self._motion.items()}}

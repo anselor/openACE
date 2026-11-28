@@ -14,6 +14,10 @@ from .operations import Commit
 from .unit_caps import assist_probe_travel, assist_required_while_loading, measures_travel
 
 
+# How often a running feed slice asks the unit whether the filament is still moving.
+STALL_POLL_S=1.0
+
+
 class AdaptiveSwapMixin:
     def _adaptive_freeze(self, d):
         unit = self.units[d.unit]
@@ -70,6 +74,11 @@ class AdaptiveSwapMixin:
         if ps.session != frozen['printer_session'] or ps.active_head != d.head or not ps.mounted.get(d.head,False):
             return TypedFailure({C.SESSION_OR_DEVICE_CHANGED}, 'head session or mounted state changed')
         park = getattr(self.printer, 'at_park', None)
+        # A head openACE itself moved to an alternate feed position is where it should be: the feed and
+        # its pull-back run there (live 2026-11-27: every pull-back at the right-side position was
+        # refused with "head not verified at purge position", leaving 1.7 m out).
+        if getattr(self, '_feed_at', {}).get(d.head, 0):
+            require_park = False
         if require_park and (park is None or not park(d.head)[0]):
             return TypedFailure({C.TARGET_ACTION_FAILED}, 'head not verified at purge position')
         caps = self.printer.capabilities().heads[d.head]
@@ -190,6 +199,9 @@ class AdaptiveSwapMixin:
         self.clock.schedule(started+time_s,expire)
         acknowledged=False
         stopped=False
+        stalled=False
+        stall_s=float(getattr(self.config,'feed_stall_s',0) or 0)
+        progress=dict(reading=None,since=started,next=started+STALL_POLL_S,moved=False)
         try:
             why=self._adaptive_guard(d,op,frozen,clear=True,require_park=require_park)
             if why or watch['stopped']:
@@ -213,6 +225,23 @@ class AdaptiveSwapMixin:
                         owner.state='enabled'
                     if self.clock.now()>=started+time_s:
                         expire()
+                        break
+                    # Owner (2026-11-27): do not sit out the slice against a stopped filament. Once
+                    # the unit's own reading has moved and then held still for `feed_stall_s`, the
+                    # slice ends and counts as contact.
+                    now=self.clock.now()
+                    if stall_s and acknowledged and now>=progress['next']:
+                        progress['next']=now+STALL_POLL_S
+                        def seen(reading,progress=progress):
+                            if reading is None:
+                                return
+                            if reading!=progress['reading']:
+                                progress.update(reading=reading,since=self.clock.now(),moved=progress['reading'] is not None or progress['moved'])
+                        unit.feed_progress(d.slot,seen)
+                    if (stall_s and progress['reading'] is not None
+                            and now-progress['since']>=stall_s):
+                        stalled=True
+                        self._adaptive_stop_now(watch,'no progress')
                         break
                     self.config.pump()
         except Exception as exc:
@@ -258,7 +287,9 @@ class AdaptiveSwapMixin:
             travel=result.get('travel_mm')
             # Assist holds against resistance instead of grinding: a slice with (almost) no encoder
             # travel is contact with whatever is in the path.
-            result['contact']=travel is not None and travel < 5.0
+            result['contact']=travel is not None and (travel < 5.0 or stalled)
+        if stalled:
+            result['stalled']=True
         return result
 
     def _adaptive_probe(self,d,op,index,time_s=20,frozen=None,command_limit=None,require_park=True):
@@ -450,6 +481,36 @@ class AdaptiveSwapMixin:
                           rollback=False, timeout_s=None, allow_endpoint=False,
                           command_budget=None, command_limit=None):
         maximum = self.units[d.unit].capabilities().max_feed_mm if rollback else 50
+        if rollback and self._whole(mm) and self._whole(maximum) and mm > maximum >= 1:
+            # A pull-back longer than one command may carry (live 2026-11-27: a 1.5 m approach plus the
+            # hub spring) is issued as consecutive commands, not refused.
+            total = dict(actual_mm=0.0, reason="", endpoint=False, attempts=[], commanded_mm=0, command_count=0)
+            left = mm
+            while left > 0 and not total["reason"]:
+                limit = None if command_limit is None else command_limit - total["command_count"]
+                if limit is not None and limit <= 0:
+                    total["reason"] = TypedFailure({C.BUDGET_EXHAUSTED}, "attempt budget exhausted while pulling the filament back")
+                    break
+                part = self._adaptive_backoff(d, op, "%s:part%d" % (index, total["command_count"]), min(left, maximum),
+                                              frozen=frozen, require_clear=require_clear, rollback=True,
+                                              timeout_s=timeout_s, allow_endpoint=allow_endpoint,
+                                              command_budget=command_budget, command_limit=limit)
+                total["attempts"] += part.get("attempts", [])
+                total["commanded_mm"] += part.get("commanded_mm", 0) or 0
+                total["command_count"] += part.get("command_count", 1) or 1
+                for key in ("sub", "telemetry", "stop_attempts"):
+                    if key in part:
+                        total[key] = part[key]
+                total["endpoint"] = bool(part.get("endpoint"))
+                if part.get("reason") or part.get("actual_mm") is None:
+                    total["reason"] = part.get("reason") or TypedFailure({C.INSPECT}, "no measured reverse travel")
+                    break
+                total["actual_mm"] += part["actual_mm"]
+                if total["endpoint"]:
+                    break
+                left -= min(left, maximum)
+            total["classes"] = sorted(classes_of(total["reason"]))
+            return total
         if not self._whole(mm) or not 1 <= mm <= maximum:
             return dict(actual_mm=None, classes=[C.INTERNAL_ERROR],
                         reason=TypedFailure({C.INTERNAL_ERROR}, "backoff MM must be an integer in 1..%d" % maximum))
