@@ -252,7 +252,7 @@ def test_a_disconnect_during_a_move_reports_an_uncertain_stop(rig):
     r.link.disconnect()
     assert r.run(lambda: r.kinds(EventKind.CONNECTION_LOST))
     fault = r.kinds(EventKind.MOTION_FAULT)[0]
-    assert fault.data["stop_confirmed"] is False and "UNCERTAIN" in fault.data["reason"]
+    assert fault.data["stop_confirmed"] is False and "may have moved" in fault.data["reason"]   # said plainly (owner, 2026-11-28)
     assert not r.driver.snapshot().connected
 
 

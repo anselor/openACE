@@ -515,7 +515,9 @@ def test_escalation_replaces_the_weaker_recovery_instruction(rig, tmp_path):
                                     retry=RETRY_AFTER_RECOVERY, unit="ace0"))
     held = r.obj._pending_fault["fault"]
     assert "Reconnect" not in held.describe(), "the weaker instruction survived escalation"
-    assert "OPENACE_RECOVER" in held.describe(), "the stricter default was suppressed"
+    # The stricter default is still what is said, in the owner's words (2026-11-28): Resume runs the
+    # recovery, so the person is told to press Resume, not to type a command first.
+    assert "Press Resume" in held.describe() and "checks the unit" in held.describe(), "the stricter default was suppressed"
 
 
 def test_a_latched_fault_is_consumed_at_a_yielding_wait_not_only_at_a_tool_change(rig, tmp_path):
@@ -587,3 +589,286 @@ def test_a_checkpoint_inside_the_pause_macro_lets_the_park_finish(rig, tmp_path)
     gcmd = r.printer.lookup_object("gcode").create_gcode_command("M109", "M109 S220", {})
     assert r.obj._checkpoint(gcmd) is False, "the checkpoint acted while the park was in flight"
     assert r.obj._pending_fault is not None, "the latch was dropped instead of kept for RESUME"
+
+
+def _undeclared_macro(r, events, name="MY_CHANGE", body="T0\nG1 X5 E1 F600"):
+    """A macro nobody declared, of the kind a slicer profile or a user adds: it selects a tool and then
+    does something that must not happen if the selection failed."""
+    gcode = r.printer.lookup_object("gcode")
+    macro = FakeGCodeMacro(name)
+    def run(g):
+        events.append("%s_begin" % name)
+        gcode.run_script_from_command(body)
+        events.append("%s_done" % name)
+    macro.on_call = run
+    r.printer.add_object("gcode_macro %s" % name, macro)
+    gcode.register_command(name, macro.cmd)
+    configfile = r.printer.lookup_object("configfile", None)
+    settings = getattr(configfile, "status_settings", None)
+    if not isinstance(settings, dict):
+        settings = {}
+        configfile.status_settings = settings
+    settings["gcode_macro %s" % name.lower()] = {"gcode": body}
+    r.obj._install_guard_boundaries()
+    return macro
+
+
+def test_a_fault_inside_an_undeclared_macro_pauses_the_print_and_resume_retries_the_selection(rig, tmp_path):
+    """Owner, 2026-11-28: every reasonably addressable way a print can be lost. A selection refused
+    inside a macro the target never declared used to pause and then unwind with nothing to catch it,
+    so the print ended. Now every macro that can reach an openACE command is guarded: the print
+    pauses, the rest of that macro is abandoned, and RESUME retries the selection before the file
+    continues."""
+    r = rig()
+    r.setup_map()
+    pr, events, path = vendor_printer(r, tmp_path)
+    gcode, vsd = r.printer.lookup_object("gcode"), r.printer.lookup_object("virtual_sdcard")
+    _undeclared_macro(r, events)
+    assert "MY_CHANGE" in r.obj._guarded_macros and "START_PRINT" not in r.obj._guarded_macros
+    assert "RESUME" not in r.obj._guarded_macros and "PAUSE" not in r.obj._guarded_macros
+    r.run('SDCARD_PRINT_FILE FILENAME="%s" OPENACE_MAP="[[0,0]]"' % path)
+    r.device.remove(0)
+    assert r.wait(lambda: r.obj.units["ace0"].driver.snapshot().slots[0].present is False)
+    vsd.run_sd_line(gcode, "MY_CHANGE")                           # from the file: no error reaches the stream
+    assert "MY_CHANGE_begin" in events and "MY_CHANGE_done" not in events
+    assert extrusions(r) == []                                    # the macro's remainder did not run
+    assert pr.is_paused and r.printer.lookup_object("print_stats").state == "paused"
+    record = r.obj._interrupted_start
+    assert record["macro"] == "T0" and record["tool"] == 0        # the selection is what RESUME retries
+    assert any("MY_CHANGE was interrupted" in m and "T0 is retried" in m for m in gcode.responses)
+    r.run("RESUME")                                               # cause still there: stays paused
+    assert pr.is_paused and "vendor_resume" not in events
+    r.device.insert(0, material="PLA")
+    assert r.wait(lambda: r.obj.units["ace0"].driver.snapshot().slots[0].present is True)
+    r.run("RESUME")
+    assert events[-1] == "vendor_resume" and not pr.is_paused
+    assert r.obj._interrupted_start is None
+    assert r.obj.store.loaded.get("h0").state == "loaded"
+    assert extrusions(r) == []                                    # the abandoned remainder is never replayed
+
+
+def test_a_person_running_a_guarded_macro_gets_an_ordinary_error_and_no_pause(rig, tmp_path):
+    r = rig()
+    r.setup_map()
+    pr, events, path = vendor_printer(r, tmp_path)
+    _undeclared_macro(r, events)
+    r.device.remove(0)
+    assert r.wait(lambda: r.obj.units["ace0"].driver.snapshot().slots[0].present is False)
+    with pytest.raises(FakeCommandError):
+        r.run("MY_CHANGE")                                        # typed, no print: an error, nothing paused
+    assert not pr.is_paused and r.obj._interrupted_start is None
+
+
+def test_the_replay_of_a_start_macro_says_it_is_a_replay_and_a_macro_error_keeps_the_print_paused(rig, tmp_path):
+    """The macro's owner decides what a re-run may skip (WM+ skips homing and a mesh still loaded);
+    openACE only adds OPENACE_REPLAY=1. If the macro refuses the re-run, the print stays paused with
+    the replay still owed, so the next RESUME tries again."""
+    r = rig()
+    r.setup_map()
+    pr, events, path = vendor_printer(r, tmp_path)
+    gcode = r.printer.lookup_object("gcode")
+    r.run('SDCARD_PRINT_FILE FILENAME="%s" OPENACE_MAP="[[0,0]]"' % path)
+    r.device.remove(0)
+    assert r.wait(lambda: r.obj.units["ace0"].driver.snapshot().slots[0].present is False)
+    r.run(START_LINE)
+    first = [e for e in events if isinstance(e, tuple) and e[0] == "start_macro"]
+    assert len(first) == 1 and "OPENACE_REPLAY" not in first[0][1]
+    r.device.insert(0, material="PLA")
+    assert r.wait(lambda: r.obj.units["ace0"].driver.snapshot().slots[0].present is True)
+    start = r.printer.lookup_object("gcode_macro START_PRINT")
+    body = start.on_call
+    def refusing(g):
+        events.append(("start_macro", dict(g.get_command_parameters()), pr.is_paused))
+        raise FakeCommandError("Startup stopped during the purge line. Clear the purge line, then press Resume.")
+    start.on_call = refusing
+    seen = list(gcode.responses)
+    try:
+        r.run("RESUME")
+    except FakeCommandError as exc:
+        seen.append(str(exc))                                     # an error to the Resume caller is fine too
+    seen += gcode.responses
+    assert any("Clear the purge line" in m for m in seen)         # the person is told why, in the macro's words
+    assert pr.is_paused and r.obj._interrupted_start is not None and "vendor_resume" not in events
+    start.on_call = body
+    r.run("RESUME")
+    replays = [e for e in events if isinstance(e, tuple) and e[0] == "start_macro"]
+    assert [e[1].get("OPENACE_REPLAY") for e in replays] == [None, "1", "1"]
+    assert events[-1] == "vendor_resume" and not pr.is_paused and r.obj._interrupted_start is None
+
+
+def test_an_accepted_resume_is_published_as_filament_then_printer_then_nothing(rig, tmp_path):
+    """Owner, 2026-11-28: after Resume was pressed the screen showed 'paused' with Resume enabled for
+    35 s. openace_ui.job.resuming says where the accepted RESUME is."""
+    r = rig()
+    r.setup_map()
+    pr, events, path = vendor_printer(r, tmp_path)
+    gcode, vsd = r.printer.lookup_object("gcode"), r.printer.lookup_object("virtual_sdcard")
+    _undeclared_macro(r, events)
+    r.run('SDCARD_PRINT_FILE FILENAME="%s" OPENACE_MAP="[[0,0]]"' % path)
+    r.device.remove(0)
+    assert r.wait(lambda: r.obj.units["ace0"].driver.snapshot().slots[0].present is False)
+    vsd.run_sd_line(gcode, "MY_CHANGE")
+    assert pr.is_paused
+    seen = []
+    tx = r.obj.resume_transaction
+    original = tx._stage
+    tx._stage = lambda stage: (seen.append(stage), original(stage))[1]
+    r.run("RESUME")                                               # cause still there: the resume fails
+    assert seen == ["filament", None] and tx.stage is None
+    r.device.insert(0, material="PLA")
+    assert r.wait(lambda: r.obj.units["ace0"].driver.snapshot().slots[0].present is True)
+    del seen[:]
+    r.run("RESUME")
+    assert seen == ["filament", "printer", None] and not pr.is_paused
+
+
+def _fail_slot0(r):
+    r.device.remove(0)
+    assert r.wait(lambda: r.obj.units["ace0"].driver.snapshot().slots[0].present is False)
+
+
+def test_a_lower_case_macro_name_is_guarded_like_any_other(rig, tmp_path):
+    """Independent review, 2026-11-28: the running-macro set kept config case, the guarded set was
+    upper-case, so [gcode_macro my_change] was treated as unprotected and the print ended."""
+    r = rig()
+    r.setup_map()
+    pr, events, path = vendor_printer(r, tmp_path)
+    gcode, vsd = r.printer.lookup_object("gcode"), r.printer.lookup_object("virtual_sdcard")
+    macro = FakeGCodeMacro("my_change")
+    macro.on_call = lambda g: gcode.run_script_from_command("T0\nG1 X5 E1 F600")
+    r.printer.add_object("gcode_macro my_change", macro)
+    gcode.register_command("MY_CHANGE", macro.cmd)
+    settings = r.printer.lookup_object("configfile").status_settings if isinstance(
+        getattr(r.printer.lookup_object("configfile"), "status_settings", None), dict) else {}
+    r.printer.lookup_object("configfile").status_settings = settings
+    settings["gcode_macro my_change"] = {"gcode": "T0\nG1 X5 E1 F600"}
+    r.obj._install_guard_boundaries()
+    assert "MY_CHANGE" in r.obj._guarded_macros
+    r.run('SDCARD_PRINT_FILE FILENAME="%s" OPENACE_MAP="[[0,0]]"' % path)
+    _fail_slot0(r)
+    vsd.run_sd_line(gcode, "MY_CHANGE")                           # no error reaches the stream
+    assert pr.is_paused and r.obj._interrupted_start["macro"] == "T0" and extrusions(r) == []
+
+
+def test_a_guard_records_the_selection_when_the_macro_used_another_way_to_select(rig, tmp_path):
+    """OPENACE_SELECT TOOL=0 inside a guarded macro: RESUME has no way to redo 'OPENACE_SELECT', so
+    the record must be the selection itself, or every RESUME would refuse."""
+    r = rig()
+    r.setup_map()
+    pr, events, path = vendor_printer(r, tmp_path)
+    gcode, vsd = r.printer.lookup_object("gcode"), r.printer.lookup_object("virtual_sdcard")
+    _undeclared_macro(r, events, body="OPENACE_SELECT TOOL=0\nG1 X5 E1 F600")
+    r.run('SDCARD_PRINT_FILE FILENAME="%s" OPENACE_MAP="[[0,0]]"' % path)
+    _fail_slot0(r)
+    vsd.run_sd_line(gcode, "MY_CHANGE")
+    assert pr.is_paused and r.obj._interrupted_start["macro"] == "T0"
+    r.device.insert(0, material="PLA")
+    assert r.wait(lambda: r.obj.units["ace0"].driver.snapshot().slots[0].present is True)
+    r.run("RESUME")
+    assert not pr.is_paused and r.obj._interrupted_start is None and extrusions(r) == []
+
+
+def test_a_guard_under_a_macro_with_no_boundary_does_not_let_that_macro_continue(rig, tmp_path):
+    """A guarded macro called from a macro that has no boundary of its own (a helper openACE itself
+    invoked, a macro defined after start-up): returning normally would let the outer macro's remaining
+    lines run after a failed swap. The unwind must carry on up."""
+    r = rig()
+    r.setup_map()
+    pr, events, path = vendor_printer(r, tmp_path)
+    gcode, vsd = r.printer.lookup_object("gcode"), r.printer.lookup_object("virtual_sdcard")
+    _undeclared_macro(r, events, name="INNER_CHANGE")
+    outer = FakeGCodeMacro("OUTER_UNGUARDED")
+    def outer_body(g):
+        gcode.run_script_from_command("INNER_CHANGE")
+        events.append("outer_continued")
+        gcode.run_script_from_command("G1 X9 E2 F600")
+    outer.on_call = outer_body
+    r.printer.add_object("gcode_macro OUTER_UNGUARDED", outer)   # not in configfile: never guarded
+    gcode.register_command("OUTER_UNGUARDED", outer.cmd)
+    assert "OUTER_UNGUARDED" not in r.obj._guarded_macros
+    r.run('SDCARD_PRINT_FILE FILENAME="%s" OPENACE_MAP="[[0,0]]"' % path)
+    _fail_slot0(r)
+    try:
+        vsd.run_sd_line(gcode, "OUTER_UNGUARDED")
+    except FakeCommandError:
+        pass
+    assert "outer_continued" not in events and extrusions(r) == []
+
+
+def test_a_person_running_a_guarded_macro_during_a_print_does_not_arm_the_guard(rig, tmp_path):
+    """The boundary acts for commands from the print file. Typed by a person while a print is active,
+    a failed swap inside a guarded macro takes the ordinary path (as it did before guards existed),
+    not an abandon-and-replay record made on the file's behalf."""
+    r = rig()
+    r.setup_map()
+    pr, events, path = vendor_printer(r, tmp_path)
+    _undeclared_macro(r, events)
+    r.run('SDCARD_PRINT_FILE FILENAME="%s" OPENACE_MAP="[[0,0]]"' % path)
+    _fail_slot0(r)
+    try:
+        r.run("MY_CHANGE")                                        # typed: not from the file
+    except FakeCommandError:
+        pass
+    assert not any("MY_CHANGE was interrupted" in m for m in r.printer.lookup_object("gcode").responses)
+
+
+def test_the_replay_flag_goes_before_a_trailing_comment_and_a_redefined_heat_command_is_not_guarded(rig, tmp_path):
+    r = rig()
+    r.setup_map()
+    pr, events, path = vendor_printer(r, tmp_path)
+    gcode = r.printer.lookup_object("gcode")
+    r.run('SDCARD_PRINT_FILE FILENAME="%s" OPENACE_MAP="[[0,0]]"' % path)
+    _fail_slot0(r)
+    r.run(START_LINE)
+    r.obj._interrupted_start["raw"] = "EXTRUDER=220 BED=55 INITIAL_TOOL=0 ; start of print"
+    r.device.insert(0, material="PLA")
+    assert r.wait(lambda: r.obj.units["ace0"].driver.snapshot().slots[0].present is True)
+    r.run("RESUME")
+    replay = [e for e in events if isinstance(e, tuple) and e[0] == "start_macro"][-1][1]
+    assert replay.get("OPENACE_REPLAY") == "1" and replay.get("INITIAL_TOOL") == "0"
+    settings = r.printer.lookup_object("configfile").status_settings if isinstance(
+        getattr(r.printer.lookup_object("configfile"), "status_settings", None), dict) else {}
+    r.printer.lookup_object("configfile").status_settings = settings
+    settings["gcode_macro m104"] = {"gcode": "M104.1 {rawparams}\nT0"}
+    r.obj._install_guard_boundaries()
+    assert "M104" not in r.obj._guarded_macros
+
+
+def test_a_swap_stopped_by_the_operator_pauses_without_fault_wording(rig, tmp_path):
+    """Owner on hardware, 2026-11-28: Stop pressed during a swap printed rollback-assist errors and
+    "selecting T2 failed at unload ... fix the cause". A stop is not a failure."""
+    r = rig()
+    r.setup_map()
+    pr, events, path = vendor_printer(r, tmp_path)
+    gcode = r.printer.lookup_object("gcode")
+    r.run('SDCARD_PRINT_FILE FILENAME="%s" OPENACE_MAP="[[0,0]]"' % path)
+    from openace.model.topology import Destination
+    d = Destination("h0", "ace0", 0)
+    before = len(gcode.responses)
+    cmd = gcode.create_gcode_command("T0", "T0", {})
+    assert r.obj._pause_print_after_failure(cmd, 0, d, "stopped",
+                                            "The filament change was stopped. Press Resume to continue the print.",
+                                            operator_stop=True) is True
+    said = gcode.responses[before:]
+    assert pr.is_paused
+    assert any("the filament change to T0 was stopped; the print is paused" in m for m in said)
+    assert not any(m.startswith("!!") or "failed" in m or "fix the cause" in m for m in said)
+    paused = r.obj.coordinator.paused
+    assert paused["stage"] == "stopped" and "was stopped" in paused["reason"]
+
+
+def test_any_requested_abort_of_a_running_operation_marks_it_stopped_and_the_next_operation_starts_clean(rig, tmp_path):
+    """WM+ review, 2026-11-28: the screen's print Stop calls the unscoped abort, not the one that takes
+    an operation id, and CANCEL_PRINT does too. Both are requests, so both read as a stop."""
+    r = rig()
+    r.setup_map()
+    r.obj.operation = "select T0"
+    r.obj.abort_operation("stop from the screen")
+    assert r.obj.__dict__.get("_stopped_by_operator") is True
+    r.obj.operation = None
+    r.obj.__dict__.pop("_stopped_by_operator", None)
+    r.obj.abort_operation("nothing is running")
+    assert not r.obj.__dict__.get("_stopped_by_operator")          # no operation: nothing to mark
+    r.obj._stopped_by_operator = True                              # left over from an earlier stop
+    r.run("OPENACE_SELECT TOOL=0")                                 # a new operation starts clean
+    assert not r.obj.__dict__.get("_stopped_by_operator")

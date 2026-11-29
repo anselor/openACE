@@ -52,12 +52,16 @@ def derived_extruder_index(extruder: str) -> Optional[int]:
     return None
 
 
+# Slots a unit has when its registration does not say: every current generation has 4.
+DEFAULT_UNIT_SLOTS = 4
+
+
 @dataclass(frozen=True)
 class Unit:
     id: str
     generation: str        # "ace" | "ace2"
     binding: str           # "usb_serial:<sn>" or "usb_path:<port>"
-    slots: int = 4         # current generations have 4; validation reads this, never a constant
+    slots: int = DEFAULT_UNIT_SLOTS   # validation reads this, never a constant
 
     def __post_init__(self):
         if self.generation not in ("ace", "ace2"):
@@ -102,7 +106,7 @@ class Topology:
         last slot makes it external again, both at runtime with no restart.
         """
         self._head(head_id)
-        return "ace" if any(h == head_id for h in self.wiring.values()) else "direct"
+        return "unit" if any(h == head_id for h in self.wiring.values()) else "direct"
 
     def validate_destination(self, d: Destination) -> None:
         """Validate one tool destination without consulting an existing route table."""

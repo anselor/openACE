@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 import math
 from typing import Any, Dict, Tuple
 
+from .labels import valid_letter
 from .loaded import Evidence, FilamentIdentity, HeadLoad
 from .topology import Destination
 from .unit_settings import (PersistenceError, REGISTRATION_KEYS, SOURCE_KEYS,
@@ -19,10 +20,12 @@ SCHEMA_VERSION = 1
 # later write its own fixed field set.  The counter makes that destructive downgrade visible.
 # 2 (2026-09-24): filament identities may carry `vendor`, `line` and `color_name`.
 # 3 (2026-10-19): sparse command-managed registration and source settings authority.
-FEATURE_LEVEL = 3
+# 4 (2026-11-28): `unit_letters`, the stable display letter of each registered unit.
+FEATURE_LEVEL = 4
 
 _ROOT_KEYS = {"schema", "features", "layout", "wiring", "default_map", "identities", "loads",
-              "units", "unit_identities", "learned_paths", "registrations", "source_settings"}
+              "units", "unit_identities", "learned_paths", "registrations", "source_settings",
+              "unit_letters"}
 _DEST_KEYS = {"head", "unit", "slot"}
 _IDENTITY_KEYS = {"material", "color", "nozzle_temp", "bed_temp", "name", "spool_id", "weight", "source",
                   "vendor", "line", "color_name"}
@@ -49,6 +52,9 @@ class RuntimeState:
     learned_paths: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     registrations: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     source_settings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # Per unit, its display letter ("A", "B", ...): given at registration and stable from then on
+    # (see model/labels.py). A document from before letters existed has none; the store assigns them.
+    unit_letters: Dict[str, str] = field(default_factory=dict)
 
 
 def validated_learned_path(key, entry):
@@ -179,6 +185,17 @@ def _evidence_from(value) -> Evidence:
         return Evidence.PERSISTED
 
 
+def _unit_letters_from(records):
+    # Display data, not authority: a malformed entry is dropped (the store gives that unit the lowest
+    # free letter again) and never makes the wiring/map document unreadable.
+    result = {}
+    if isinstance(records, dict):
+        for unit_id, letter in sorted(records.items(), key=lambda item: str(item[0])):
+            if isinstance(unit_id, str) and valid_letter(letter) and letter not in result.values():
+                result[unit_id] = letter
+    return result
+
+
 def to_document(state: RuntimeState) -> Dict[str, Any]:
     return {
         "schema": SCHEMA_VERSION,
@@ -197,6 +214,7 @@ def to_document(state: RuntimeState) -> Dict[str, Any]:
         "learned_paths": _learned_paths_from(state.learned_paths),
         "registrations": validated_registrations(state.registrations),
         "source_settings": validated_sources(state.source_settings),
+        "unit_letters": _unit_letters_from(state.unit_letters),
     }
 
 
@@ -239,7 +257,8 @@ def from_document(doc: Dict[str, Any]) -> RuntimeState:
         return RuntimeState(wiring, default_map, identities, loads, doc.get("layout", "head_major"),
                             unit_names, unit_identities, _learned_paths_from(doc.get("learned_paths", {})),
                             _authority_from(doc, "registrations", REGISTRATION_KEYS, validated_registrations),
-                            _authority_from(doc, "source_settings", SOURCE_KEYS, validated_sources))
+                            _authority_from(doc, "source_settings", SOURCE_KEYS, validated_sources),
+                            _unit_letters_from(doc.get("unit_letters")))
     except PersistenceError:
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as e:

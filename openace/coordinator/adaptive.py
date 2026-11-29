@@ -4,6 +4,7 @@ A timeout is an unsuccessful probe, not a located obstruction. Parent owns topol
 reservations, the overall deadline and which source to try next. No telemetry polling.
 """
 import copy
+import logging
 import math
 
 from ..interfaces.types import AssistUse, EventKind, FailureClass, slot_presence_refusal
@@ -16,6 +17,9 @@ from .unit_caps import assist_probe_travel, assist_required_while_loading, measu
 
 # How often a running feed slice asks the unit whether the filament is still moving.
 STALL_POLL_S=1.0
+# The watched travel replaces the stop-time count only when it is clearly more (the two are read at
+# different moments, so they never agree to the millimetre).
+WATCHED_TRAVEL_MARGIN_MM=20.0
 
 
 class AdaptiveSwapMixin:
@@ -201,7 +205,7 @@ class AdaptiveSwapMixin:
         stopped=False
         stalled=False
         stall_s=float(getattr(self.config,'feed_stall_s',0) or 0)
-        progress=dict(reading=None,since=started,next=started+STALL_POLL_S,moved=False)
+        progress=dict(reading=None,since=started,next=started+STALL_POLL_S,moved=False,travel=0.0,restarts=0)
         try:
             why=self._adaptive_guard(d,op,frozen,clear=True,require_park=require_park)
             if why or watch['stopped']:
@@ -235,8 +239,14 @@ class AdaptiveSwapMixin:
                         def seen(reading,progress=progress):
                             if reading is None:
                                 return
-                            if reading!=progress['reading']:
-                                progress.update(reading=reading,since=self.clock.now(),moved=progress['reading'] is not None or progress['moved'])
+                            previous=progress['reading']
+                            if reading!=previous:
+                                # Travel seen while the slice ran: every rise counts, and a fall is
+                                # the unit restarting its counter, after which the new count counts.
+                                if previous is not None:
+                                    progress['travel']+=(reading-previous) if reading>previous else max(0.0,reading)
+                                    progress['restarts']+=reading<previous
+                                progress.update(reading=reading,since=self.clock.now(),moved=previous is not None or progress['moved'])
                         unit.feed_progress(d.slot,seen)
                     if (stall_s and progress['reading'] is not None
                             and now-progress['since']>=stall_s):
@@ -281,6 +291,15 @@ class AdaptiveSwapMixin:
             why='assist start ACK unavailable'
         if not why:
             travel,why,record=self._adaptive_observation(d,sub,frozen,True)
+            # The stop-time count is only what the unit counted since it last restarted its counter
+            # (live 2026-11-28: a feed of about 1.4 m was reported as 5 mm, and the pull-back and
+            # arrival arithmetic ran on that). What was watched going by during the slice is a floor.
+            watched=float(progress['travel'])
+            if not why and travel is not None and watched>float(travel)+WATCHED_TRAVEL_MARGIN_MM:
+                logging.info('openace: %s feed slice: stop-time travel %.0f mm, watched %.0f mm (%d counter '
+                             'restart(s)); using the watched travel',d,float(travel),watched,progress['restarts'])
+                result['stop_travel_mm']=float(travel)
+                travel=watched
             result.update(travel_mm=travel,telemetry=record)
         result['reason']=why
         if not why and not result['arrived']:

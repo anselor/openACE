@@ -61,7 +61,7 @@ def test_openace_ui_fixtures(ui_rig):
                 "reason": "ace0:1 met resistance before reaching the h1 inlet on 5 attempts; filament "
                           "pulled back; inspect the spool and path, then RESUME"}), 12)
     assert paused["attention"]["code"] == "feed_failed" and paused["attention"]["resume"] is True
-    assert paused["job"] == {"active": True, "paused_tool": 2}
+    assert paused["job"] == {"active": True, "paused_tool": 2, "resuming": None}
 
     down = check("openace_ui.disconnected.json", scene(ui_rig, connected={"ace0": False}), 13)
     assert down["units"][0]["connected"] is False
@@ -124,7 +124,8 @@ def test_a_pause_names_the_source_the_print_was_using_not_the_configured_one(ui_
         paused={"tool": 1, "stage": "feed", "head": "h1", "reason": "ace0:1 met resistance"}), 17)
     a = doc["attention"]
     assert a["source"] == "ace0:1" and a["tool"] == 1
-    assert a["message"].startswith("Slot 2") and "ace0 slot 2 met resistance" in a["message"]
+    assert a["message"].startswith("Slot A2 is not feeding.") and "press Resume." in a["message"]
+    assert "met resistance" not in a["message"] and "A2 met resistance" in a["detail"]   # detail, not the message
 
 
 def test_endless_spool_names_the_slot_the_print_continues_on(ui_rig):
@@ -137,7 +138,7 @@ def test_endless_spool_names_the_slot_the_print_continues_on(ui_rig):
                 scene(ui_rig, job_active=True, presence=presence, identities=same), 18)
     a = doc["attention"]
     assert a["code"] == "runout_pending" and a["next"] == "load" and a["next_source"] == "ace0:0"
-    assert "then loads slot 1, which holds the same filament" in a["message"]
+    assert "then loads A1, which holds the same filament" in a["message"]
     wiring = ui_rig["store"].topology.wiring
     assert same_filament_source("ace0:1", wiring, {"ace0:0": GREEN, "ace0:1": TEAL}, presence) is None   # other colour
     assert same_filament_source("ace0:1", wiring, same, dict(presence, **{"ace0:0": False})) is None      # not present
@@ -163,5 +164,23 @@ def test_an_unload_that_did_not_clear_the_head_says_what_to_do_first(ui_rig):
                           "sensor on h1 reads present after extruder 118 mm, ACE 0 mm commanded)"}), 19)
     m = doc["attention"]["message"]
     assert doc["attention"]["code"] == "unload_stuck"
-    assert m.startswith("Head 2 could not unload the filament from slot 1: it is still at the head.")
-    assert "press Resume. Details: inlet did not" in m and "Head 2 reads present" in m
+    assert m.startswith("Head 2 could not unload the filament from A1: it is still at the head.")
+    assert m.endswith("then press Resume.") and "Details" not in m and "inlet" not in m
+    assert "inlet did not" in doc["attention"]["detail"] and "Head 2 reads present" in doc["attention"]["detail"]
+
+
+def test_a_swap_that_failed_because_the_unit_dropped_says_the_unit_is_disconnected(ui_rig):
+    """Owner on hardware, 2026-11-28: the ACE was unplugged mid-swap and the screen said "could not
+    unload ... check that its spool can turn", with the internal failure text after it. The cause is the
+    link; say that, and say when it is back."""
+    paused = {"tool": 2, "stage": "unload", "head": "h1", "unit_lost": "ace0",
+              "reason": "ACE reverse failed: cancelled; stop unconfirmed; run OPENACE_RECOVER"}
+    down = scene(ui_rig, job_active=True, paused=paused, connected={"ace0": False})["attention"]
+    assert down["code"] == "unit_disconnected" and down["resume"] is False   # nothing to resume until it is back
+    assert down["message"].startswith("ACE A is disconnected. Check its USB cable and its power") and "OPENACE_RECOVER" not in down["message"]
+    assert "ACE reverse failed" in down["detail"]
+    back = scene(ui_rig, job_active=True, paused=paused, connected={"ace0": True})["attention"]
+    assert back["code"] == "unit_disconnected" and back["message"] == "ACE A reconnected. Press Resume to continue."
+    assert back["resume"] is True
+    # a unit removed while paused is nothing to wait for
+    assert scene(ui_rig, job_active=True, paused=paused, connected={})["attention"]["resume"] is True

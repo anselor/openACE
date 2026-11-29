@@ -286,6 +286,7 @@ class Lifecycle:
         self.host.job_active = False
         self.host._job_established = True
         self.host._pending_fault = None      # C4: a latch belongs to the job that was running
+        self.host.retire_warnings()          # and so do its console errors
         self.host.resume_transaction.clear()
         self.host.native_suspension.cancel()
         # A fault from the job that just ended must not keep being reported at the job that follows.

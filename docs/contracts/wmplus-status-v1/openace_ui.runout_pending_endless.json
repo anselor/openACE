@@ -1,8 +1,9 @@
 {
   "attention": {
     "code": "runout_pending",
+    "detail": "",
     "head": "h1",
-    "message": "Slot 2 (ELEGOO PLA Teal) ran out. Printing continues, then loads slot 1, which holds the same filament.",
+    "message": "Slot A2 (ELEGOO PLA Teal) ran out. Printing continues, then loads A1, which holds the same filament.",
     "next": "load",
     "next_source": "ace0:0",
     "resume": false,
@@ -12,6 +13,14 @@
   "busy": null,
   "config_revision": 3,
   "editor_revision": 4,
+  "features": [
+    "jog",
+    "unit_remove_unmap",
+    "feed_unit",
+    "job_resuming",
+    "labels",
+    "adopt_unit"
+  ],
   "heads": [
     {
       "can": [],
@@ -22,6 +31,7 @@
       "name": "",
       "sensor": true,
       "source": null,
+      "source_label": null,
       "state": "unknown",
       "temp": 0,
       "vendor": ""
@@ -31,12 +41,13 @@
         "unload"
       ],
       "color": "#00CCCC",
-      "feed": "ace",
+      "feed": "unit",
       "id": "h1",
       "material": "PLA",
       "name": "ELEGOO PLA Teal",
       "sensor": true,
       "source": "ace0:1",
+      "source_label": "A2",
       "state": "loaded",
       "temp": 220,
       "vendor": "ELEGOO"
@@ -44,7 +55,8 @@
   ],
   "job": {
     "active": true,
-    "paused_tool": null
+    "paused_tool": null,
+    "resuming": null
   },
   "revision": 18,
   "schema": 1,
@@ -69,12 +81,14 @@
       "connected": true,
       "dryer": true,
       "id": "ace0",
+      "label": "A",
       "name": "ACE 2",
       "slots": [
         {
           "color": "#00CCCC",
           "head": "h1",
           "index": 0,
+          "label": "A1",
           "material": "PLA",
           "name": "ELEGOO PLA Teal",
           "present": true,
@@ -85,6 +99,7 @@
           "color": "",
           "head": "h1",
           "index": 1,
+          "label": "A2",
           "material": "",
           "name": "",
           "present": false,
@@ -95,6 +110,7 @@
           "color": "",
           "head": null,
           "index": 2,
+          "label": "A3",
           "material": "",
           "name": "",
           "present": false,
@@ -105,6 +121,7 @@
           "color": "",
           "head": null,
           "index": 3,
+          "label": "A4",
           "material": "",
           "name": "",
           "present": null,

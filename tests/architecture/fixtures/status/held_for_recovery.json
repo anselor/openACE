@@ -11,6 +11,7 @@
     "job": {
       "active": false,
       "config_revision": 0,
+      "current_tool": null,
       "file": null,
       "pairs": [],
       "restored_from": "none",
@@ -263,6 +264,7 @@
     "job": {
       "active": "<bool>",
       "config_revision": "<int>",
+      "current_tool": null,
       "file": null,
       "pairs": [],
       "restored_from": "<str>",
@@ -387,6 +389,7 @@
         "binding": "<str>",
         "generation": "<str>",
         "id": "<str>",
+        "label": "<str>",
         "name": "<str>",
         "slots": "<int>"
       }

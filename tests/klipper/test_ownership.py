@@ -30,7 +30,7 @@ def test_auto_ownership_wraps_vendor_macros_and_registers_aliases(tmp_path):
     assert "_OPENACE_VENDOR_T0" in names and "T7" in names and "T8" not in names
     # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
     define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0)]})
-    with pytest.raises(FakeCommandError, match="h0.*unit ace0 is unbound"):
+    with pytest.raises(FakeCommandError, match="Head 1.*ACE A is unbound"):
         gcode.run("T0")
     with pytest.raises(FakeCommandError, match="T5 is unassigned"):
         gcode.run("T5")

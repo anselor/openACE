@@ -81,6 +81,7 @@ class ResumeTransaction:
     def __init__(self, host):
         self.host = host
         self.running = False
+        self.stage = None        # None | "filament" (openACE's own retry) | "printer" (the printer's resume)
         self.pending = None
         self.standalone_pause = None
         self.handoff_boundary = None
@@ -520,6 +521,18 @@ class ResumeTransaction:
                     raise
                 raise critical from (original if original is not None else exc)
 
+    def _stage(self, stage):
+        """Say where an accepted RESUME is, for a screen: openACE's own filament work, then the
+        printer's own resume (heat and return), then nothing. Published at once, not at the next tick
+        (owner 2026-11-28: the screen showed 'paused' with Resume enabled for 35 s after the press)."""
+        self.stage = stage
+        refresh = getattr(self.host, "_publish", None)
+        if refresh is not None:
+            try:
+                refresh()
+            except Exception:
+                pass
+
     def run(self, gcmd, vendor):
         host = self.host
         if self.running:
@@ -565,6 +578,7 @@ class ResumeTransaction:
         previous_assist_ids = ({owner["id"] for owner in coordinator.buffer_status().values()}
                                if coordinator is not None else set())
         self.running = True
+        self._stage("filament")
         def same_attempt():
             # Every port may yield. Generation alone does not identify a pause: cancellation
             # can clear it without changing the generation, and a callback can replace it.
@@ -587,12 +601,11 @@ class ResumeTransaction:
                 gcmd.respond_raw("!! openace: the qualified RESUME contract or action inputs changed; "
                                  "the print stays paused; restore its original continuation contract")
                 return
-            if attempt.handoff_interrupted and attempt.continuation is None:
-                # RECOVER can prove stopped motion and repair metadata. Neither proves how much
-                # of an opaque vendor macro (including extrusion) ran. Never repeat it blindly.
-                gcmd.respond_raw("!! openace: vendor RESUME was interrupted and has no safe partial-restart contract; "
-                                 "the print stays paused. Repair its continuation or restart the job")
-                return
+            # Refusal audit 2026-11-28 (rule: nothing may kill a print). An interrupted vendor RESUME
+            # with no staged plan used to refuse every later RESUME with "restart the job": one
+            # failed handoff of any kind ended the print. The printer's RESUME is restartable (it
+            # restores the saved state and does nothing when not paused), so it is simply run again;
+            # the worst case is a second priming blob.
             # A retained required-tool record survives CLEAR_PAUSE and intervening standalone
             # unloads. Coordinator pause is only the admission view used by existing workflows.
             host._resume_required_tool = attempt.required_tool
@@ -632,6 +645,7 @@ class ResumeTransaction:
             try:
                 attempt.handoff_interrupted = True
                 self.handoff_boundary = attempt
+                self._stage("printer")
                 if attempt.continuation is None:
                     vendor(gcmd)
                 else:
@@ -714,6 +728,7 @@ class ResumeTransaction:
                     and host._fault_sequence == attempt.fault_sequence):
                 host.last_error = None
             host._interrupted_start = None
+            host.retire_warnings()                 # the print continues: earlier complaints are history
             self.pending = None
         finally:
             try:
@@ -725,3 +740,4 @@ class ResumeTransaction:
                         coordinator.paused = dict(attempt.pause)
                 host._resume_required_tool = None
                 self.running = False
+                self._stage(None)

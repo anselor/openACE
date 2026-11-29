@@ -576,7 +576,14 @@ class ZrUltraPrinter(KlipperPrinterBase):
                 int(fans['fan'] * 255), int(fans['fan_generic auxiliary_fan'] * 255))
             if fans['fan_generic air_fan'] is not None:
                 line += '\nM106 P3 S%d' % int(fans['fan_generic air_fan'] * 255)
-            line += '\nRESTORE_GCODE_STATE NAME=PAUSE MOVE=1 MOVE_SPEED=60'
+            # The return to the print travels at the printer's own resume speed ([pause_resume]
+            # recover_velocity), not a fixed crawl (owner on hardware, 2026-11-28: "slow travel to
+            # print again after nozzle wipe"; it was a literal 60 mm/s here).
+            try:
+                speed = float(self._resume_status('configfile')['settings']['pause_resume']['recover_velocity'])
+            except Exception:
+                speed = 60.0
+            line += '\nRESTORE_GCODE_STATE NAME=PAUSE MOVE=1 MOVE_SPEED=%g' % max(60.0, speed)
         outcome = self._run_script_outcome(line, 'resume_' + stage.name, head, 'resume:' + stage.name)
         if outcome is None:
             return StageResult(True, submitted=True, completed=True)
@@ -668,12 +675,12 @@ class ZrUltraPrinter(KlipperPrinterBase):
                 if self.printer.is_shutdown():
                     raise gcmd.error("openace: unload heating aborted before the vendor heater call")
                 if self.abort_check():
-                    raise self.ActionInterrupted("openace: unload heating aborted before the vendor heater call")
+                    raise self.ActionInterrupted("openace: stopped")       # a requested stop, not a fault
                 self.host.heater_primitive.heat_physical(index, gcmd.get_float("S", 0.), wait)
                 if self.printer.is_shutdown():
                     raise gcmd.error("openace: unload heating aborted; no tip moves may follow")
                 if self.abort_check():
-                    raise self.ActionInterrupted("openace: unload heating aborted; no tip moves may follow")
+                    raise self.ActionInterrupted("openace: stopped")
             return heat
         try:
             for name in ("M104", "M109"):

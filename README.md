@@ -27,27 +27,47 @@ exactly as it found it.
   inventory.
 - **A print is not something to lose.** A filament problem pauses and waits for you; it does not end
   the job. Events on slots the print is not using stay silent.
+- **A failed load is retried.** openACE pulls the filament back and tries again, 5 attempts by
+  default (`load_attempts`). Only then does it pause, and `RESUME` starts the attempts again.
+- **A stall gets a second push.** When the feed stops short of the head, openACE backs the filament
+  off 50 mm and pushes again before it counts the attempt as failed.
+- **Alternate feed positions on the ZR-Ultra.** When a load fails at the head, the next attempt moves
+  the head to another position round the outside of the bed, in case the angle of the feed tube was
+  the problem, and returns it to the purge position before purging.
+- **Runout handling.** When a spool runs out, the print keeps going on the filament left in the tube.
+  When the tail reaches the head, openACE purges it and then does one of three things: loads the new
+  spool if the slot has already been refilled, switches to another slot feeding the same head (on
+  the same ACE or a different one) that holds the same maker, material and colour, or stays paused until you replace the spool and `RESUME`.
+- **Drying by material.** `OPENACE_DRY` starts a unit's dryer. The filament in the unit sets the
+  temperature limit (the lowest-temperature material present wins), and the temperature is lowered
+  while a print is feeding from that unit. Started from the touchscreen and held at temperature on a
+  ZR-Ultra; the lowered temperature during a print has not yet been checked on hardware.
+- **New units are detected.** openACE lists attached USB devices every 10 seconds, so a newly
+  plugged-in ACE appears as a candidate by itself. You still register it with `OPENACE_UNIT_ADD`.
+- **Tool numbers are managed for you.** `OPENACE_ASSIGN_SLOT` says which head a slot feeds and openACE
+  picks the tool number, so a screen only deals in slots and heads. `OPENACE_MAP_TOOL` is there when
+  you want to choose the number yourself.
 
 ## What openACE does not do
 
-None of this exists yet. It is tracked, not forgotten: see the [roadmap](docs/roadmap.md) for why
-each one is out, and what would have to be decided before it could be in.
+None of this exists yet. See the [roadmap](docs/roadmap.md) for why each one is out, and what would
+have to be decided before it could be in.
 
-| Not built | What happens instead |
-|---|---|
-| Runout substitution / endless spool | A genuine runout falls through to your printer's own pause. |
-| Background swap while another head prints | Swaps happen when the printer is not printing with that head. |
-| RFID filament identity | Identity is what you tell openACE it is. |
-| Drying control, per-material tip shaping | Not addressed. |
-| A configuration screen | Everything is G-code commands. There is no panel. |
-| Snapmaker U1 | Recognised but **not drivable**; openACE refuses the target at startup. |
+- Background swap while another head prints. A swap happens when the printer is not printing with
+  that head.
+- RFID filament identity. Identity is what you tell openACE it is.
+- Per-material tip shaping.
+- A panel of its own. openACE is driven by G-code commands. It publishes status objects for a
+  touchscreen client ([the contract](docs/contracts/wmplus-status-v1/README.md)), but the screen
+  itself is not part of this repository.
+- Unloading hand-fed filament. A person pulls it out and reports it with `OPENACE_UNLOADED_DIRECT`.
+- Snapmaker U1. It is recognised but not drivable; openACE refuses the target at startup.
 
 ## Supported printers
 
-| Printer | Status |
-|---|---|
-| Wondermaker ZR-Ultra | Supported, verified on hardware |
-| Snapmaker U1 | **Unsupported.** The recognition layer is real and was probed on hardware, but the motion layer does not exist. |
+- Wondermaker ZR-Ultra: supported, verified on hardware.
+- Snapmaker U1: **unsupported.** The recognition layer is real and was probed on hardware, but the
+  motion layer does not exist.
 
 Adding a printer means writing a target: an adapter, a printer class and a config template. Nothing
 printer-specific lives in the core. See [adding a printer](docs/adding-a-printer.md).
@@ -81,10 +101,17 @@ To remove it:
 
 ## First swap
 
-After restarting Klipper, define your tools, say what is in them, and then swap. A tool is a source
-plus a head: defining one is how openACE learns which head an ACE slot reaches.
+After restarting Klipper, register your ACE, define your tools, say what is in them, and then swap.
+The installed config has no ACE sections: units are registered by command and saved in openACE's own
+state. A tool is a source plus a head: defining one is how openACE learns which head an ACE slot
+reaches.
+
+Command arguments are 0-based: `SLOT=0` is the first slot and `h0` is the first head. Messages meant
+for a person count from 1 ("Slot 1", "Head 1").
 
 ```gcode
+OPENACE_UNIT_SCAN                                    ; list attached ACE units and their USB serials
+OPENACE_UNIT_ADD UNIT=ace0 GENERATION=ace2 USB_SERIAL=<serial from the scan>
 OPENACE_MAP_TOOL TOOL=0 HEAD=h0 UNIT=ace0 SLOT=0     ; tool 0: ACE slot 0 into head h0
 OPENACE_MAP_TOOL TOOL=1 HEAD=h0 UNIT=ace0 SLOT=1     ; tool 1: slot 1 into the same head, via the hub
 OPENACE_MAP_TOOL TOOL=4 HEAD=h3                      ; tool 4: head h3, loaded by hand
@@ -93,18 +120,22 @@ OPENACE_STATUS                                 ; check it reads back as you mean
 T0                                             ; load it
 ```
 
+If you do not care which tool number a slot gets, `OPENACE_ASSIGN_SLOT UNIT=ace0 SLOT=0 HEAD=h0` does
+the same job as the first `OPENACE_MAP_TOOL` line and picks the number for you.
+
 `OPENACE_STATUS` is the command to reach for whenever something is not behaving: it reports what
 openACE believes about every head, slot and unit, and why.
 
 ## Documentation
 
-- [Documentation index](docs/README.md) — what is here, and who each part is for.
-- [Command reference](docs/commands.md) — every command, and the status object a macro can read.
-- [Roadmap and known limitations](docs/roadmap.md) — what is deliberately not built.
-- [Adding a printer](docs/adding-a-printer.md) — how to write a target for another machine.
-- [docs/research/](docs/research/) — hardware and protocol investigation notes.
-- [docs/testing/](docs/testing/) — acceptance runs on real hardware.
-- [docs/superpowers/](docs/superpowers/) — development history. Archive, not instructions.
+- [Documentation index](docs/README.md): what is here, and who each part is for.
+- [Command reference](docs/commands.md): every command, and the status object a macro can read.
+- [Roadmap and known limitations](docs/roadmap.md): what is not built, and what has been built since.
+- [Screen status contract](docs/contracts/wmplus-status-v1/README.md): the status objects a touchscreen client reads.
+- [Adding a printer](docs/adding-a-printer.md): how to write a target for another machine.
+- [docs/research/](docs/research/): hardware and protocol investigation notes.
+- [docs/testing/](docs/testing/): acceptance runs on real hardware.
+- [docs/superpowers/](docs/superpowers/): development history. Archive, not instructions.
 
 ## Running the tests
 

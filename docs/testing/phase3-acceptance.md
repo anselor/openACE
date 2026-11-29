@@ -1100,7 +1100,7 @@ These software changes have not yet been qualified on hardware.
 
 ### Standalone supervised ACE retract — hardware recheck pending
 
-`OPENACE_ACE_RETRACT UNIT=ace0 SLOT=3 MM=50 CONFIRM=1` retracts only the named
+`OPENACE_UNIT_RETRACT UNIT=ace0 SLOT=3 MM=50 CONFIRM=1` retracts only the named
 ACE slot. MM is an integer in 1..200; CONFIRM=1 and motion_enabled are required.
 It refuses an active print, operation/trial, unresolved stop, occupied unit/slot
 reservation, non-idle slot or missing telemetry. The head inlet may be present,

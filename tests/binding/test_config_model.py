@@ -82,14 +82,18 @@ def test_capture_options_are_whole_millimetres():
     assert isinstance(parsed[0].capture_mm, int) and isinstance(parsed[0].capture_step_mm, int)
 
 
-def test_buffer_mode_is_explicit_and_only_for_ace2():
+def test_buffer_mode_is_the_default_for_both_generations_and_can_be_turned_off():
+    """Owner, 2026-11-28: an ACE 1 runs feed assist while printing too (stock firmware and nearly
+    every other ACE 1 driver do). An explicit value still wins."""
     main, heads, units = base()
-    units['ace0']['assist_mode'] = 'buffer'
+    units['ace0'].pop('assist_mode', None)
+    for generation in ('ace2', 'ace'):
+        units['ace0']['generation'] = generation
+        cfg, _, parsed = parse_config(main, heads, units)
+        assert parsed[0].assist_mode == 'buffer'
+    units['ace0']['assist_mode'] = 'disabled'
     cfg, _, parsed = parse_config(main, heads, units)
-    assert parsed[0].assist_mode == 'buffer'
-    units['ace0']['generation'] = 'ace'
-    with pytest.raises(ConfigError, match='buffer'):
-        parse_config(main, heads, units)
+    assert parsed[0].assist_mode == 'disabled'
 
 
 @pytest.mark.parametrize('value', ['nan', 'inf', '-inf', '-1'])

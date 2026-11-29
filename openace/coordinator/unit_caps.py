@@ -34,3 +34,13 @@ def default_speed(unit):
 
 def accepts_speed(unit) -> bool:
     return unit.capabilities().speeds is not None
+
+
+def holds_filament_when_idle(unit) -> bool:
+    """An idle unit grips its filament, so nothing else can push or pull it through the unit.
+
+    The same physical fact as `assist_required_while_loading`, asked from the other side: an ACE 2
+    clamps whenever it is neither feeding nor assisting, an ACE 1 lets go by itself (three other
+    projects' drivers agree; docs/research/ace-v1-external-sources.md). Not measured by us on an ACE 1.
+    """
+    return bool(unit.capabilities().assist.required_while_loading)

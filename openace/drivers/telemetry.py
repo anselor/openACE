@@ -1,5 +1,6 @@
 """Read-only, per-move ACE2 observations; never motion or hub-clearance evidence."""
 import copy
+import logging
 import math
 
 from ..transport.session import ERR_TIMEOUT
@@ -257,6 +258,11 @@ class TelemetryMixin:
         limit = ((record["read_requested_at"] - record["start_written_at"]) * 100 + 50 if assist
                  else requested * 2 + 50)
         if abs(dec) > limit or abs(motor) > limit or abs(steps) > limit * STEPS_PER_MM + 6:
+            # Say what was read: live 2026-11-28 this ended a load attempt after a stall and the log
+            # held nothing to judge it by.
+            logging.info("openace: telemetry outside the plausible envelope: decoder %s motor %s steps %s "
+                         "limit %.0f assist=%s rollback=%s requested=%s", dec, motor, steps, limit, assist,
+                         rollback, requested)
             return "telemetry outside plausible motion envelope"
         # ACE 2 (V1.1.31) reports motor length and steps as magnitudes in both directions and signs
         # only the decoder (requested 5: motor 4, steps 51, decoder -3).

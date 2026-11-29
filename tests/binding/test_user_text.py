@@ -22,3 +22,52 @@ def test_command_arguments_and_plain_words_are_left_alone():
     assert t("run OPENACE_RECOVER HEAD=h1 UNIT=ace0 SLOT=1 CONFIRM=1") == "run OPENACE_RECOVER HEAD=h1 UNIT=ace0 SLOT=1 CONFIRM=1"
     assert t("Slot 2 (ELEGOO PLA Teal) ran out.") == "Slot 2 (ELEGOO PLA Teal) ran out."
     assert t("") == "" and t(None) == ""
+
+
+def test_the_screen_status_uses_the_callers_interval_and_rebuilds_at_once_when_invalidated():
+    """Compute audit 2026-11-28: idle rebuilds at 1 s, active at 0.25 s; an explicit change is immediate."""
+    from openace.binding.ui_status import UiPublication
+    now, built = [0.0], []
+    pub = UiPublication(lambda: (built.append(1), {"n": len(built)})[1], lambda: now[0])
+    wait = [1.0]
+    pub.interval = lambda: wait[0]
+    assert pub.get_status()["n"] == 1
+    now[0] = 0.5
+    assert pub.get_status()["n"] == 1 and len(built) == 1      # idle: not rebuilt inside a second
+    wait[0] = 0.25
+    assert pub.get_status()["n"] == 2                          # active: rebuilt
+    wait[0] = 1.0
+    now[0] = 0.6
+    pub.invalidate()
+    assert pub.get_status()["n"] == 3                          # a change is never held back
+
+
+def test_a_dropped_link_is_a_resumable_notice_that_says_what_to_do():
+    """Owner, 2026-11-28, unplug test: openACE said "cannot stop the feed assist ... unplug it now"
+    about a unit that had just been unplugged, marked the pause as not resumable, and kept saying it
+    after the unit was back."""
+    from tests.emulator.unit_sim import UnitSim  # noqa: F401  (import check only)
+    from openace.coordinator.assist import BufferAssistMixin
+    from openace.coordinator.assist_state import ASSIST_UNCERTAIN
+
+    class Unit:
+        connected = False
+        def snapshot(self):
+            return type("S", (), {"connected": self.connected})()
+        def stop_obligations(self):
+            return []
+
+    class Owner:
+        unit, slot, head, state, reason = "ace0", 1, "h1", ASSIST_UNCERTAIN, "assist connection lost; stop unconfirmed"
+
+    class Host(BufferAssistMixin):
+        pass
+    host = Host.__new__(Host)
+    unit = Unit()
+    host.units, host.buffer_owners, host.topology = {"ace0": unit}, {"h1": Owner()}, None
+    alert = host.assist_alerts()[0]
+    assert alert["kind"] == "link_lost" and alert["resume"] is True and alert["severity"] == "warning"
+    assert "disconnected" in alert["message"] and "USB" in alert["message"] and "Resume" in alert["message"]
+    assert "unplug" not in alert["message"] and "OPENACE_RECOVER" not in alert["message"]
+    unit.connected = True
+    assert host.assist_alerts()[0]["message"] == "The ACE reconnected. Press Resume to continue."

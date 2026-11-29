@@ -49,7 +49,7 @@ def test_it_needs_a_tool_that_loads_the_head_by_hand(tmp_path):
     load to belong to, so the command says how to define one rather than inventing it."""
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
-    with pytest.raises(FakeCommandError, match="no tool loads h1 by hand"):
+    with pytest.raises(FakeCommandError, match="no tool loads Head 2 by hand"):
         gcode.run("OPENACE_LOAD_DIRECT HEAD=%s TEMP=215" % DIRECT)
     hand_tool(gcode)
     gcode.run("OPENACE_LOAD_DIRECT HEAD=%s TEMP=215" % DIRECT)       # now it has one
@@ -93,7 +93,7 @@ def test_it_needs_a_temperature_from_somewhere(tmp_path):
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
     hand_tool(gcode)
-    with pytest.raises(FakeCommandError, match="no temperature for head"):
+    with pytest.raises(FakeCommandError, match="no temperature for Head 2"):
         gcode.run("OPENACE_LOAD_DIRECT HEAD=%s" % DIRECT)
 
 

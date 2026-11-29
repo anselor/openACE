@@ -182,3 +182,47 @@ def test_a_precheck_pause_in_a_new_job_is_keyed_on_the_new_job(rig):
     c._pause(1, None, 'preflight', 'unassigned')
     assert c.paused['job'] == 42
     assert c.resume() == 1
+
+
+def _count_tip_shaping(rig):
+    printer, shapes = rig['printer'], []
+    original = printer.unload_prep
+    printer.unload_prep = lambda head, material, op_id: (shapes.append(head), original(head, material, op_id))[1]
+    return shapes
+
+
+def test_an_unload_interrupted_after_tip_shaping_remembers_that_the_tip_is_shaped(rig):
+    from openace.coordinator import unload as U
+    c = loaded(rig)
+    c.config.path_clear_mm['ace0:0'] = 125
+    shapes = _count_tip_shaping(rig)
+    c._clearance_retract = lambda recipe, op: U.UnloadFailure({U.C.INSPECT}, 'link dropped during the pull')
+    out = c.unload_head('h0')
+    assert not out.ok and shapes == ['h0']
+    old, target = c._tip_shaped['h0']
+    assert (old.unit, old.slot) == ('ace0', 0) and target > 0
+
+
+def test_a_retried_unload_after_an_interruption_does_not_shape_the_tip_again(rig):
+    """Owner on hardware, 2026-11-28: after the ACE dropped mid-unload and Resume was pressed, the
+    unload started over and the tip-shaping recipe pushed the already-shaped filament forward into the
+    hot end. A later attempt on the same filament picks up where the first stopped: the pull only."""
+    c = loaded(rig)
+    c.config.path_clear_mm['ace0:0'] = 125
+    old = rig['loaded'].get('h0').destination
+    c._tip_shaped = {'h0': (old, 210.0)}                      # what the interrupted attempt left
+    shapes = _count_tip_shaping(rig)
+    out = c.unload_head('h0')
+    assert shapes == [], 'the tip was shaped a second time'
+    assert out.ok, out
+    assert 'h0' not in c._tip_shaped                          # forgotten once the filament is out
+    assert rig['loaded'].get('h0').state == 'empty'
+
+
+def test_a_shaped_tip_remembered_for_another_filament_is_ignored(rig):
+    from openace.model.topology import Destination
+    c = loaded(rig)
+    c.config.path_clear_mm['ace0:0'] = 125
+    c._tip_shaped = {'h0': (Destination('h0', 'ace0', 1), 210.0)}
+    shapes = _count_tip_shaping(rig)
+    assert c.unload_head('h0').ok and shapes == ['h0']         # a different filament: shaped as usual

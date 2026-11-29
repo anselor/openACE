@@ -408,7 +408,7 @@ def test_failed_resume_metadata_restore_survives_motion_recovery(rig, tmp_path, 
     assert "resume_state_error" in r.obj.get_status(0)["recovery"]
 
 
-def test_opaque_partial_vendor_handoff_is_not_extruded_again_after_recover(rig, tmp_path):
+def test_an_interrupted_vendor_handoff_can_be_resumed_again(rig, tmp_path):
     r, pr, events = paused_job(rig, tmp_path)
     extruded = []
     def vendor(gcmd):
@@ -416,9 +416,12 @@ def test_opaque_partial_vendor_handoff_is_not_extruded_again_after_recover(rig, 
         pr.cmd_RESUME(gcmd)
         raise RuntimeError("interrupted after extrusion")
     gcmd = r.printer.lookup_object("gcode").create_gcode_command("RESUME", "RESUME", {})
+    # Refusal audit 2026-11-28 (nothing may kill a print): each RESUME runs the printer's resume
+    # again. The cost of an interrupted one is a second priming blob; the old rule refused every
+    # later RESUME with "restart the job".
     for _ in range(3):
         r.obj.resume_transaction.run(gcmd, vendor)
-    assert extruded == [10]
+    assert extruded == [10, 10, 10]
     assert pr.is_paused
     assert r.obj.resume_transaction.pending is not None
     assert r.obj.get_status(0)["recovery"]["handoff"]["restartable"] is False
@@ -652,7 +655,7 @@ def test_vendor_wait_fault_is_contained_but_coincident_klipper_error_propagates(
 
 
 @pytest.mark.parametrize("command", ["M104", "M109"])
-def test_file_heater_unassigned_frozen_tool_pauses_without_inventing_a_route(rig, tmp_path, command):
+def test_file_heater_for_an_unassigned_tool_is_skipped_without_inventing_a_route(rig, tmp_path, command):
     from tests.klipper.test_start_boundary import START_LINE
     r = rig()
     r.setup_map()
@@ -670,26 +673,14 @@ def test_file_heater_unassigned_frozen_tool_pauses_without_inventing_a_route(rig
     assert not pr.is_paused
     sd = r.printer.lookup_object("virtual_sdcard")
     sd.run_sd_line(gcode, command + " S220 T7")
-    assert pr.is_paused
-    assert r.printer.lookup_object("print_stats").get_status(0)["state"] == "paused"
-    replay = r.obj._interrupted_start
-    assert replay["macro"] == command and replay["raw"] == "S220 T7"
-    from openace.interfaces.faults import RETRY_NEVER
+    # Refusal audit 2026-11-28 (nothing may kill a print): a preheat the print cannot route is skipped
+    # and said. It used to pause the print with a fault marked "never retry", and every RESUME
+    # answered "cancel the print". No route is invented and nothing is heated.
+    assert not pr.is_paused and r.obj.resume_transaction.pending is None
+    assert r.obj._interrupted_start is None
+    assert any("skipped %s for T7" % command in m for m in gcode.responses)
     from openace.model.maps import resolve
-    assert replay["retry"] == RETRY_NEVER
-    assert r.obj.resume_transaction.pending.required_tool == 0
-    r.run("RESUME")  # no correction yet: no vendor continuation
-    assert "vendor_resume" not in events
-    with pytest.raises(FakeCommandError, match="job"):
-        r.run("OPENACE_MAP_TOOL TOOL=7 HEAD=h0 UNIT=ace0 SLOT=0")
-    assert r.obj.store.default_map.get(7) is None
     assert resolve(7, r.obj._job_map, r.obj.store.default_map) is None
-    r.run("RESUME")
-    assert "vendor_resume" not in events
-    assert pr.is_paused
-    assert r.obj.resume_transaction.pending is not None
-    assert r.obj.resume_transaction.pending.required_tool == 0
-    assert "tool map is frozen" in replay["reason"]
 
 
 def test_deferred_filament_pause_does_not_pause_a_replacement_job(rig, tmp_path):
@@ -1224,7 +1215,7 @@ def test_a_printer_command_error_outside_a_print_is_raised_unchanged(rig):
     assert raised.value is error and r.obj.operation is None
 
 
-def test_internal_selection_error_gets_only_one_automatic_reattempt_after_recovery(rig, tmp_path):
+def test_internal_selection_error_can_be_resumed_again_and_pauses_again(rig, tmp_path):
     r, pr, events = paused_job(rig, tmp_path)
     pr.is_paused = pr.pause_command_sent = pr.suspended = False
     r.printer.lookup_object("print_stats").note_start()
@@ -1239,8 +1230,10 @@ def test_internal_selection_error_gets_only_one_automatic_reattempt_after_recove
     assert calls == [0] and pr.is_paused
     r.run("RESUME")
     assert calls == [0, 0] and pr.is_paused
+    # Refusal audit 2026-11-28: a second RESUME tries again and pauses again; nothing ever tells the
+    # operator the print can only be saved by repairing the implementation.
     r.run("RESUME")
-    assert calls == [0, 0], "a second automatic retry repeated the same internal failure"
+    assert calls == [0, 0, 0] and pr.is_paused
     assert events.count("vendor_resume") == 0
     assert "INTERNAL_ERROR_HOLD" in r.obj.get_status(0)["recovery"]["blocking_flags"]
 

@@ -190,3 +190,22 @@ def test_a_pull_back_is_allowed_at_an_alternate_feed_position(rig):
     assert "purge position" in str(coordinator._adaptive_guard(destination, trial.op, frozen, require_park=True))
     coordinator._feed_at = {"h0": 1}
     assert not coordinator._adaptive_guard(destination, trial.op, frozen, require_park=True)
+
+
+def test_travel_watched_during_a_slice_is_used_when_the_stop_time_count_restarted(rig):
+    """Live 2026-11-28: the ACE restarted its counter during a 30 s feed, the stop-time count said
+    5 mm for about 1.4 m, and the next pull-back and arrival sums were built on it."""
+    coordinator, _printer, unit = assist_ready(rig)
+    destination = Destination("h0", "ace0", 1)
+    trial = coordinator.current_trial()
+    coordinator.config.feed_stall_s = 30.0
+    readings = iter([100.0, 400.0, 800.0, 1200.0, 3.0, 5.0] + [5.0] * 1000)   # climbs, restarts, ends at 5
+    type(unit).progress_reading = property(lambda self: next(readings))
+    try:
+        result = coordinator._adaptive_assist_probe(
+            destination, trial.op, 0, time_s=6,
+            frozen=coordinator._adaptive_freeze(destination), require_park=False)
+    finally:
+        del type(unit).progress_reading
+    assert result["reason"] == ""
+    assert result["travel_mm"] >= 1100 and result["stop_travel_mm"] == 10.0   # the sim's stop-time count

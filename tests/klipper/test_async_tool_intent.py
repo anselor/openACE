@@ -180,3 +180,42 @@ def test_start_default_is_established_by_completion_not_previous_tool(
     assert host._current_tool == 0
     sd.run_sd_line(gcode, 'G1 X7 Y8')
     assert r.printer.lookup_object('gcode_move').gcode_position[:2] == [7., 8.]
+
+
+def test_a_stopped_file_selection_owns_the_tool_resume_must_establish(rig, tmp_path, monkeypatch):
+    """Hardware, 2026-11-28: a stop landing in the tip shaping of a change to T2 made an asynchronous
+    pause record first, holding the tool still printing (T1); the change's own pause did not replace
+    it, and Resume re-selected T1: the print would have carried on in the wrong filament."""
+    r = rig(); r.setup_map(); pr, events, path = vendor_printer(r, tmp_path)
+    r.run('SDCARD_PRINT_FILE FILENAME="%s"' % path)
+    host = r.obj; host._current_tool = 0
+
+    def select(tool, d):
+        assert tool == 1
+        host._assist_fault('rollback assist stopped')            # the early, asynchronous record
+        assert host.resume_transaction.pending.required_tool == 0
+        return SimpleNamespace(ok=False, stage='unload', reason='stopped part-way')
+    monkeypatch.setattr(host.routing, 'select', select)
+    r.printer.lookup_object('virtual_sdcard').run_sd_line(r.printer.lookup_object('gcode'), 'T1')
+    record = host.resume_transaction.pending
+    assert pr.is_paused
+    assert record.required_tool == 1 and record.last_good_tool == 0
+
+
+def test_a_tool_typed_while_paused_does_not_change_what_resume_establishes(rig, tmp_path, monkeypatch):
+    """Independent review of 2ca40c6: every T command passed stream=True, so a T<n> sent by a person
+    or a screen button while the print was paused, and failing, replaced the tool Resume must
+    establish."""
+    r = rig(); r.setup_map(); pr, events, path = vendor_printer(r, tmp_path)
+    r.run('SDCARD_PRINT_FILE FILENAME="%s"' % path)
+    host = r.obj; host._current_tool = 0
+    host.pause_print(SimpleNamespace(respond_info=lambda *a, **k: None, respond_raw=lambda *a, **k: None,
+                                     error=RuntimeError, get_command_parameters=lambda: {}), "test")
+    assert host.resume_transaction.pending.required_tool == 0
+    monkeypatch.setattr(host.routing, 'select',
+                        lambda tool, d: SimpleNamespace(ok=False, stage='feed', reason='typed and failed'))
+    try:
+        r.run('T1')                                            # typed at the console, not from the file
+    except Exception:
+        pass
+    assert host.resume_transaction.pending.required_tool == 0

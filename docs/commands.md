@@ -1,9 +1,18 @@
-# openACE command audit (2026-09-22)
+# openACE command reference
 
 What openACE registers on the printer, what each command is for, whether it overlaps a standard
-command, and whether a slicer (OrcaSlicer) ever needs to emit it. Rebuilt from `klipper/extras/openace.py`
-after the 2026-09-20 command batch (facades for Fluidd/Mainsail; vendor filament macros routed; PREHEAT,
-OPENACE_RESUME and OPENACE_LEARNED_PATHS removed).
+command, and whether a slicer (OrcaSlicer) ever needs to emit it. The source is the `_register(...)`
+calls in `klipper/extras/openace.py`; this page was last checked against them on 2026-11-28.
+
+Every public command also appears as a macro button in Fluidd and Mainsail. Names that start with an
+underscore are internal and get no button.
+
+Numbering: command arguments are the real 0-based values (`SLOT=0` is the first slot, `TOOL=0` is
+`T0`, `h0` is the first head). Messages openACE prints for a person count from 1 ("Slot 1", "Head 1").
+
+A screen client reads four separate status objects (`openace_ui`, `openace_progress`, `openace_dryer`,
+`openace_editor`). Those are specified in
+[contracts/wmplus-status-v1/README.md](contracts/wmplus-status-v1/README.md), not here.
 
 Legend for "Slicer": **yes** = emitted by the slicer or its start G-code; **reads** = the slicer reads the
 data openACE publishes, no command; **no** = operator, front-end or recovery use only.
@@ -12,11 +21,12 @@ data openACE publishes, no command; **no** = operator, front-end or recovery use
 
 | Command | Purpose | Standard overlap | Slicer |
 |---|---|---|---|
-| `T<n>` (T0..T31) | Select virtual tool n: head change + filament change as needed. openACE owns these when `own_tool_commands` allows; the vendor's handlers are preserved as `_OPENACE_VENDOR_T<n>`. | The standard tool command. | **yes** (every tool change) |
+| `T<n>` (T0..T31) | Select virtual tool n: head change + filament change as needed. openACE owns these when `own_tool_commands` allows; the vendor's handlers are preserved as `_OPENACE_VENDOR_T<n>` (registered at startup for each head the vendor had a handler for). | The standard tool command. | **yes** (every tool change) |
 | `SDCARD_PRINT_FILE ... OPENACE_MAP="[[s,v],...]"` | The ONLY per-print routing map (spec section 3, decision 2026-09-13): pairs of sliced tool s to openACE virtual tool v, validated and frozen at start. A parameter of the print-start command, so it comes from whatever starts the print (front end, screen client, slicer's Moonraker call), never from inside the file. Nobody sends it on the ZR-Ultra today. | none | **yes, by the print starter** (not the G-code) |
 | Vendor start macro (`START_PRINT` on the ZR-Ultra; adapter-declared `VENDOR_START_MACROS`) | Wrapped as a BOUNDARY: a selection refused inside it unwinds the rest of the macro (no heating/purge on a wrong or cold head), pauses the print (native pause first, then the vendor PAUSE) and records the macro's own arguments; `RESUME` re-runs the macro whole (`START_MACRO_RESTARTABLE`), refreshes the pause states at the position it finished in, then runs the vendor RESUME. A repeat failure stays paused. Cleared with the job. | Vendor macro, wrapped not replaced. | no |
 | Job-submission preflight | On `SDCARD_PRINT_FILE` (and again at `M24`): every tool the job can reach (the OPENACE_MAP pairs, the file's `INITIAL_TOOL` and `T<n>` lines in its first 1 MB, resolved through the frozen map) is checked without moving: unit connected, slot positively present, sensor and macros present, no unresolved stop, temperature known, departing-filament unload prerequisites. Any problem refuses the start in one message; the response says which tools were checked and what could not be. | none | no (automatic) |
-| `PAUSE` / `RESUME` / `CANCEL_PRINT` | Standard; openACE wraps RESUME (reconnect, recover, re-select, then vendor RESUME) and CANCEL_PRINT (drop job). | Standard commands, wrapped not replaced. | no (standard flow) |
+| `PAUSE` / `RESUME` / `CANCEL_PRINT` | Standard; openACE wraps RESUME (reconnect, recover, re-select, then vendor RESUME) and CANCEL_PRINT (drop job). After a load that failed every attempt, RESUME starts the attempts again. | Standard commands, wrapped not replaced. | no (standard flow) |
+| Spool runout | Automatic. When the ACE slot feeding the printing head runs out, the print carries on with what is left in the tube. When the tail reaches the head and the printer pauses, openACE purges `runout_purge_mm` (default 100 mm) to clear it. Then one of three things happens: the same slot already holds a new spool, so it is loaded and the print continues; or another slot feeding the same head holds the same maker, material and colour, so the print continues on that slot; or the print stays paused until you replace the spool and `RESUME`. | The printer's own runout pause, extended. | no (automatic) |
 | `M104` / `M109 T<n>` | Standard heating; openACE routes a T argument through the tool map to the physical heater. | Standard commands, routed. | **yes** (standard, no openACE-specific form) |
 | Published `lane_data` (Moonraker database) | One row per assigned tool, key `openace_tool_<n>`. AFC keys exactly as AFC writes them: `lane` (string index), `extruder_index` (int), `material`, `color` (#RRGGBB), `bed_temp`, `nozzle_temp`, `spool_id`, `weight`. openACE adds: `unit` (unit id, the key to group lanes by; null for a hand-fed tool), `unit_name` (display label only, never a key), `slot` (null for a hand-fed tool), `name` (display name, `<maker> <line> <material> <colour>` when those parts are set), `loaded` (a verified load of this source only). `lane` is the tool number (a row is a tool), so there is no `map`. Head ids, sensors, load evidence and blocking are in `printer.openace`; find a lane's head there by `extruder_index`. Republished on config edits, load-record changes and slot events. | AFC's publication. | **reads** (filament sync and unit grouping) |
 | `SET_COLOR LANE=<key> COLOR=RRGGBB`, `SET_MATERIAL LANE=<key> MATERIAL=<name>` | AFC's lane-keyed filament commands as openACE's interop surface: `<key>` is the published `openace_tool_<n>` (also `T<n>` or `<n>`), resolved through the DEFAULT map; only the named field changes, every other identity field is kept; a fresh slot gets nozzle_temp 0 (unknown) with a note, never an invented temperature; AFC's DENSITY/DIAMETER/EMPTY_SPOOL_WEIGHT are accepted and ignored. Declined (and listed in status, no facade) when a real AFC object exists or another handler holds the name. | AFC's commands. | **yes** (Orca's AFC renderer pushes filament edits with these; no Orca change needed) |
@@ -34,8 +44,8 @@ the frozen job, live device state) is read here, and can be subscribed to with `
 |---|---|---|
 | `api_version`, `software_version` | int, str | Contract version (bump = shape change) and openACE version. |
 | `config_revision`, `state_revision` | int | Bumped on every persisted configuration edit / every runtime state change; poll or subscribe on these. |
-| `units` | list of `{id, name, generation, binding, slots}` | Every configured ACE: `id` (e.g. `ace0`), display `name` (OPENACE_RENAME_UNIT), `generation` (`ace` / `ace2`), `binding` (`usb_serial:...` or `usb_path:...`), `slots` (count). |
-| `heads` | list of `{id, extruder, extruder_index, feed, toolhead_sensor, hand_loaded, sensor, contents}` | Every head. `feed` is `ace` when some tool routes an ACE slot to the head and `direct` otherwise; it follows the tool map and changes without a restart. `extruder_index` is the physical index a T command names. `sensor` is the head's presence sensor read now (`true` filament, `false` none, `null` no presence sensor or unreadable). `contents` is one word for a screen: `ace` or `hand_loaded` (recorded load), `empty` (recorded), `present_unknown_source` (no record, but the sensor sees filament), `empty_unrecorded` (no record, sensor sees none), or `unknown`. A few seconds after start, openACE records any head with no record and a clear sensor as empty; a head whose sensor sees filament stays unrecorded, since a sensor shows that filament is there but not which spool it came from. A head left unknown on purpose (an interrupted change, or `OPENACE_RECOVER FORGET=1`) is never settled this way; only `OPENACE_RECOVER` resolves it. State saved before 2026-09-24 recorded every head, so any head saved as unknown then is treated as unknown on purpose until `OPENACE_RECOVER HEAD=<h>` resolves it. |
+| `units` | list of `{id, name, label, generation, binding, slots}` | Every configured ACE: `id` (e.g. `ace0`), display `name` (OPENACE_RENAME_UNIT), `label` (its display letter, e.g. `A`; see "Unit letters and slot labels"), `generation` (`ace` / `ace2`), `binding` (`usb_serial:...` or `usb_path:...`), `slots` (count). |
+| `heads` | list of `{id, extruder, extruder_index, feed, toolhead_sensor, hand_loaded, sensor, contents}` | Every head. `feed` is `unit` when some tool routes an ACE slot to the head and `direct` otherwise; it follows the tool map and changes without a restart. `extruder_index` is the physical index a T command names. `sensor` is the head's presence sensor read now (`true` filament, `false` none, `null` no presence sensor or unreadable). `contents` is one word for a screen: `ace` or `hand_loaded` (recorded load), `empty` (recorded), `present_unknown_source` (no record, but the sensor sees filament), `empty_unrecorded` (no record, sensor sees none), or `unknown`. A few seconds after start, openACE records any head with no record and a clear sensor as empty; a head whose sensor sees filament stays unrecorded, since a sensor shows that filament is there but not which spool it came from. A head left unknown on purpose (an interrupted change, or `OPENACE_RECOVER FORGET=1`) is never settled this way; only `OPENACE_RECOVER` resolves it. State saved before 2026-09-24 recorded every head, so any head saved as unknown then is treated as unknown on purpose until `OPENACE_RECOVER HEAD=<h>` resolves it. |
 | `destinations` | list of `{head, unit, slot}` | Every distinct source + head some tool uses; `unit`/`slot` are null for a hand-fed head. Derived from the tools, not configured separately: this is the set of routes. |
 | `unrouted_slots` | list of `{unit, slot, present, name, material}` | Every ACE slot no tool uses. Since a tool IS the route, openACE does not know which head such a slot reaches, so it is listed here as inventory outside routing rather than disappearing. `present` is what the unit reports (null when disconnected). A configuration screen can offer these for assignment. |
 | `blocked_tools` | map tool → reason | ACE tools that can't be selected right now because their head holds filament that was loaded by hand. openACE can't take hand-loaded filament out, so the head is out of swaps until someone pulls the filament out and runs `OPENACE_RECOVER HEAD=<h>`, which marks the head empty once its sensor agrees (a head with no sensor: `OPENACE_RECOVER HEAD=<h> EMPTY=1`). Uses the running job's map during a print. |
@@ -51,7 +61,30 @@ the frozen job, live device state) is read here, and can be subscribed to with `
 | `inventory_publication`, `persistence`, `heater_routing`, `last_error`, `declined_commands` | str / dict | Health: whether `lane_data` is current, whether the state file is writable, whether M104/M109 routing is verified, the last error, and interop commands another add-on owns. |
 
 Not part of the contract (may change): `capabilities`, `layout`, `ownership_*`, `vendor_handlers`,
-`pending_temps`, `expectations_declared`, `qualification`, `adaptive_swap`.
+`pending_temps`, `expectations_declared`, `qualification`, `adaptive_swap`, `load_verify`,
+`path_clear_mm`, `unload_modes`, `unit_settings`, `source_settings`, `unit_discovery`, `unload`,
+`edge_feed`, `assist`, `recovery`.
+
+## Unit letters and slot labels
+
+People read letters, not `ace0`. Every registered unit has a display letter (`A`, `B`, ...): it takes
+the lowest free letter when it is registered and keeps it from then on, across reconnects, renames,
+restarts and the removal of another unit (remove A and B stays B; the next unit added takes A). The
+letter is saved with openACE's state; state saved before letters existed gets them in sorted id order
+(`ace0` is A, `ace1` is B). A slot is the letter and its 1-based number: `ace0` slot index 1 is `A2`.
+A name set with `OPENACE_RENAME_UNIT` is a description shown beside the letter ("ACE A - Garage").
+Messages and screens use these labels ("ACE A is disconnected", "Slot A2 is not feeding").
+
+Ids are unchanged everywhere they are stored or typed. In addition, every `OPENACE_` command that names
+an existing unit accepts the labels:
+
+- `UNIT=A` (any case) is the unit with that letter, the same as `UNIT=ace0`.
+- `SLOT=A2` alone is that unit and slot, the same as `UNIT=ace0 SLOT=1`. For example
+  `OPENACE_ASSIGN_SLOT SLOT=A2 HEAD=h1`. A `SLOT=A2` beside a `UNIT` that is a different unit is refused.
+- A plain `SLOT=<number>` stays 0-based, as before.
+
+`OPENACE_UNIT_ADD UNIT=<id>` is the exception: it names a unit that does not exist yet, so its `UNIT` is
+always an id. Its answer says which letter the unit got ("ACE B registered (ace1)").
 
 ## Operator commands on ACE-fed heads (screen / Fluidd buttons)
 
@@ -60,42 +93,66 @@ Not part of the contract (may change): `capabilities`, `layout`, `ownership_*`, 
 | `LOAD_FILAMENT T=<i>` | Vendor macro, routed through openACE on an ACE-fed head (TOOL= or the one tool mapping to the head's filament). | Vendor macro, taken over on ACE heads only; preserved as `_OPENACE_VENDOR_LOAD_FILAMENT`. | no |
 | `UNLOAD_FILAMENT T=<i>`, `RETRACT_FILAMENT T=<i>` | Vendor macros, routed to `OPENACE_UNLOAD` semantics on ACE-fed heads. | Vendor macros, taken over on ACE heads only. | no |
 | `EXTRUDE_FILAMENT T=<i>` | Vendor purge, run with the feed assist on and a verified load. | Vendor macro, taken over on ACE heads only. | no |
-| `OPENACE_SELECT TOOL=<n>` | What every `T<n>` calls; usable directly. | Same as T<n>. | no |
+| `OPENACE_SELECT TOOL=<n>` | What every `T<n>` calls; usable directly. A failed load is pulled back and tried again, up to `load_attempts` times (default 5), before the print pauses. | Same as T<n>. | no |
 | `OPENACE_UNLOAD HEAD=<h> [TO_UNIT=1]` | Unload a head back toward its ACE; TO_UNIT parks it at the ACE (eject). | none | no |
 | `OPENACE_SET_CLEARANCE HEAD=<h> MM=<n>` | Write a head's hub clearance by hand instead of measuring it. Normally the first adaptive load on a route measures how far the hub is and saves it; this is for when you already know the number. It is stored exactly like a measured one, against the current route, so it stops being trusted the moment the route changes. Refused on a head with no ACE slot wired to it, and during a print. | none | no |
 | `OPENACE_LOAD_DIRECT HEAD=<h> [TEMP=<c>] [PRIME=<mm>] [DONE=1]` | A head fed by a spool on top of it rather than by an ACE. Without `DONE`: select that head, park it and heat it, then say so and wait. With `DONE=1`: check its sensor if it has one, prime, record the load and return the head to standby. `TEMP` overrides the filament identity's own temperature. `PRIME` defaults to the printer's grip-to-nozzle distance (80 mm on the ZR-Ultra), sent in steps of at most 10 mm; `PRIME=0` extrudes nothing. Refused on an ACE-fed head (use `T<n>`) and while a print is running. | none | no |
 | `OPENACE_RECOVER [HEAD=<h>] [CONFIRM=1] [CLEAR_PAUSE=1] [FORGET=1] [EMPTY=1]` | Reconcile loaded state, resolve pending stops, confirm/forget a load, drop a pending swap retry. `HEAD=<h> EMPTY=1` records the head as empty on your word (for a head with no sensor, after you pull hand-loaded filament); refused if a sensor still sees filament. | none | no |
 | `OPENACE_STATUS` | Topology, maps, loaded state, learned hub clearances, route fingerprints. | none | no |
-| `OPENACE_ASSIST_OFF` | Stop persistent feed assist with a confirmed stop. | none | no |
-| `OPENACE_ACE_RETRACT UNIT= SLOT= MM= CONFIRM=1` | Maintenance: pull a slot back a bounded distance at the ACE only (e.g. seat a filament before RESUME). | none | no |
-| `OPENACE_ACE_FEED UNIT= SLOT= MM= CONFIRM=1` | Maintenance: push a slot forward a bounded distance (1..300 mm) at the ACE only, even when the slot reads empty (e.g. push the last of a spool out of the unit's gears). Nothing is measured and no record changes. | none | no |
+| `OPENACE_LOADED_DIRECT HEAD=` | Record that a hand-fed head now holds filament. Moves and heats nothing; for a caller that did the physical load itself (the screen's own load procedure). Refused when the head's sensor reads clear. |
+| `OPENACE_JOG HEAD=<h> MM=<signed> [SPEED=<mm/s>]` | A short extrude (positive) or retract (negative) on the mounted head, up to 50 mm at a time, for clearing a head by hand. Allowed when idle and while a print is paused; refused while one is running. On a head holding ACE filament the unit feeds along during an extrude (an idle ACE holds the filament, so the extruder alone cannot pull it), and a retract is limited to 10 mm; use `OPENACE_UNLOAD` to take the filament out. The E position is put back afterwards, so a paused print resumes where it stopped. Heat is yours: a cold head is refused by Klipper. | none | no |
+| `OPENACE_UNLOADED_DIRECT HEAD=<h>` | The other half of `OPENACE_LOAD_DIRECT`: tell openACE that you pulled the filament out of a hand-fed head. The head is recorded empty when its sensor reads clear, or on your word when it has no readable sensor. Refused while the sensor still reads filament, while a print is running (a paused print is allowed), and on a head that holds ACE filament (use `OPENACE_UNLOAD`). | none | no |
+| `OPENACE_ASSIST_OFF HEAD=<h>` | Stop the persistent feed assist for that head with a confirmed stop. The filament record is kept; select the head again to restore the assist. Refused during a print. | none | no |
+| `OPENACE_UNIT_RETRACT UNIT= SLOT= MM= CONFIRM=1` | Maintenance: the ACE alone pulls a slot back a bounded distance, `MM` 1..1500 (for example to seat a filament before RESUME). Takes exactly these four parameters. Refused while a print is running; allowed while it is paused. Afterwards the head's state is unknown, so check it before loading. | none | no |
+| `OPENACE_UNIT_FEED UNIT= SLOT= MM= CONFIRM=1` | Maintenance: the ACE alone pushes a slot forward a bounded distance, `MM` 1..300, even when the slot reads empty (for example to push the last of a spool out of the unit's gears, or to hear whether a feeder turns). Takes exactly these four parameters. Refused while a print is running; allowed while it is paused. Nothing is measured and no record changes. | none | no |
+| `OPENACE_FEED_INFO [UNIT=<id>]` | Read-only diagnostic: print the ACE's per-slot feed counters now. Without `UNIT` it reads the first unit. Commands no motion and gives up after 2 s. | none | no |
+| `OPENACE_CONFIRM_RESUME_REPAIR STAGE= CONFIRM=1` | Accept a RESUME stage that you repaired by hand after it ended uncertain. Only valid on the current paused print with such a stage pending. Issues no motion. | none | no |
 | `OPENACE_QUALIFY STAGE=...` | Maintenance and measurement: step-by-step supervised filament moves (clear a jam, measure a hub path, test capture/reverse). It grants nothing and gates nothing; it reports what it observed as candidate measurements for the operator to put into the config (nothing is written automatically). | none | no |
+
+## Dryer
+
+| Command | Purpose | Slicer |
+|---|---|---|
+| `OPENACE_DRY UNIT= MINUTES= [TEMP=<c> \| MATERIAL=<name>]` | Start a unit's dryer. Give `TEMP` or `MATERIAL`, not both; with neither, openACE uses the setting it recommends for what is in the unit. The filament in the unit sets the limit: the unit may not be heated above the drying temperature of the lowest-temperature material present (PLA beside PETG holds the unit at PLA's 45 C), and a slot with no material set counts as the most cautious one. A `TEMP` above the limit is refused with the slot that sets it. While a print is feeding from the unit the temperature is lowered further, and a dryer already running hotter is lowered when the print starts. When the unit's own limits are not known, `TEMP` is required. Refused when the dryer is already running or reports a fault. The spool is not rotated. | no |
+| `OPENACE_DRY_STOP UNIT=` | Stop a unit's dryer. | no |
 
 ## Configuration and topology (persisted)
 
 | Command | Purpose | Slicer |
 |---|---|---|
-| `OPENACE_ASSIGN_SLOT UNIT= SLOT= HEAD=<head>\|none` | Say which head an ACE slot feeds, without naming a tool: openACE picks the tool number (and keeps the existing one when the slot is moved). `HEAD=none` unassigns the slot. This is what a screen uses. |
+| `OPENACE_ASSIGN_SLOT UNIT= SLOT= HEAD=<head>\|none` | Say which head an ACE slot feeds, without naming a tool. openACE picks the tool number: a slot no tool uses gets the lowest free number, and a slot that already has tools keeps them, moved to the new head. `HEAD=none` unassigns the slot. `SLOT` is 0-based; `SLOT=A2` alone names unit A's second slot. This is what a screen uses, so a screen only deals in slots and heads. | no |
 | `OPENACE_MAP_TOOL TOOL= HEAD= [UNIT= SLOT=]` / `OPENACE_UNMAP_TOOL` | Define a printer tool as a source plus a head. With `UNIT` and `SLOT` the tool is fed from that ACE slot; without them it is loaded by hand. **Defining a tool IS declaring the route**: there is no separate wiring step, and which head a slot reaches is whatever its tools say. One rule is enforced: an ACE slot cannot fork, so the same slot may not appear with two different heads. Several slots may feed one head (the hub), and several tools may share one source. Re-running `MAP_TOOL` for an existing tool replaces its source in one step. | no |
-| `OPENACE_SET_FILAMENT HEAD= [UNIT= SLOT=] MATERIAL= COLOR=RRGGBB TEMP= [BED= VENDOR= LINE= COLOR_NAME= | NAME=] [SPOOL_ID=]` | The fully addressed native identity command (COLOR without `#`: Klipper treats `#` as a comment). The display name is built as `<VENDOR> <LINE> <MATERIAL> <COLOR_NAME>`, e.g. `VENDOR=Sunlu LINE=Basic COLOR_NAME=Green` gives "Sunlu Basic PLA Green"; the parts are kept separately and the name follows a later material change. `NAME=` is a free-form alternative for a spool that fits no pattern; give one or the other. Front ends that know openACE topology use it; Orca uses the AFC lane commands above. | no |
-| `OPENACE_RENAME_UNIT` | Display name. | no |
-| `OPENACE_UNIT_ACCEPT` | Adopt a replacement ACE after an identity change. | no |
+| `OPENACE_SET_FILAMENT (UNIT= SLOT= \| HEAD=) MATERIAL= COLOR=RRGGBB TEMP= [BED= VENDOR= LINE= COLOR_NAME= | NAME=] [SPOOL_ID=]` | The native identity command. Name an ACE slot with `UNIT` and `SLOT` (no `HEAD` needed, whether or not a tool uses the slot yet), or a hand-fed head with `HEAD` alone. `MATERIAL` and `TEMP` are required. COLOR is given without `#`: Klipper treats `#` as a comment. The display name is built as `<VENDOR> <LINE> <MATERIAL> <COLOR_NAME>`, e.g. `VENDOR=Sunlu LINE=Basic COLOR_NAME=Green` gives "Sunlu Basic PLA Green"; the parts are kept separately and the name follows a later material change. `NAME=` is a free-form alternative for a spool that fits no pattern; give one or the other. Front ends that know openACE topology use it; Orca uses the AFC lane commands above. | no |
+| `OPENACE_RENAME_UNIT UNIT= NAME=` | A description shown beside the unit's letter ("ACE A - Garage"). It never replaces the letter. | no |
+| `OPENACE_UNIT_SCAN` | List the supported USB devices attached now, with generation, serial, path and which unit has claimed each. No port is opened. The same scan also runs by itself every 10 s, so a newly plugged-in ACE shows up as a candidate (in `printer.openace.unit_discovery` and, for a screen, `openace_ui.unclaimed_candidates`) without anyone running this. Detection is automatic; registering the unit is still `OPENACE_UNIT_ADD`. | no |
+| `OPENACE_UNIT_ADD UNIT=<id> [GENERATION=] [USB_SERIAL= \| USB_PATH=] [SLOTS=] [ASSIST_MODE=] [STOP_SURVIVES_DISCONNECT=] [FEED_SPEED=] [RETRACT_SPEED=] [MAX_FEED_MM=]` | Register a unit and activate it, for example `OPENACE_UNIT_ADD UNIT=ace0 GENERATION=ace2 USB_SERIAL=<serial from the scan>`. Give `USB_SERIAL` or `USB_PATH`, not both. Saved in openACE's state, not in a config file. Refused when the id is already registered, or when two units would select the same USB endpoint. | no |
+| `OPENACE_UNIT_ADOPT USB_SERIAL=<serial> \| USB_PATH=<path> [NAME=<text>] [SLOTS=<head>,<head>,...]` | Adopt an attached unit in one save: register it, optionally name it, and say which head each slot feeds, for example `OPENACE_UNIT_ADOPT USB_SERIAL=<serial from the scan> NAME="Dry box" SLOTS=h3,h3,none,h0`. openACE picks the unit id (the lowest free `ace<N>`), the letter, the generation (from the attached device) and the tool numbers (the lowest free ones). `SLOTS` is positional, first entry = first slot; `none` or an empty entry leaves that slot unassigned, and so does leaving entries off the end. All of it is saved together or none of it: a refusal (the serial or path already belongs to a registered unit, an unknown head, more entries than the unit has slots, a failed save) leaves nothing registered. Answers like `ACE B adopted (ace1): B1 -> Head 4, B2 -> Head 4, B3 unassigned, B4 -> Head 1`. | no |
+| `OPENACE_UNIT_SET UNIT=<id> <setting>=...` | Change saved settings of a registered unit (the same setting names as `OPENACE_UNIT_ADD`). | no |
+| `OPENACE_UNIT_REMOVE UNIT=<id> [UNMAP=1]` | Remove a unit's registration. Without `UNMAP` it is refused while any tool still maps to it. With `UNMAP=1` its slots are unassigned first, so one command removes the unit; it is refused only while a head still holds that unit's filament (unload it first), which is named in the message. If the second save fails the unit is left registered with no slots assigned, and the same command finishes the job. | no |
+| `OPENACE_SOURCE_SET UNIT= SLOT= [PATH_CLEAR_MM=] [UNLOAD_MODE=] [FEEDER_HOLD_MM=] [FEEDER_TO_INLET_MM=]` | Save a slot's unload policy and declared path geometry. | no |
+| `OPENACE_SOURCE_RESET UNIT= SLOT= FIELDS=<a,b,...>` | Drop the named saved settings of a slot (names as in `OPENACE_SOURCE_SET`, lower or upper case). Filament state is not touched. | no |
+| `OPENACE_UNIT_ACCEPT UNIT=<id>` | Adopt a replacement ACE after an identity change. Every head it feeds becomes unknown; run `OPENACE_RECOVER` before printing. Refused during a print. | no |
 | `OPENACE_RESET_STATE [FORCE=1]` | Discard an unreadable stored state. | no |
+
+The editing commands in this table also accept `EXPECT_SESSION=` and `EXPECT_REVISION=`, which a
+screen sends so that an edit prepared against old data is refused. A console can leave them out.
 
 ## Job map maintenance
 
 | Command | Purpose | Slicer |
 |---|---|---|
-| `OPENACE_JOB_MAP` | Re-establish the job map for a print openACE did not see start (after a restart or resume). | no |
+| `OPENACE_JOB_MAP MAP="[[s,v],...]"` or `OPENACE_JOB_MAP DEFAULT=1` | Establish the job map for a print openACE did not see start (after a restart or resume). Give exactly one of the two. Refused when no print is active and when the job already has a map. | no |
 | `OPENACE_JOB_CLEAR` | Drop the frozen job map (also automatic on complete / cancel / error / restart). | no |
 
-## Not registered (removed)
+## Hooks for vendor macros
 
-2026-09-20: `OPENACE_PREHEAT` (use routed `M104 T<n>`), `OPENACE_RESUME` (use `RESUME`), `OPENACE_LEARNED_PATHS`
-(folded into `OPENACE_STATUS`), `OPENACE_LOAD` (use the routed `LOAD_FILAMENT` / `OPENACE_SELECT`).
-2026-09-22: `MMU_SLICER_TOOL_MAP` (Happy Hare expectations vocabulary): nothing emitted it and no client takes
-openACE for Happy Hare; the interop surface is AFC-shaped (`lane_data`, `SET_COLOR`/`SET_MATERIAL`) plus
-`OPENACE_MAP`. The per-job expectations model stays for the purge matrix and identity checks.
+These are for a printer target's own macros, not for an operator.
+
+| Command | Purpose | Slicer |
+|---|---|---|
+| `OPENACE_CHECKPOINT` | Act now on a filament fault that arrived while a vendor macro was waiting on something openACE does not own (a temperature wait, for example). A target puts it immediately before a physical step. Does nothing when no fault is latched. | no |
+| `_OPENACE_ROLLBACK_ASSIST_ON`, `_OPENACE_ROLLBACK_ASSIST_OFF` | Called by the tip-shape macro: switch the ACE to assisted unload before the fast pulls, and end it after the last pull. | no |
+| `_OPENACE_VENDOR_T<n>`, `_OPENACE_VENDOR_<macro>` (for example `_OPENACE_VENDOR_LOAD_FILAMENT`) | The vendor handlers openACE preserved when it took over `T<n>` and the vendor filament macros. openACE calls them itself (on a hand-fed head the vendor macro runs unchanged). They exist only for the commands the printer actually had. | no |
 
 ## What a slicer has to know, in one line
 

@@ -513,3 +513,33 @@ def test_an_abort_with_nothing_in_flight_does_not_latch(rig):
     coord.operation_manager.ensure("op-9", "h0")
     coord.request_abort("a real abort")
     assert coord.operation_manager.abort_reason() == "a real abort" and coord._owns("op-9")
+
+
+def test_only_a_unit_the_swap_uses_is_named_as_the_lost_link(rig2):
+    """Review of 8ae1469: with two units, any unit being off was recorded as why the swap paused, which
+    would hold Resume back until an unrelated unit was plugged in. h0 is fed only by ace0; ace1 feeds h1."""
+    coord, units = rig2["coord"], rig2["units"]
+    units["ace1"].disconnect()
+    coord._pause(0, Destination("h0", "ace0", 0), "load", "feed stalled")
+    assert "unit_lost" not in coord.paused
+    coord.paused = None
+    coord._pause(4, Destination("h1", "ace1", 0), "load", "link lost")
+    assert coord.paused["unit_lost"] == "ace1"
+    coord.paused = None
+    # ace1 feeds h1, so it may hold the outgoing filament of a swap on h1 that loads from ace0
+    coord._pause(2, Destination("h1", "ace0", 2), "unload", "reverse failed")
+    assert coord.paused["unit_lost"] == "ace1"
+
+
+def test_a_change_the_person_stopped_is_recorded_as_stopped_not_as_what_it_was_doing(rig):
+    """Hardware, 2026-11-28: for five seconds after Stop the screen read "Head 2 could not unload the
+    filament from A2: it is still at the head". The pause record is worded as a stop from the start."""
+    coord = rig["coord"]
+    coord.operator_stop = True
+    coord._pause(1, Destination("h0", "ace0", 1), "unload", "inlet did not provide a fresh clear edge")
+    assert coord.paused["stage"] == "stopped"
+    assert coord.paused["reason"].startswith("The filament change was stopped.")
+    coord.paused = None
+    coord.operator_stop = False
+    coord._pause(1, Destination("h0", "ace0", 1), "unload", "inlet did not provide a fresh clear edge")
+    assert coord.paused["stage"] == "unload"

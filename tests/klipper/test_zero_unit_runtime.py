@@ -443,3 +443,65 @@ def test_unloaded_direct_records_empty_only_when_the_sensor_reads_clear(manual_p
     r.printer.lookup_object("filament_switch_sensor filament2").set(False)
     r.run("OPENACE_UNLOADED_DIRECT HEAD=h2")
     assert r.obj.store.loaded.get("h2").state == "empty"
+
+
+def test_loaded_direct_records_a_hand_load_without_moving_or_heating(manual_printer):
+    """WM+, 2026-11-28: its own load procedure does the physical work and owns the heat; openACE only
+    needs to be told. The sensor decides, as it does for the unload report."""
+    r = manual_printer()
+    r.prepare_heads()
+    sensor = r.printer.lookup_object("filament_switch_sensor filament2")
+    sensor.set(False)
+    r.run("OPENACE_UNLOADED_DIRECT HEAD=h2")
+    assert r.obj.store.loaded.get("h2").state == "empty"
+    with pytest.raises(FakeCommandError, match="reads no filament"):
+        r.run("OPENACE_LOADED_DIRECT HEAD=h2")
+    sensor.set(True)
+    heater = r.printer.lookup_object("extruder2").get_heater()
+    before = (heater.target_temp if hasattr(heater, "target_temp") else None)
+    r.run("OPENACE_LOADED_DIRECT HEAD=h2")
+    load = r.obj.store.loaded.get("h2")
+    assert load.state == "loaded" and load.destination.is_direct
+    assert (heater.target_temp if hasattr(heater, "target_temp") else None) == before
+    assert not any(row.state == "active" for row in r.obj.coordinator.operation_manager.statuses())
+
+
+def test_jog_moves_the_mounted_head_and_puts_the_e_position_back(manual_printer, monkeypatch):
+    """Owner, 2026-11-28: Extrude/Retract must work from the screen while a head is being cleared,
+    idle or paused. A hand-fed head needs no ACE; the parser state is saved and restored so a paused
+    print resumes where it stopped."""
+    r = manual_printer()
+    r.prepare_heads()
+    sent = []
+    gcode = r.printer.lookup_object("gcode")
+    monkeypatch.setattr(gcode, "run_script_from_command", sent.append)
+    monkeypatch.setattr(r.obj.heater, "active_head", lambda: "h2")
+    r.run("OPENACE_JOG HEAD=h2 MM=20")
+    r.run("OPENACE_JOG HEAD=h2 MM=-50 SPEED=5")
+    assert sent == ["SAVE_GCODE_STATE NAME=openace_jog", "M83\nG1 E20.000 F180\nM400",
+                    "RESTORE_GCODE_STATE NAME=openace_jog",
+                    "SAVE_GCODE_STATE NAME=openace_jog", "M83\nG1 E-50.000 F300\nM400",
+                    "RESTORE_GCODE_STATE NAME=openace_jog"]
+    del sent[:]
+
+    def cold(script):
+        sent.append(script)
+        if script.startswith("M83"):
+            raise FakeCommandError("Extrude below minimum temp")
+    monkeypatch.setattr(gcode, "run_script_from_command", cold)
+    with pytest.raises(FakeCommandError, match="minimum temp"):
+        r.run("OPENACE_JOG HEAD=h2 MM=5")
+    assert sent[-1] == "RESTORE_GCODE_STATE NAME=openace_jog" and r.obj.operation is None
+    del sent[:]
+    monkeypatch.setattr(gcode, "run_script_from_command", sent.append)
+    r.printer.lookup_object("gcode_move").get_status = lambda now: {"extrude_factor": 0.5}
+    r.run("OPENACE_JOG HEAD=h2 MM=10")                       # 10 mm of filament at a 50% flow override
+    assert "G1 E20.000" in sent[1]
+    r.printer.lookup_object("gcode_move").get_status = lambda now: {"extrude_factor": 1.0}
+    del sent[:]
+    assert r.obj.operation is None
+    with pytest.raises(FakeCommandError, match="up to 50 mm"):
+        r.run("OPENACE_JOG HEAD=h2 MM=51")
+    with pytest.raises(FakeCommandError, match="not the mounted, active head"):
+        r.run("OPENACE_JOG HEAD=h1 MM=5")
+    assert sent == []

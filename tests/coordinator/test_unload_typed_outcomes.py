@@ -128,24 +128,27 @@ def test_stuck_inlet_after_50mm_is_not_retried(rig):
     assert UnloadClass.INSPECT in c.unload_status['failure_classes']
 
 
-def test_retry_keeps_the_temperature_guard(rig):
-    """I8 (U10): the retry used to drop the frozen temperature; a cold head now refuses the
-    extruder retract on the retry exactly as on the first attempt."""
+def test_the_retried_pull_does_not_look_at_the_nozzle_temperature(rig):
+    """Owner on hardware, 2026-11-28: "Pullback and feed should not care about the temperature." A
+    retried pull was refused with "heater target is 220, not the frozen 250" on filament that only
+    needed pulling. openACE no longer puts a temperature condition on the pull; the short extruder
+    retract that goes with it is limited only by Klipper's own cold-extrude rule, which the simulated
+    printer does not model."""
     c, u, p = stuck_sensor(rig, limit=200)      # the reverse envelope ends: a retryable no-clear
     real = c._reseat_for_unload
     seen = {}
 
     def reseat(*args):
         seen['retracts'] = len(p.retracts)
-        p._temps['h0'][:] = [25.0, 0.0]         # heater off / cold before the retried reverse
+        p._temps['h0'][:] = [25.0, 0.0]         # nozzle target changed before the retried pull
         return real(*args)
     c._reseat_for_unload = reseat
     out = c.select_tool(1)
-    assert not out.ok
+    assert not out.ok                           # the sensor is stuck, so it still ends in a pause
     assert 'retracts' in seen                   # a retry happened
-    assert len(p.retracts) == seen['retracts']  # and it moved nothing on a cold head
-    assert len(c.unload_status['retries']) == 1
-    assert UnloadClass.TARGET_ACTION_FAILED in c.unload_status['failure_classes']
+    assert len(p.retracts) > seen['retracts']   # and it pulled, whatever the nozzle target was
+    assert len(c.unload_status['retries']) >= 1
+    assert UnloadClass.TARGET_ACTION_FAILED not in c.unload_status['failure_classes']
 
 
 # --- L7 / I3: decisions do not depend on reason text ------------------------------------------

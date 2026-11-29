@@ -173,7 +173,7 @@ def test_operator_retract_command_runs_real_ace_with_present_inlet(runtime_rig,t
     host.coordinator=c
     host.routing=SimpleNamespace(refresh=lambda:None)
     before=list(r['printer'].calls)
-    gcode.run('OPENACE_ACE_RETRACT UNIT=ace0 SLOT=0 MM=50 CONFIRM=1')
+    gcode.run('OPENACE_UNIT_RETRACT UNIT=ace0 SLOT=0 MM=50 CONFIRM=1')
     assert r['printer'].calls==before
     assert r['device'].moves[-1][2]==v2.FEED_MODE_ROLLBACK
     assert c.loaded.get('h0').state=='unknown'

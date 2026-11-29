@@ -194,7 +194,7 @@ def test_selections_are_blocked_while_the_reconnect_runs(rig):
         return original(on_done, claimed=claimed)
     r.obj.units["ace0"].reopen = reopen
     r.run("OPENACE_RECOVER")
-    assert seen and "reconnecting ace0" in seen[0]
+    assert seen and "reconnecting ACE A" in seen[0]
 
 
 def test_status_does_not_say_ready_while_the_unit_is_not_connected(rig):

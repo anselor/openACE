@@ -3,7 +3,7 @@ from tests.klipper.test_full_extra import rig
 from tests.klipper.test_start_boundary import vendor_printer
 
 
-def test_retired_file_refusal_does_not_raise_old_safety_error(rig, tmp_path, monkeypatch):
+def test_an_unroutable_file_preheat_neither_pauses_nor_raises(rig, tmp_path, monkeypatch):
     r = rig(); r.setup_map()
     pr, events, path = vendor_printer(r, tmp_path)
     gcode = r.printer.lookup_object('gcode')
@@ -21,8 +21,9 @@ def test_retired_file_refusal_does_not_raise_old_safety_error(rig, tmp_path, mon
         replacement.append(r.obj.resume_transaction.retain(1))
     monkeypatch.setattr(r.obj.heater_primitive, 'heat_physical', heat_yields)
     r.printer.lookup_object('virtual_sdcard').run_sd_line(gcode, 'M109 T7 S230')
-    assert replacement and r.obj.resume_transaction.pending is replacement[0]
-    assert not replacement[0].faults and replacement[0].replay is None
+    # Refusal audit 2026-11-28: an unroutable preheat from the file is skipped, so there is no
+    # refusal, no PAUSE and nothing for a replacement job to inherit.
+    assert not replacement and not pr.is_paused and r.obj.resume_transaction.pending is None
 
 
 def test_retired_selection_pause_does_not_raise_old_selection_error(rig, tmp_path, monkeypatch):

@@ -222,3 +222,61 @@ def test_a_long_pull_back_stops_short_of_everything_and_is_not_chased(rig):
     rig["printer"].set_sensor("h0", False)
     del asked[:]
     assert coord._pull_back_for_retry(d, None, 0, "op", [], "feed") == "" and asked == []
+
+
+def test_a_capture_failure_is_pulled_back_and_retried_like_any_other_load_failure(rig):
+    """Refusal audit 2026-11-28: `_capture` closed the operation on failure, so the capture stage
+    never got its retries (owner's rule: every feeding error pulls back and retries, then pauses)."""
+    coord, printer = rig["coord"], rig["printer"]
+    coord.config.load_attempts = 3
+    printer.fail_next("extrude", reason="extruder did not turn")
+    out = coord.select_tool(0)
+    assert out.ok, out
+    assert "attempt 2 of 3" in coord.last_note
+
+
+def test_a_retry_pull_back_never_uses_an_earlier_attempts_distances(rig):
+    """Refusal audit 2026-11-28 (missing limit, the slot 4 class): the feed record was never reset,
+    so an attempt that failed before it fed anything was "pulled back" by the previous attempt's
+    1.4 m, on a filament that was already home."""
+    coord = rig["coord"]
+    d = Destination("h0", "ace0", 0)
+    asked = []
+    coord._overfeed_retract = lambda dd, op, serial, mm, frozen, command_limit=None: (
+        asked.append(mm), {"reason": "", "withdrawn_mm": float(mm), "remaining_mm": 0.0, "command_count": 1})[1]
+    rig["printer"].set_sensor("h0", False)
+    coord.adaptive_status = {"attempts": [{"source": str(d), "probe": {"travel_mm": 1400.0}}]}
+    assert coord._pull_back_for_retry(d, None, 0, "op", [], "feed") == "" and asked == [1330.0]
+    # the next attempt fails before feeding: nothing new on record, so nothing is pulled
+    del asked[:]
+    assert coord._pull_back_for_retry(d, None, 0, "op", [], "feed") == "" and asked == []
+    # another source's feed is not this source's to pull back
+    other = Destination("h0", "ace0", 1)
+    coord.adaptive_status = {"attempts": [{"source": str(other), "probe": {"travel_mm": 900.0}}]}
+    assert coord._pull_back_for_retry(d, None, 0, "op", [], "feed") == "" and asked == []
+    # and a fresh feed after the mark is seen again
+    coord.adaptive_status = {"attempts": [{"source": str(d), "probe": {"travel_mm": 500.0}}]}
+    assert coord._pull_back_for_retry(d, None, 0, "op", [], "feed") == "" and asked == [475.0]
+
+
+def test_a_pull_back_that_does_not_complete_does_not_end_the_remaining_attempts(rig):
+    """Refusal audit 2026-11-28: with the head reading clear the filament is short of the head, and
+    the next attempt feeds it to the sensor from wherever it stands."""
+    coord, printer = rig["coord"], rig["printer"]
+    coord.config.load_attempts = 3
+    calls = []
+    real = coord._pull_back_for_retry
+    coord._pull_back_for_retry = lambda *a, **k: (calls.append(1), "could not be pulled all the way back")[1]
+    printer.fail_next("finish_load", reason="purge failed")
+    printer.set_sensor_after_failure = None
+    original = coord._load_attempt
+
+    def attempt(tool, d, ident, old, load_temp, op, unit, adaptive_sources, n, alt=0):
+        result = original(tool, d, ident, old, load_temp, op, unit, adaptive_sources, n, alt)
+        if n == 1:
+            printer.set_sensor(d.head, False)          # the failed attempt left the head clear
+        return result
+    coord._load_attempt = attempt
+    out = coord.select_tool(0)
+    assert out.ok, out
+    assert calls == [1] and "attempt 2 of 3" in coord.last_note

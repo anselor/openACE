@@ -1,8 +1,9 @@
 {
   "attention": {
     "code": "unit_disconnected",
+    "detail": "",
     "head": null,
-    "message": "ACE unit ace0 is not connected",
+    "message": "ACE A is not connected",
     "resume": false,
     "source": null,
     "tool": null
@@ -10,6 +11,14 @@
   "busy": null,
   "config_revision": 3,
   "editor_revision": 4,
+  "features": [
+    "jog",
+    "unit_remove_unmap",
+    "feed_unit",
+    "job_resuming",
+    "labels",
+    "adopt_unit"
+  ],
   "heads": [
     {
       "can": [],
@@ -20,6 +29,7 @@
       "name": "IC3D PLA Red",
       "sensor": true,
       "source": "external:h0",
+      "source_label": null,
       "state": "loaded",
       "temp": 220,
       "vendor": "IC3D"
@@ -29,12 +39,13 @@
         "unload"
       ],
       "color": "#00CCCC",
-      "feed": "ace",
+      "feed": "unit",
       "id": "h1",
       "material": "PLA",
       "name": "ELEGOO PLA Teal",
       "sensor": true,
       "source": "ace0:1",
+      "source_label": "A2",
       "state": "in_transit",
       "temp": 220,
       "vendor": "ELEGOO"
@@ -42,7 +53,8 @@
   ],
   "job": {
     "active": false,
-    "paused_tool": null
+    "paused_tool": null,
+    "resuming": null
   },
   "revision": 13,
   "schema": 1,
@@ -68,12 +80,14 @@
       "connected": false,
       "dryer": true,
       "id": "ace0",
+      "label": "A",
       "name": "ACE 2",
       "slots": [
         {
           "color": "#008060",
           "head": "h1",
           "index": 0,
+          "label": "A1",
           "material": "PLA",
           "name": "eSUN PLA Green",
           "present": null,
@@ -84,6 +98,7 @@
           "color": "#00CCCC",
           "head": "h1",
           "index": 1,
+          "label": "A2",
           "material": "PLA",
           "name": "ELEGOO PLA Teal",
           "present": null,
@@ -94,6 +109,7 @@
           "color": "",
           "head": null,
           "index": 2,
+          "label": "A3",
           "material": "",
           "name": "",
           "present": null,
@@ -104,6 +120,7 @@
           "color": "",
           "head": null,
           "index": 3,
+          "label": "A4",
           "material": "",
           "name": "",
           "present": null,

@@ -6,12 +6,13 @@ so this class exposes `candidate_literal()` (serialise a proposed state) separat
 import copy
 from typing import Dict, List, Optional
 
+from ..model.labels import assign_unit_letters
 from ..model.loaded import FilamentIdentity, LoadedRegistry
 from ..model.maps import DefaultToolMap, MapError
 from ..model.persistence import (FEATURE_LEVEL, PersistenceError, RuntimeState, document_feature_level,
                                  from_document, to_document, unrecognized_document_paths,
                                  validated_learned_path)
-from ..model.topology import Topology, TopologyError, Unit
+from ..model.topology import DEFAULT_UNIT_SLOTS, Topology, TopologyError, Unit
 from ..model.unit_settings import (DEFAULT_FEEDER_HOLD_MM, validated_registrations,
                                   validated_sources)
 
@@ -32,6 +33,8 @@ class StateStore:
         self.default_map = DefaultToolMap(max_tools)
         self.identities = {}  # type: Dict[str, FilamentIdentity]
         self.unit_names = {}  # type: Dict[str, str]
+        # Display letter per registered unit, saved with the document and stable once given.
+        self.unit_letters = assign_unit_letters({}, topology.units)  # type: Dict[str, str]
         self.unit_identities = {}  # type: Dict[str, Dict[str, Optional[str]]]
         self.learned_paths = {}  # type: Dict[str, dict]
         self.loaded = LoadedRegistry(list(topology.heads))
@@ -88,16 +91,14 @@ class StateStore:
         units = {}
         for uid, record in effective.items():
             generation = record.get("generation", "ace2")
-            assist = record.get("assist_mode", "buffer" if generation == "ace2" else "disabled")
-            if generation == "ace" and assist == "buffer":
-                raise PersistenceError("ace does not support buffer assist")
+            assist = record.get("assist_mode", "buffer")
             if assist == "buffer" and record.get("stop_survives_disconnect"):
                 raise PersistenceError("buffer regulation does not establish stop_survives_disconnect")
             bindings = [(kind, record[kind]) for kind in ("usb_serial", "usb_path") if record.get(kind)]
             if len(bindings) != 1:
                 raise PersistenceError("unit %s requires exactly one USB binding" % uid)
             kind, value = bindings[0]
-            units[uid] = Unit(uid, generation, "%s:%s" % (kind, value), record.get("slots", 4))
+            units[uid] = Unit(uid, generation, "%s:%s" % (kind, value), record.get("slots", DEFAULT_UNIT_SLOTS))
         for key in self._sources_with_overrides(sources):
             uid, slot = key.rsplit(":", 1)
             if uid not in units or int(slot) >= units[uid].slots:
@@ -121,6 +122,9 @@ class StateStore:
         candidate.wiring = dict(topology.wiring)
         candidate.unit_names = {uid: name for uid, name in candidate.unit_names.items() if uid in topology.units}
         candidate.unit_identities = {uid: value for uid, value in candidate.unit_identities.items() if uid in topology.units}
+        # A removed unit gives its letter up; a newly registered one takes the lowest free letter, in
+        # the same write that registers it. Every other unit keeps its letter.
+        candidate.unit_letters = assign_unit_letters(candidate.unit_letters, topology.units)
         candidate._config_base_revision = self.config_revision
         return candidate
 
@@ -153,6 +157,50 @@ class StateStore:
         self.registrations = copy.deepcopy(candidate.registrations)
         self.source_settings = copy.deepcopy(candidate.source_settings)
         self.unit_names = dict(candidate.unit_names)
+        self.unit_letters = assign_unit_letters(candidate.unit_letters, topology.units)
+        self.unit_identities = copy.deepcopy(candidate.unit_identities)
+        self.config_revision = revision
+        self.document_status = "ok"
+
+    # ----- adoption: a registration, its name and its slot assignments as ONE candidate -----
+    def candidate_adoption(self, unit_id, registrations, name, assign):
+        """One candidate holding a newly registered unit, its custom name and its slot assignments.
+
+        `registrations` is the complete saved set including `unit_id`. `assign(default_map, topology)`
+        edits a detached tool map against the detached candidate topology and may raise to refuse.
+        Nothing live is touched; the caller owns guards, the single save and activation."""
+        candidate = self.candidate_config(registrations, self.source_settings)
+        topology = self._config_topology(candidate.registrations, candidate.source_settings)
+        default_map = copy.deepcopy(self.default_map)
+        topology.rebuild_routes(default_map.assigned().values())
+        assign(default_map, topology)
+        topology.rebuild_routes(default_map.assigned().values())
+        candidate.default_map = default_map.assigned()
+        candidate.wiring = dict(topology.wiring)
+        if name:
+            candidate.unit_names[unit_id] = name
+        candidate._adoption = (topology, default_map)
+        return candidate
+
+    def _validate_adoption(self, candidate):
+        if (self.document_status in ("corrupt", "incompatible")
+                or getattr(candidate, "_config_base_revision", None) != self.config_revision
+                or getattr(candidate, "_adoption", None) is None):
+            raise PersistenceError("adoption candidate is stale or state is not writable")
+        return candidate._adoption
+
+    def candidate_adoption_literal(self, candidate):
+        self._validate_adoption(candidate)
+        return repr(to_document(candidate))
+
+    def apply_adoption(self, candidate, revision):
+        """Apply after successful persistence; no I/O or runtime activation lives here."""
+        topology, default_map = self._validate_adoption(candidate)
+        self.topology = topology
+        self.default_map = default_map
+        self.registrations = copy.deepcopy(candidate.registrations)
+        self.unit_names = dict(candidate.unit_names)
+        self.unit_letters = assign_unit_letters(candidate.unit_letters, topology.units)
         self.unit_identities = copy.deepcopy(candidate.unit_identities)
         self.config_revision = revision
         self.document_status = "ok"
@@ -171,6 +219,7 @@ class StateStore:
         warnings = []  # type: List[str]
         if doc is None:
             self.topology = self._config_topology(self.registrations, self.source_settings)
+            self.unit_letters = assign_unit_letters(self.unit_letters, self.topology.units)
             self.document_status = "empty"
             return warnings
         try:
@@ -236,6 +285,10 @@ class StateStore:
                                     % (key[0], key[1], head))
         self.identities = dict(st.identities)
         self.unit_names = {u: n for u, n in st.unit_names.items() if u in self.topology.units}
+        # Saved letters are kept; a unit without one (every document written before letters existed,
+        # or a unit a config section declared since) takes the lowest free letter in sorted id order.
+        # Deterministic, so nothing has to be written until the next edit saves them.
+        self.unit_letters = assign_unit_letters(st.unit_letters, self.topology.units)
         self.unit_identities = {u: dict(v) for u, v in st.unit_identities.items()
                                 if u in self.topology.units}
         for unit in sorted(set(st.unit_names) - set(self.topology.units)):
@@ -277,7 +330,8 @@ class StateStore:
         return RuntimeState(dict(self.topology.wiring), self.default_map.assigned(), dict(self.identities),
                             self.loaded.persistable(), self.layout, dict(self.unit_names),
                             dict(self.unit_identities), copy.deepcopy(self.learned_paths),
-                            copy.deepcopy(self.registrations), copy.deepcopy(self.source_settings))
+                            copy.deepcopy(self.registrations), copy.deepcopy(self.source_settings),
+                            dict(self.unit_letters))
 
     # ----- learned clearance observations (persist first, then cache-only apply) -----
     def _learned_path_wired(self, key, entry) -> bool:
@@ -352,7 +406,8 @@ class StateStore:
         return repr(to_document(RuntimeState(dict(topology.wiring), default_map.assigned(), dict(identities),
                                              self.loaded.persistable(), layout, dict(unit_names),
                                              dict(self.unit_identities), kept,
-                                             copy.deepcopy(self.registrations), copy.deepcopy(self.source_settings))))
+                                             copy.deepcopy(self.registrations), copy.deepcopy(self.source_settings),
+                                             assign_unit_letters(self.unit_letters, topology.units))))
 
     def apply(self, topology, default_map, identities, unit_names, layout, revision: int) -> None:
         topology.rebuild_routes(default_map.assigned().values())
@@ -360,6 +415,7 @@ class StateStore:
         self.default_map = default_map
         self.identities = identities
         self.unit_names = unit_names
+        self.unit_letters = assign_unit_letters(self.unit_letters, topology.units)
         self.layout = layout
         self.config_revision = revision
         # Operator (2026-09-20): an edit keeps the learned clearances. Geometry changes are caught by

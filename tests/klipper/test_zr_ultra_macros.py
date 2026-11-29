@@ -196,7 +196,7 @@ def test_park_declares_the_target_it_moves_to_as_variables(harness):
     declared variables, not a literal that could drift away from them."""
     assert MACROS["_OPENACE_ZRU_PARK"]["variables"] == {"park_x": -13, "park_y": 80}
     harness.run("_OPENACE_ZRU_PARK")
-    assert harness.moves == [dict(X=-13.0, Y=80.0, F=6000.0, absolute_coordinates=True,
+    assert harness.moves == [dict(X=-13.0, Y=80.0, F=15000.0, absolute_coordinates=True,
                                   absolute_extrude=True, speed_factor=1.0, extrude_factor=1.0)]
 
 
@@ -205,8 +205,8 @@ def test_park_moves_to_the_purge_position_in_absolute_coordinates_and_restores_m
     harness.lines.clear()
     harness.run("_OPENACE_ZRU_PARK")
     assert harness.lines == ["_OPENACE_ZRU_PARK", "SAVE_GCODE_STATE NAME=_openace_park", "G90",
-                             "G0 X-13 Y80 F6000", "M400", "RESTORE_GCODE_STATE NAME=_openace_park"]
-    assert harness.moves == [dict(X=-13.0, Y=80.0, F=6000.0, absolute_coordinates=True,
+                             "G0 X-13 Y80 F15000", "M400", "RESTORE_GCODE_STATE NAME=_openace_park"]
+    assert harness.moves == [dict(X=-13.0, Y=80.0, F=15000.0, absolute_coordinates=True,
                                   absolute_extrude=True, speed_factor=1.0, extrude_factor=1.0)]
     assert harness.state()["absolute_coordinates"] is False     # RESTORE without MOVE: modal only
 

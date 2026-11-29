@@ -89,10 +89,10 @@ def test_an_ownerless_driver_stop_obligation_is_a_warning_that_does_not_claim_as
     alert = status['alerts'][0]
     assert alert['severity'] == 'warning' and alert['kind'] == 'stop_unconfirmed'
     assert alert['unit'] == 'ace0' and alert['slot'] == 2
-    assert alert['message'] == ('openACE could not confirm ace0 slot 2 stopped; check it, then run '
+    assert alert['message'] == ('openACE could not confirm A3 stopped; check it, then run '
                                 'OPENACE_RECOVER')
     assert 'assist' not in alert['message'].lower()
-    lines = [m for m in r.printer.lookup_object('gcode').responses if 'could not confirm ace0 slot 2' in m]
+    lines = [m for m in r.printer.lookup_object('gcode').responses if 'could not confirm A3' in m]
     assert lines == ['openace: WARNING: ' + alert['message']]
     obligations.clear()
     assert r.obj.get_status(0)['alerts'] == []

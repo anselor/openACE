@@ -13,7 +13,7 @@ def test_sparse_registration_is_detached_and_does_not_materialize_defaults():
     {'generation': 'other'}, {'slots': 0}, {'slots': True},
     {'usb_serial': 'X', 'usb_path': 'Y'}, {'feed_speed': float('nan')},
     {'assist_mode': 'invented'}, {'stop_survives_disconnect': 'maybe'},
-    {'generation': 'ace', 'assist_mode': 'buffer'}, {'unknown': 1},
+    {'unknown': 1},
 ])
 def test_registration_rejects_invalid_authority(value):
     with pytest.raises(PersistenceError):

@@ -191,7 +191,7 @@ def test_assign_slots_picks_the_tool_numbers_itself():
     assert out.ok, out.message
     assert s.default_map.get(1) == Destination("h0", "ace0", 0)        # lowest free numbers, in order
     assert s.default_map.get(2) == Destination("h0", "ace0", 1)
-    assert "T" not in out.message and "slot 1 -> h0" in out.message    # no tool number in what is said
+    assert "T" not in out.message and "A1 -> h0" in out.message         # no tool number in what is said
     assert s.config_revision == rev + 1                                # one edit
 
 
@@ -214,3 +214,19 @@ def test_assign_slots_is_all_or_nothing_and_fenced():
     assert not e.assign_slots(rev + 7, [{"unit": "ace0", "slot": 0, "head": "h0"}]).ok
     assert not e.assign_slots(rev, [{"unit": "ace0", "slot": 0, "head": "h0"},
                                     {"unit": "ace0", "slot": 0, "head": "h1"}]).ok
+
+
+def test_a_stale_revision_refusal_is_coded_and_changes_nothing():
+    """WM+ (2026-11-28): a Save refused only because the revision moved must be recognisable without
+    reading the sentence, and must have written nothing, so the same edit can be sent again."""
+    s, e, saver = editor()
+    rev = s.config_revision
+    before = s.default_map.as_dict() if hasattr(s.default_map, "as_dict") else repr(s.default_map)
+    stale = e.assign_slots(rev - 1, [{"unit": "ace0", "slot": 0, "head": "h0"}])
+    assert not stale.ok and stale.code == "stale_revision"
+    assert s.config_revision == rev
+    assert (s.default_map.as_dict() if hasattr(s.default_map, "as_dict") else repr(s.default_map)) == before
+    assert e.map_tools(rev - 1, [{"tool": 3, "head": "h0", "unit": "ace0", "slot": 0}]).code == "stale_revision"
+    other = e.assign_slots(rev, [])
+    assert not other.ok and other.code == ""          # every other refusal is uncoded here
+    assert e.assign_slots(rev, [{"unit": "ace0", "slot": 0, "head": "h0"}]).ok

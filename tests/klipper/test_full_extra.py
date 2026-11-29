@@ -118,14 +118,14 @@ class Rig:
                 "assist_buffer:ace0:0, assist_buffer:ace0:1, assist_buffer:ace0:2, assist_buffer:ace0:3")
 
     def __init__(self, tmp_path, generation="ace2", motion="true", serial="SN1", extra="",
-                 verified=None):
+                 verified=None, assist_mode=None):
         self.device = Ace2Device() if generation == "ace2" else Ace1Device()
         self.link = PtyLink(self.device)
         self.device.insert(0, material="PLA")
         effective_verified = self.VERIFIED if verified is None else verified
         if generation == "ace":
             effective_verified = ",".join(t for t in effective_verified.split(",") if not t.strip().startswith("assist_buffer:"))
-        text = CFG.format(sv=tmp_path / "vars.cfg", motion=motion, generation=generation, assist_mode="buffer" if generation == "ace2" else "disabled",
+        text = CFG.format(sv=tmp_path / "vars.cfg", motion=motion, generation=generation, assist_mode=assist_mode or ("buffer" if generation == "ace2" else "disabled"),
                           serial=serial, unit_id="ace0", extra=extra,
                           verified=effective_verified)
         self.printer, config = make_printer(text, extruders=("extruder", "extruder1"))
@@ -1194,6 +1194,26 @@ def test_the_assist_hook_stops_the_tip_shaping_when_it_cannot_arm(rig):
         c._unload_in_progress = None
 
 
+def test_the_assist_hook_is_inert_on_a_unit_that_lets_go_when_idle(rig):
+    """Review 2026-11-28: on an ACE 1 the hook raised "rather than pulling unassisted", so every unload
+    failed at tip shaping. An idle ACE 1 lets filament pass (it has no rollback assist to arm); the
+    tip-shape pulls run against the idle unit, as in every other ACE 1 driver."""
+    r = rig(generation="ace")
+    c = r.obj.coordinator
+    c._unload_in_progress = (Destination("h0", "ace0", 0), "unload-x")
+    c.unload_status = {}
+    sent = len(r.device.requests) if hasattr(r.device, "requests") else None
+    try:
+        r.run("_OPENACE_ROLLBACK_ASSIST_ON")              # no error: the macro carries on
+        assert c.unload_status.get("tip_rollback_assist_armed") is False
+        assert "h0" not in c.buffer_owners
+        r.run("_OPENACE_ROLLBACK_ASSIST_OFF")
+    finally:
+        c._unload_in_progress = None
+    if sent is not None:
+        assert len(r.device.requests) == sent
+
+
 def test_the_assist_hook_is_silent_outside_an_openace_unload(rig):
     r = rig()
     r.obj.coordinator._unload_in_progress = None
@@ -1219,3 +1239,51 @@ def test_a_confirmed_stop_survives_an_unacknowledged_stop_to_an_idle_slot(rig):
     diag = unit.driver.motion_diagnostics()['0']['stop'] if hasattr(unit, 'driver') else \
         r.obj.units['ace0'].driver.motion_diagnostics()['0']['stop']
     assert diag.get('immediate_ack_failed') == 'timeout', diag
+
+
+def test_an_ace1_gets_feed_assist_for_a_print_and_none_when_idle(rig):
+    """Owner, 2026-11-28. Outside a print the head stays loaded with assist off (an assist with
+    nothing pulling feeds without bound); a print's own selection turns it on and it stays on."""
+    r = rig(generation="ace", assist_mode="buffer")
+    r.setup_map()
+    c = r.obj.coordinator
+    d = Destination("h0", "ace0", 0)
+    assert c._print_assist(d) and not c._buffer_required(d)
+    r.run("OPENACE_SELECT TOOL=0")
+    assert r.obj.store.loaded.get("h0").state == "loaded"
+    assert "h0" not in c.buffer_owners                    # idle: loaded, assist off
+    c.config.print_active = lambda: True
+    assert c._start_buffer(d, "op-print") == ""
+    owner = c.buffer_owners.get("h0")
+    assert owner is not None and owner.state == "enabled" and owner.direction == "feed"
+    assert c._stop_buffer("h0") and "h0" not in c.buffer_owners
+
+
+def test_a_recovered_print_restores_its_map_then_selecting_the_loaded_tool_only_turns_the_assist_on(rig):
+    """Saved-print Continue (owner, 2026-11-28): after a power loss the screen restores the job map and
+    selects the tool that was printing. The head still holds that filament, so nothing is fed or
+    pulled; the selection turns the feed assist on, which an ACE 2 needs before the extruder can pull."""
+    from tests.klipper.fake_klippy import FakePrintStats
+    r = rig()
+    r.setup_map()
+    r.run("OPENACE_SELECT TOOL=0")                        # the state before the power loss: h0 loaded
+    c = r.obj.coordinator
+    assert r.obj.store.loaded.get("h0").state == "loaded" and "h0" not in c.buffer_owners
+    ps = r.printer.lookup_object("print_stats", None)
+    if ps is None:
+        ps = FakePrintStats()
+        r.printer.add_object("print_stats", ps)
+    ps.set_current_file("recovered.gcode")
+    ps.note_start()                                       # the recovered print is active, no map yet
+    r.obj._reconcile_print_state()
+    assert r.obj.get_status(0.0)["job"]["state"] == "unestablished"
+    r.run("OPENACE_JOB_MAP DEFAULT=1")
+    moves = len(r.device.moves)
+    r.run("OPENACE_SELECT TOOL=0")                        # what T0 calls on a printer
+    assert [m[2] for m in r.device.moves[moves:]] == [2]  # one assist start; no feed, no retract
+    owner = c.buffer_owners.get("h0")
+    assert owner is not None and owner.state == "enabled" and owner.direction == "feed"
+    job = r.obj.get_status(0.0)["job"]
+    assert job["state"] == "established" and job["current_tool"] == 0
+    with pytest.raises(FakeCommandError, match="already established"):
+        r.run("OPENACE_JOB_MAP DEFAULT=1")                # a retry sends only the T line

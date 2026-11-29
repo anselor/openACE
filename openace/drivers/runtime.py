@@ -644,9 +644,11 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         self._disconnect_stops(event.session)
         for slot, move in list(self._moves.items()):
             self._moves.pop(slot, None)
+            doing = {"assisting": "feeding", "rollback": "pulling filament back",
+                     "feeding": "feeding"}.get(move.kind, move.kind)
             self._possibly_executed(slot, move.op_id,
-                                    "connection lost during %s; the unit's own stopping behaviour is "
-                                    "unverified, so motion is UNCERTAIN" % move.kind)
+                                    "connection lost while the ACE was %s; it may have moved a little "
+                                    "further before it stopped" % doing)
         self._emit(EventKind.CONNECTION_LOST, None, {"reason": self._fault})
 
     # ------------------------------------------------------------------ internals

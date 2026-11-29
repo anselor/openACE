@@ -284,3 +284,58 @@ No source documents concrete behavioural differences between firmware versions (
 - Whether the 3.5 V pin on the Molex connector is load-bearing for anything.
 - Behavioural differences between firmware versions (only two version strings known, no changelog).
 - Rate limits enforced by the device itself (as opposed to driver-chosen polling intervals) beyond the documented 1024-byte/3-second constraints.
+
+## Unload sequencing and tip shaping on ACE 1 (review of 2026-11-28)
+
+Read from other projects' code and issue trackers; none of it measured by us (we have no ACE 1).
+The clones used were temporary, so the references below are by project and file only.
+
+What other projects establish:
+
+- An idle ACE 1 lets filament pass in both directions; only the ACE 2 clamps when idle. Three
+  independent sources: Kobra-S1/ACEPRO `extras/ace/rollback_assist.py` ("an ACE1 lets go by itself"),
+  multiACE `multiace/klipper/extras/ace.py` ("the extruder pulls through a freewheeling V1"),
+  DnG-Crafts/U1-Ace issues 28 and 45.
+- Nobody uses a retract-assist command on ACE 1; the JSON protocol has none. The common sequence is
+  `stop_feed_assist`, the extruder retracts alone against the idle unit, then `unwind_filament`. The
+  stock Anycubic trace is stop assist, unwind 300 at 10, speed 15, stop, feed 2000, start assist.
+- Closest to our tip shaping: SnapACE stops the assist, runs Snapmaker's stock tip forming (about
+  70 mm net pull) with the ACE idle, then unwinds 650 mm. multiACE coordinates tip moves with the
+  unit only on ACE 2; on ACE 1 it issues bare `G1 E` moves.
+- Cutter-based ACE 1 drivers retract 20 to 50 mm extruder-only against an idle unit, then unwind.
+- Nobody gives a number for how far an idle ACE 1 passes filament backward. Our PLA recipe's final
+  pulls are 87 mm plus the remainder; the proven analogue is about 70 mm.
+- The ACE 1 buffer can jam if feed assist is stopped without pulling the filament back (U1-Ace
+  issue 45: 2 jams in 2000+ swaps). SnapACE retracts 5 mm after every assist stop; stock firmware
+  always unwinds after the stop.
+
+Findings in the rebuild (read at b6fba55):
+
+1. Defect: every ACE 1 unload fails on the ZR-Ultra. The WM+ tip-shape macro calls
+   `_OPENACE_ROLLBACK_ASSIST_ON` whenever openACE is present; on ACE 1 `_start_buffer(direction=
+   "rollback")` returns a reason and `cmd_ROLLBACK_ASSIST_ON` raises "rather than pulling
+   unassisted". Right for ACE 2, wrong for a unit that lets go when idle. Proposed: the hook is
+   inert on a unit that does not clamp when idle, with a profile capability that says so by name.
+2. Gap: ACE 1 never gets feed assist while printing (`assist_mode` defaults to disabled for it and
+   `_buffer_required` is false). Most other projects run feed assist on ACE 1 while printing. Owner
+   decision. If enabled, add the ~5 mm pull-back after each assist stop.
+3. Difference, not a defect: after tip shaping ACE 1 unloads in alternating extruder/ACE steps
+   ("pairs"). Others retract with the extruder first and then send one long unwind. Ours should
+   work but is slow and has simulator coverage only.
+4. Already right: the ACE 1 profile declares no rollback assist, no travel measurement, and no
+   assist required while loading; the unload confirms assist off before tip shaping.
+
+First question for any ACE 1 tester: with the unit idle, how far can the extruder push filament
+back before it binds? Target: the recipe's 87 mm pull plus the remainder.
+
+Decisions (owner, 2026-11-28) and what was changed:
+
+- Finding 1: the rollback hook is inert on a unit that has no rollback assist and lets go when idle.
+- Finding 2: an ACE 1 runs feed assist while printing; `assist_mode: buffer` is now the default for
+  both generations (`disabled` still turns it off). Assist is on through the load purge and for as
+  long as a print is active, off when idle, exactly as on an ACE 2.
+- Not done: the ~5 mm pull-back after each assist stop. The stop path also runs during faults and
+  aborts, so a motion there needs its own design. An unload already follows the stop with a retract;
+  the exposure is a stop at a pause or at the end of a print.
+
+Neither change has run on an ACE 1.

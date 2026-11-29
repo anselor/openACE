@@ -75,8 +75,6 @@ def validated_registration(uid, sparse_dict):
         raise PersistenceError('registration must choose one USB binding')
     generation = result.get('generation')
     assist = result.get('assist_mode')
-    if generation == 'ace' and assist == 'buffer':
-        raise PersistenceError('ace does not support buffer assist')
     if assist == 'buffer' and result.get('stop_survives_disconnect'):
         raise PersistenceError('buffer regulation does not establish stop_survives_disconnect')
     return result

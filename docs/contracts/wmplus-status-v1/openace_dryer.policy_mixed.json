@@ -4,6 +4,7 @@
   "session": "268000",
   "units": {
     "ace0": {
+      "humidity": 38,
       "max": 65,
       "max_min": 1440,
       "min": 15,
@@ -34,6 +35,7 @@
       "temp": 29
     },
     "ace1": {
+      "humidity": null,
       "max": 65,
       "max_min": 1440,
       "min": 15,

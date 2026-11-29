@@ -289,7 +289,7 @@ def test_begin_names_the_source_slot_and_the_grammar_is_enforced_before_the_coor
     refused(r, "OPENACE_QUALIFY UNIT=ace0 SLOT=0 STAGE=frobnicate", "STAGE must be one of")
     refused(r, "OPENACE_QUALIFY HEAD=h0 UNIT=ace0 SLOT=0 STAGE=begin", "HEAD= is not accepted by begin/clear")
     refused(r, "OPENACE_QUALIFY TRIAL=1 UNIT=ace0 SLOT=0 STAGE=begin", "TRIAL= is not accepted by begin/clear")
-    refused(r, "OPENACE_QUALIFY UNIT=ace0 SLOT=3 STAGE=begin", "no tool uses ace0:3")
+    refused(r, "OPENACE_QUALIFY UNIT=ace0 SLOT=3 STAGE=begin", "no tool uses A4")
     refused(r, "OPENACE_QUALIFY UNIT=ace0 STAGE=begin", "SLOT")
     refused(r, "OPENACE_QUALIFY STAGE=advance MM=5", "TRIAL")
     refused(r, "OPENACE_QUALIFY TRIAL=1 STAGE=advance", "MM")

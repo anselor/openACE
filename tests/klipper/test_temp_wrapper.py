@@ -359,7 +359,7 @@ def test_standby_failure_reports_selection_succeeded(tmp_path):
     def fail(*args):
         raise ValueError('heater refuses')
     obj.heater_primitive.heat_physical = fail
-    with pytest.raises(FakeCommandError, match='selection succeeded, but standby for h0 failed'):
+    with pytest.raises(FakeCommandError, match='selection succeeded, but standby for Head 1 failed'):
         gcode.run('OPENACE_SELECT TOOL=2')
     assert obj._current_tool == 2
 

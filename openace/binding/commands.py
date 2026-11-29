@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional
 
 from ..model.guards import check_route_change
+from ..model.labels import slot_label, unit_title
 from ..model.loaded import FilamentIdentity
 from ..model.maps import DefaultToolMap, MapError
 from ..model.topology import Destination, TopologyError
@@ -71,6 +72,7 @@ def check_destination_args(unit: Optional[str], slot: Optional[int]) -> None:
 class EditResult:
     ok: bool
     message: str
+    code: str = ""      # a stable reason for a refusal a caller may act on; "" otherwise
 
 
 def normalize_color(text: str) -> Optional[str]:
@@ -78,6 +80,39 @@ def normalize_color(text: str) -> Optional[str]:
         return ""
     m = _COLOR.match(text.strip())
     return "#" + m.group(1).upper() if m else None
+
+
+class SlotRowsRefused(Exception):
+    """`assign_slot_rows` could not place a row; the text is the refusal a person reads."""
+
+
+def assign_slot_rows(dm, topo, rows, letters):
+    """Apply (unit, slot, head) rows to the candidate tool map `dm` and topology `topo`; head None
+    unassigns. A slot tools already use keeps those tools, moved to the new head; a slot nothing
+    uses gets the lowest free tool number. Returns one line per row, labelled with `letters`.
+    Shared by `Editor.assign_slots` and unit adoption, so both allocate tool numbers one way."""
+    users = lambda unit, slot: sorted(t for t, d in dm.assigned().items()
+                                      if not d.is_direct and d.unit == unit and d.slot == slot)
+    moves, said = [], []
+    for unit, slot, head in rows:               # free everything first: a move must not collide
+        tools = users(unit, slot)
+        for tool in tools:
+            dm.unassign(tool, topo)
+        moves.append((unit, slot, head, tools))
+    for unit, slot, head, tools in moves:
+        if head is None:
+            said.append("%s unassigned" % slot_label(letters, unit, slot))
+            continue
+        if not tools:
+            taken = set(dm.assigned())
+            free = next((n for n in range(int(dm.max_tools)) if n not in taken), None)
+            if free is None:
+                raise SlotRowsRefused("no free tool is left for %s" % slot_label(letters, unit, slot))
+            tools = [free]
+        for tool in tools:
+            dm.assign(tool, Destination(head, unit, slot), topo)
+        said.append("%s -> %s" % (slot_label(letters, unit, slot), head))
+    return said
 
 
 class Editor:
@@ -96,15 +131,19 @@ class Editor:
     def _copies(self):
         return self.store.copies()
 
+    def route_violations(self, topo, identity_only=False) -> List[str]:
+        """Why the candidate topology `topo` may not replace the live one right now, or []."""
+        return check_route_change(self.store.topology, topo, self.store.loaded,
+                                  self._job() and not (identity_only and self._identity_edits_allowed()),
+                                  self._busy())
+
     def _commit(self, topo, default_map, identities, unit_names, layout, msg: str,
                 identity_only=False) -> EditResult:
         if self.read_only_reason:
             return EditResult(False, self.read_only_reason)
         # Compare the routes BEFORE and AFTER, so the guard knows exactly which heads an edit changed: a
         # remap on h2 must not be blocked by work on h0 (Codex, 2026-09-24).
-        violations = check_route_change(self.store.topology, topo, self.store.loaded,
-                                        self._job() and not (identity_only and self._identity_edits_allowed()),
-                                        self._busy())
+        violations = self.route_violations(topo, identity_only)
         if violations:
             return EditResult(False, "; ".join(violations))
         revision = self.store.config_revision + 1
@@ -140,7 +179,8 @@ class Editor:
         if type(expected_revision) is not int or expected_revision != self.store.config_revision:
             return EditResult(False, "the configuration changed since this edit was reviewed "
                                      "(revision %s, now %d); read it again" % (expected_revision,
-                                                                             self.store.config_revision))
+                                                                             self.store.config_revision),
+                              "stale_revision")
         if not isinstance(changes, (list, tuple)) or not changes:
             return EditResult(False, "no tool changes were given")
         topo, dm, ids, names, layout = self._copies()
@@ -173,11 +213,11 @@ class Editor:
         if type(expected_revision) is not int or expected_revision != self.store.config_revision:
             return EditResult(False, "the configuration changed since this edit was reviewed "
                                      "(revision %s, now %d); read it again" % (expected_revision,
-                                                                             self.store.config_revision))
+                                                                             self.store.config_revision),
+                              "stale_revision")
         if not isinstance(changes, (list, tuple)) or not changes:
             return EditResult(False, "no slot assignments were given")
         topo, dm, ids, names, layout = self._copies()
-        said = []
         try:
             rows = []
             for row in changes:
@@ -190,27 +230,9 @@ class Editor:
                 rows.append((unit, slot, head or None))
             if len({(u, sl) for u, sl, _h in rows}) != len(rows):
                 return EditResult(False, "a slot is named twice in this edit")
-            users = lambda unit, slot: sorted(t for t, d in dm.assigned().items()
-                                              if not d.is_direct and d.unit == unit and d.slot == slot)
-            moves = []
-            for unit, slot, head in rows:               # free everything first: a move must not collide
-                tools = users(unit, slot)
-                for tool in tools:
-                    dm.unassign(tool, topo)
-                moves.append((unit, slot, head, tools))
-            for unit, slot, head, tools in moves:
-                if head is None:
-                    said.append("%s slot %d unassigned" % (unit, slot + 1))
-                    continue
-                if not tools:
-                    taken = set(dm.assigned())
-                    free = next((n for n in range(int(dm.max_tools)) if n not in taken), None)
-                    if free is None:
-                        return EditResult(False, "no free tool is left for %s slot %d" % (unit, slot + 1))
-                    tools = [free]
-                for tool in tools:
-                    dm.assign(tool, Destination(head, unit, slot), topo)
-                said.append("%s slot %d -> %s" % (unit, slot + 1, head))
+            said = assign_slot_rows(dm, topo, rows, getattr(self.store, "unit_letters", None))
+        except SlotRowsRefused as e:
+            return EditResult(False, str(e))
         except (MapError, TopologyError, EditError, KeyError, TypeError, ValueError) as e:
             return EditResult(False, str(e) or type(e).__name__)
         return self._commit(topo, dm, ids, names, layout, "; ".join(said))
@@ -335,7 +357,8 @@ class Editor:
             return EditResult(False, "unknown unit %s" % unit)
         topo, dm, ids, names, layout = self._copies()
         names[unit] = name
-        return self._commit(topo, dm, ids, names, layout, "%s named %r" % (unit, name))
+        return self._commit(topo, dm, ids, names, layout, "%s named %r"
+                            % (unit_title(getattr(self.store, "unit_letters", None), unit), name))
 
 
 def resolve_lane_key(text: str, default: DefaultToolMap):

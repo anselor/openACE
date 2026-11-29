@@ -274,14 +274,18 @@ class HeaterRouting:
                                             host._job_map, host.store.default_map,
                                             host.config.stock_temp_policy)
             except ValueError as e:
-                # A missing logical route is our refusal, not a heater safety error. In a
-                # frozen job, editing the default table cannot repair the consumed file line.
-                # Keep that job paused rather than silently heating a newly invented route.
-                fault = OpenACEFault(ROUTING_UNKNOWN, str(e),
-                                     retry=RETRY_NEVER,
-                                     recovery=("The print's tool map is frozen; correct the file or "
-                                               "map before restarting this job")
-                                     if host.job_active else None)
+                if host.job_active and host.command_from_file():
+                    # Refusal audit 2026-11-28 (nothing may kill a print): a preheat for a tool the
+                    # print has no filament for used to pause the print with a fault marked "never
+                    # retry", and every RESUME answered "cancel the print". A heat nobody can route
+                    # is skipped and said; if the print really uses that tool, its T command pauses
+                    # with a message the person can act on, and RESUME works.
+                    logging.warning("openace: %s T%d skipped in a print: %s", cmd, tool, e)
+                    gcmd.respond_info("openace: skipped %s for T%d: no filament is assigned to that tool "
+                                      "in this print" % (cmd, tool))
+                    return None
+                # A typed command with a wrong tool number: say so (it creates no print pause).
+                fault = OpenACEFault(ROUTING_UNKNOWN, str(e), retry=RETRY_NEVER)
                 return self.refuse(gcmd, fault)
             if action.kind == "passthrough":
                 return prev(gcmd)

@@ -82,7 +82,9 @@ class OpenACEFault(Exception):
         if self.recovery:
             text = "%s. %s" % (text, self.recovery)
         elif self.retry == RETRY_AFTER_RECOVERY:
-            text = "%s. Run OPENACE_RECOVER before resuming" % text
+            # RESUME runs the recovery itself (owner, 2026-11-28: the screen told them to "Run
+            # OPENACE_RECOVER before resuming" for a pause one press of Resume cleared).
+            text = "%s. Press Resume to continue (openACE checks the unit first)" % text
         return text
 
     def __repr__(self):

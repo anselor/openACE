@@ -98,7 +98,7 @@ def test_the_refusal_names_the_dock_sensor_it_read(rig):
     with pytest.raises(Exception) as excinfo:
         r.run('OPENACE_SELECT TOOL=0')
     message = str(excinfo.value)
-    assert 'docked0' in message and 'h0' in message
+    assert 'docked0' in message and 'Head 1' in message
     # Stage "select", before anything moved: no park, no feed, no purge.
     assert not any(c[0] in ('park', 'finish_load', 'unload_prep') for c in r.obj.printer_actions.calls)
 

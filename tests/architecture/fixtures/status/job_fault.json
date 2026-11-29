@@ -11,6 +11,7 @@
     "job": {
       "active": true,
       "config_revision": 4,
+      "current_tool": null,
       "file": "cube.gcode",
       "pairs": [
         [
@@ -258,6 +259,7 @@
     "job": {
       "active": "<bool>",
       "config_revision": "<int>",
+      "current_tool": null,
       "file": "<str>",
       "pairs": [
         [
@@ -414,6 +416,7 @@
         "binding": "<str>",
         "generation": "<str>",
         "id": "<str>",
+        "label": "<str>",
         "name": "<str>",
         "slots": "<int>"
       }

@@ -11,6 +11,8 @@ are exactly what this code produces.
 import re
 from typing import Dict, Iterable, Optional
 
+from ..model.labels import (assign_unit_letters, relabel_units, slot_label, source_label,
+                            unit_title)
 from ..model.loaded import Evidence, FilamentIdentity, HeadLoad
 from ..model.topology import Destination
 
@@ -31,19 +33,28 @@ ATTENTION_CODES = {
 }
 
 
-def user_text(text, unit_ids, head_ids) -> str:
-    """Internal ids in a message a person will read, reworded with the numbers they use (owner,
-    2026-11-27: "favor 1-based index for communications"): `h1<-ace0:1` -> "Head 2 from ace0 slot 2",
-    `ace0:1` -> "ace0 slot 2", `slots [0, 1]` -> "slots 1, 2", `h1` -> "Head 2". Structured fields and
-    commands keep their real ids; a `SLOT=1` inside the text is a command argument and is left alone."""
+FEATURES = ("jog", "unit_remove_unmap", "feed_unit", "job_resuming", "labels", "adopt_unit")
+
+def user_text(text, unit_ids, head_ids, unit_letters=None) -> str:
+    """Internal ids in a message a person will read, reworded with the labels and numbers they use
+    (owner, 2026-11-27: "favor 1-based index for communications"; 2026-11-28: units are letters and
+    slots are "A1, A2, B1, B2"): `h1<-ace0:1` -> "Head 2 from A2", `ace0:1` -> "A2", `ace0` ->
+    "ACE A", `slots [0, 1]` -> "slots 1, 2", `h1` -> "Head 2". Structured fields and commands keep
+    their real ids; a `SLOT=1` inside the text is a command argument and is left alone.
+
+    `unit_letters` is the store's unit id -> letter mapping. A unit without a letter (or a caller
+    that passes none) keeps the older "ace0 slot 2" wording."""
     text = str(text or "")
+    letters = dict(unit_letters or {})
     heads = {h: i + 1 for i, h in enumerate(sorted(head_ids))}
     units = "|".join(re.escape(u) for u in sorted(unit_ids, key=len, reverse=True))
     names = "|".join(re.escape(h) for h in sorted(heads, key=len, reverse=True))
     if units:
         if names:
             text = re.sub(r"\b(%s)<-(%s):(\d+)\b" % (names, units),
-                          lambda m: "Head %d from %s slot %d" % (heads[m.group(1)], m.group(2), int(m.group(3)) + 1), text)
+                          lambda m: "Head %d from %s" % (heads[m.group(1)],
+                                                         slot_label(letters, m.group(2), int(m.group(3)))), text)
+        text = relabel_units(text, letters)
         text = re.sub(r"\bslot (%s):(\d+)\b" % units, lambda m: "%s slot %d" % (m.group(1), int(m.group(2)) + 1), text)
         text = re.sub(r"\b(%s):(\d+)\b" % units, lambda m: "%s slot %d" % (m.group(1), int(m.group(2)) + 1), text)
     text = re.sub(r"\bslots \[([\d, ]+)\]",
@@ -139,9 +150,12 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
              sensors: Dict[str, Optional[bool]], identities: Dict[str, FilamentIdentity],
              dryer_units: Iterable[str] = (), alerts: Iterable[dict] = (),
              job_tools: Optional[Dict[int, Destination]] = None, editor_revision: int = 0,
-             spent: Iterable[str] = ()) -> dict:
+             spent: Iterable[str] = (), resuming: Optional[str] = None) -> dict:
     """Everything except `revision`, which the publisher owns."""
     topo = store.topology
+    # Every unit shown has a letter. The store owns and saves them; the fallback only covers a store
+    # that carries none, and gives the same sorted-id answer the store would.
+    letters = assign_unit_letters(getattr(store, "unit_letters", None), topo.units)
     tools = dict(store.default_map.assigned())
     loads = store.loaded.all()
     hand = {h for h, l in loads.items()
@@ -154,18 +168,23 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
         slots = []
         for index in range(unit.slots):
             key = "%s:%d" % (unit.id, index)
-            row = {"index": index, "present": presence.get(key) if up else None,
+            row = {"index": index, "label": slot_label(letters, unit.id, index),
+                   "present": presence.get(key) if up else None,
                    "head": topo.wiring.get((unit.id, index))}
             # A slot that reads empty holds nothing, so it shows nothing: the last filament's details
             # stay on record only as the default when editing (owner, 2026-11-27: showing them "would
             # be kind of a lie"). They are shown again when the slot has filament.
             row.update(_filament(None if row["present"] is False else identities.get(key)))
             slots.append(row)
-        units.append({"id": unit.id, "name": store.unit_names.get(unit.id, unit.id),
+        units.append({"id": unit.id, "label": letters[unit.id],
+                      "name": store.unit_names.get(unit.id, unit.id),
                       "connected": up, "dryer": unit.id in dryers, "slots": slots})
 
     heads = [_head(h.id, topo.feed(h.id), loads.get(h.id, HeadLoad.unknown()), sensors.get(h.id), identities)
              for h in sorted(topo.heads.values(), key=lambda h: h.id)]
+    for row in heads:
+        # "A2" for a head fed from a unit slot; null for a hand-fed head or one with no source.
+        row["source_label"] = source_label(letters, row["source"])
 
     tool_rows = {}
     for tool, d in sorted(tools.items()):
@@ -193,8 +212,29 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
         attention = {"code": ATTENTION_CODES.get(stage, "operation_failed"),
                      "head": paused.get("head"), "source": source_key(d), "tool": tool,
                      "message": str(paused.get("reason") or ""), "resume": True}
+        lost = paused.get("unit_lost")
+        if lost:
+            # The swap stopped because the unit's link dropped. That is the whole story for a person.
+            attention["code"] = "unit_disconnected"
+            # Resume can only act once the unit is back (owner, 2026-11-28: "The resume button should
+            # be disabled or hidden until the ace is plugged back in").
+            # A unit removed while paused is not something to wait for.
+            back = connected.get(lost, True) is not False
+            attention["resume"] = back
+            attention["detail"] = attention["message"]
+            who = unit_title(letters, lost) if lost in letters else "The ACE"
+            attention["message"] = ("%s reconnected. Press Resume to continue." % who if back else
+                                    "%s is disconnected. Check its USB cable and its power, then "
+                                    "press Resume once it is plugged back in." % who)
     else:
         for alert in alerts:
+            if alert.get("kind") == "link_lost":
+                # A dropped link to the unit: a resumable notice naming the head it feeds.
+                attention = {"code": "unit_disconnected", "head": alert.get("head"),
+                             "source": "%s:%s" % (alert.get("unit"), alert.get("slot")), "tool": None,
+                             "message": str(alert.get("message") or ""),
+                             "resume": bool(connected.get(alert.get("unit")))}   # only once it is back
+                continue
             attention = {"code": "stop_unconfirmed" if alert.get("kind") != "runaway" else "assist_runaway",
                          "head": None, "source": "%s:%s" % (alert.get("unit"), alert.get("slot")),
                          "tool": None, "message": str(alert.get("message") or ""), "resume": False}
@@ -213,10 +253,10 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
                         and connected.get(source.split(":")[0]):
                     unit_id, slot = source.split(":")
                     attention = {"code": "slot_empty", "head": row["id"], "source": source, "tool": None,
-                                 "message": ("head %s still reads filament from %s slot %d, but that slot "
+                                 "message": ("head %s still reads filament from %s, but that slot "
                                              "reads empty: pull the loose strand out of the head and "
                                              "re-insert the spool into the slot"
-                                             % (row["id"], unit_id, int(slot) + 1)),
+                                             % (row["id"], slot_label(letters, unit_id, int(slot)))),
                                  "resume": False}
                     break
         if attention is None and job_active:
@@ -235,13 +275,13 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
                     continue
                 unit_id, slot = source.split(":")
                 what = row.get("name") or row.get("material") or "filament"
-                where = "Slot %d (%s)" % (int(slot) + 1, what)
+                where = "Slot %s (%s)" % (slot_label(letters, unit_id, int(slot)), what)
                 other = None if refilled else same_filament_source(source, topo.wiring, identities, presence)
                 if refilled:
                     text = "%s ran out and has a new spool. Printing continues, then loads the new spool." % where
                 elif other:
-                    text = ("%s ran out. Printing continues, then loads slot %d, which holds the same "
-                            "filament." % (where, int(other.split(":")[1]) + 1))
+                    text = ("%s ran out. Printing continues, then loads %s, which holds the same "
+                            "filament." % (where, source_label(letters, other)))
                 else:
                     text = "%s ran out. Printing continues, then pauses for a new spool." % where
                 attention = {"code": "runout_pending", "head": row["id"], "source": source, "tool": None,
@@ -253,22 +293,23 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
             down = [u["id"] for u in units if not u["connected"]]
             if down:
                 attention = {"code": "unit_disconnected", "head": None, "source": None, "tool": None,
-                             "message": "ACE unit %s is not connected" % ", ".join(down), "resume": False}
+                             "message": "%s %s not connected" % (
+                                 ", ".join(unit_title(letters, u) for u in down),
+                                 "is" if len(down) == 1 else "are"), "resume": False}
 
     if attention is not None:
-        detail = user_text(attention["message"], topo.units, topo.heads)
+        detail = user_text(attention["message"], topo.units, topo.heads, letters)
         source = attention.get("source")
         if attention["code"] == "feed_failed" and source and ":" in source and not source.startswith("external:"):
             # What to do comes first; the measurement detail follows (WM+ review, 2026-11-27: the
             # action was below the fold behind encoder diagnostics).
             unit_id, slot = source.split(":")
             name = (identities.get(source).name if identities.get(source) else "") or ""
-            where = "Slot %d" % (int(slot) + 1)
-            if len(topo.units) > 1:
-                where = "%s slot %d" % (store.unit_names.get(unit_id, unit_id), int(slot) + 1)
+            where = "Slot %s" % slot_label(letters, unit_id, int(slot))
+            attention["detail"] = detail
             detail = ("%s%s is not feeding. Check that the filament end is pushed fully into the slot "
-                      "and the spool turns freely, then press Resume. Details: %s"
-                      % (where, " (%s)" % name if name else "", detail))
+                      "and the spool turns freely, then press Resume."
+                      % (where, " (%s)" % name if name else ""))
         if attention["code"] == "unload_stuck" and attention.get("head"):
             # Same rule for an unload that did not clear the head: say it plainly, name the slot the
             # filament belongs to (the outgoing one, not the one being loaded), then the detail
@@ -280,14 +321,21 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
             slot_text = ""
             if out:
                 unit_id, slot = out.split(":")
-                slot_text = " from slot %d" % (int(slot) + 1) if len(topo.units) <= 1 else \
-                    " from %s slot %d" % (store.unit_names.get(unit_id, unit_id), int(slot) + 1)
+                slot_text = " from %s" % slot_label(letters, unit_id, int(slot))
+            attention["detail"] = detail
             detail = ("%s could not unload the filament%s: it is still at the head. Check that its spool can "
-                      "turn and take the filament back, pull it back by hand if needed, then press Resume. "
-                      "Details: %s" % (where, slot_text, detail))
+                      "turn and take the filament back, pull it back by hand if needed, then press Resume."
+                      % (where, slot_text))
         attention["message"] = detail
+        # `detail` is openACE's own account of what failed, for a log or a "more" view. It is never
+        # needed to act and is not for the main message (owner, 2026-11-28: "excessive internal
+        # details"). Always present, empty when there is nothing beyond the message.
+        attention["detail"] = user_text(str(attention.get("detail") or ""), topo.units, topo.heads, letters)
     job = {"active": bool(job_active),
-           "paused_tool": paused.get("tool") if paused and job_active else None}
+           "paused_tool": paused.get("tool") if paused and job_active else None,
+           # An accepted RESUME that has not finished: "filament" while openACE retries or re-selects,
+           # "printer" while the printer's own resume heats and returns; null otherwise.
+           "resuming": resuming if job_active else None}
     if job_active and job_tools is not None:
         # The ACTIVE print's map, frozen at print start; it can differ from the configured `tools`.
         job["tools"] = {str(t): {"head": d.head, "source": source_key(d)} for t, d in sorted(job_tools.items())}
@@ -299,6 +347,9 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
         # candidates, wiring, the configured map). An open editor re-reads its lookup when it moves.
         "editor_revision": int(editor_revision),
         "busy": _busy(operation, active),
+        # What this build can do that an older one could not; a screen shows a control only when its
+        # name is here. Absent key or absent name = not supported.
+        "features": list(FEATURES),
         "job": job,
         "units": units,
         "heads": heads,
@@ -318,9 +369,22 @@ class UiPublication:
         self._content, self._status = None, {"schema": SCHEMA, "revision": 0}
         self._revision, self._at = 0, None
 
+    #: Optional callable giving the interval to use right now (seconds); MIN_INTERVAL_S otherwise.
+    interval = None
+
+    def invalidate(self):
+        """Something changed: the next read rebuilds, whatever the interval."""
+        self._at = None
+
     def get_status(self, eventtime=None):
         now = self._clock()
-        if self._at is not None and 0 <= now - self._at < self.MIN_INTERVAL_S:
+        wait = self.MIN_INTERVAL_S
+        if self.interval is not None:
+            try:
+                wait = float(self.interval())
+            except Exception:
+                wait = self.MIN_INTERVAL_S
+        if self._at is not None and 0 <= now - self._at < wait:
             return self._status
         self._at = now
         try:

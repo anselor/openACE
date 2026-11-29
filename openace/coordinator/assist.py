@@ -31,6 +31,13 @@ class BufferAssistMixin:
     def _buffer_required(self, d):
         return not d.is_direct and assist_required_while_loading(self.units[d.unit])
 
+    def _print_assist(self, d):
+        """A print keeps this destination's feed assist on. Every unit in buffer mode: an ACE 2
+        because it must (`_buffer_required`), an ACE 1 because the extruder otherwise drags the
+        whole path through an idle unit (owner 2026-11-28). Loading and probing still ask
+        `_buffer_required`: only a unit that holds its filament when idle needs assist to load."""
+        return not d.is_direct and buffer_assist(self.units[d.unit])
+
     def _buffer_mode(self, unit):
         return buffer_assist(unit)
 
@@ -80,12 +87,29 @@ class BufferAssistMixin:
         an unconfirmed stop of a move whose kind openACE does not know (a bounded feed or retract, or
         motion nobody commanded), so the alert says only that, never that assist is running. Both kinds
         clear when a confirmed stop resolves them, and neither depends on the print state (F9)."""
-        alerts = [{"severity": "critical", "kind": "assist_stop_unconfirmed",
-                   "unit": owner.unit, "slot": owner.slot, "head": owner.head,
-                   "message": "openACE cannot stop the feed assist on %s slot %d (%s): its stop is "
-                              "unconfirmed. Power the unit off or unplug it now, then run "
-                              "OPENACE_RECOVER" % (owner.unit, owner.slot, owner.reason)}
-                  for owner in self.buffer_owners.values() if owner.state == ASSIST_UNCERTAIN]
+        alerts = []
+        for owner in self.buffer_owners.values():
+            if owner.state != ASSIST_UNCERTAIN:
+                continue
+            if "connection lost" in str(owner.reason):
+                # The link to the unit dropped (owner, 2026-11-28, unplug test: the screen was told to
+                # "unplug it now" about a unit that had just been unplugged, and Resume was marked
+                # impossible). A lost link is a notice the person can act on, and Resume recovers it.
+                try:
+                    back = bool(self.units[owner.unit].snapshot().connected)
+                except Exception:
+                    back = False
+                alerts.append({"severity": "warning", "kind": "link_lost", "resume": True,
+                               "unit": owner.unit, "slot": owner.slot, "head": owner.head,
+                               "message": ("The ACE reconnected. Press Resume to continue." if back else
+                                           "The ACE is disconnected. Check its USB cable and its power, "
+                                           "then press Resume once it is plugged back in.")})
+                continue
+            alerts.append({"severity": "critical", "kind": "assist_stop_unconfirmed",
+                           "unit": owner.unit, "slot": owner.slot, "head": owner.head,
+                           "message": "openACE cannot stop the feed assist on %s:%d (%s): its stop is "
+                                      "unconfirmed. Power the unit off or unplug it now, then run "
+                                      "OPENACE_RECOVER" % (owner.unit, owner.slot, owner.reason)})
         covered = {(a["unit"], a["slot"]) for a in alerts}
         for unit_id, unit in sorted(self.units.items()):
             for slot in unit.stop_obligations():
@@ -94,7 +118,7 @@ class BufferAssistMixin:
                 covered.add((unit_id, slot))
                 alerts.append({"severity": "warning", "kind": "stop_unconfirmed",
                                "unit": unit_id, "slot": slot, "head": self.topology.head_for_slot(unit_id, slot),
-                               "message": "openACE could not confirm %s slot %d stopped; check it, then "
+                               "message": "openACE could not confirm %s:%d stopped; check it, then "
                                           "run OPENACE_RECOVER" % (unit_id, slot)})
         return alerts
 
@@ -184,7 +208,7 @@ class BufferAssistMixin:
     def _start_buffer(self, d, op, qualification=False, direction="feed"):
         if direction not in ("feed", "rollback"):
             return "assist direction must be feed or rollback"
-        if direction == "feed" and not self._buffer_required(d):
+        if direction == "feed" and not self._buffer_required(d) and not self._print_assist(d):
             return ""
         unit = self.units[d.unit]
         if not self._buffer_mode(unit):

@@ -217,3 +217,45 @@ def test_a_newly_plugged_unit_appears_without_a_scan_command(manual_printer, tmp
     host._scan_candidates(0.0)
     assert host.unit_candidates == [] and len(published) == 2
     assert host._ui_content()["unclaimed_candidates"] == 0
+
+
+def test_unit_remove_with_unmap_is_one_command_and_names_a_head_that_still_holds_its_filament(manual_printer):
+    """WM+ 2026-11-28: the screen removes a unit without dealing in tool numbers. Slots are unassigned
+    first; the only refusal is physical (a head still holding that unit's filament)."""
+    from openace.model.loaded import Evidence, HeadLoad
+    from openace.model.topology import Destination
+    r = manual_printer()
+    r.run('OPENACE_UNIT_ADD UNIT=ace0 GENERATION=ace2 USB_SERIAL=ABSENT_DEVICE')
+    r.run('OPENACE_MAP_TOOL TOOL=5 HEAD=h0 UNIT=ace0 SLOT=3')
+    r.run('OPENACE_MAP_TOOL TOOL=6 HEAD=h1 UNIT=ace0 SLOT=1')
+    r.run('OPENACE_MAP_TOOL TOOL=7 HEAD=h2')                     # a hand-fed tool: not this unit's
+    with pytest.raises(FakeCommandError, match='T5'):
+        r.run('OPENACE_UNIT_REMOVE UNIT=ace0')                    # unchanged without UNMAP
+    d = Destination('h0', 'ace0', 3)
+    identity = r.obj.store.loaded.get('h0').identity
+    r.obj.store.loaded.set('h0', HeadLoad.loaded(d, identity, Evidence.TOOLHEAD_SENSOR))
+    with pytest.raises(FakeCommandError, match='Head 1 still holds filament from ACE A; unload it first'):
+        r.run('OPENACE_UNIT_REMOVE UNIT=ace0 UNMAP=1')
+    assert r.obj.store.default_map.get(5) is not None
+    r.obj.store.loaded.set('h0', HeadLoad.empty(Evidence.USER_CONFIRMED))
+    r.run('OPENACE_UNIT_REMOVE UNIT=ace0 UNMAP=1')
+    assert r.obj.units == {} and r.obj.store.topology.units == {}
+    assigned = r.obj.store.default_map.assigned()
+    assert 5 not in assigned and 6 not in assigned and assigned[7].is_direct
+
+
+def test_unit_add_saves_the_detected_generation_when_none_is_given(manual_printer, monkeypatch):
+    """A screen adopts a unit with only its USB key. Without the generation saved, an ACE 1 read back
+    as the default ACE 2 and would never bind."""
+    from openace.transport.discovery import PortCandidate
+    r = manual_printer()
+    found = [PortCandidate('/dev/tty-one', '28e9', '018a', 'ace', serial_number='ONE')]
+    monkeypatch.setattr(r.obj.runtime, 'discover', lambda *args: list(found))
+    monkeypatch.setattr(r.obj.runtime.UnitRuntime, 'open', lambda rt, on_done, **kw: None)
+    r.run('OPENACE_UNIT_ADD UNIT=ace0 USB_SERIAL=ONE')
+    assert r.obj.store.registrations['ace0']['generation'] == 'ace'
+    assert r.obj.store.topology.units['ace0'].generation == 'ace'
+    r.run('OPENACE_UNIT_ADD UNIT=ace1 USB_SERIAL=NOT_ATTACHED')       # unplugged: nothing to detect
+    assert 'generation' not in r.obj.store.registrations['ace1']
+    r.run('OPENACE_UNIT_ADD UNIT=ace2 GENERATION=ace2 USB_SERIAL=OTHER')   # an explicit value wins
+    assert r.obj.store.registrations['ace2']['generation'] == 'ace2'

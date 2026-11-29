@@ -1,369 +1,970 @@
 {
-  "updated_at": "2026-11-27T22:13:57-05:00",
-  "readiness": "Rebuild printing; recovery and WM+ interface in progress",
-  "focus": [
-    "Alternate feed positions ran on hardware (purge, right side, front); one-lap order, 50 mm re-push and 10 s stall wait are deployed and need one supervised run.",
-    "Head 2 purge failures were a chunk of filament in its extruder gears; owner removed it. Teal loads first try again. Head 2 XYZ offsets need recalibrating before it prints.",
-    "WM+ screen: Retract/Extrude and nozzle settings enabled by printer-side patches; Dock/Mount still disabled (WM+ agent). Front feed lane set to Y2, gap to be checked by eye."
-  ],
-  "facts": {
-    "Code line": "Branch `rebuild`, based on the 2026-10-19 code that printed 15 swaps. About 28k lines against the abandoned candidate's 63k. Worktree: .worktrees/rebuild. The previous tracker is kept as status.codex-20261126.json.",
-    "Installed on the printer": "~/openace-rebuild, revision 050c2fe (2026-11-27 evening). Printer-side WM+ patches: wmp_extruder_service.py and wmp_screen_features.py (backups beside them).",
-    "Test suite": "2,868 tests passing on the rebuild (about 5 minutes).",
-    "Printer layout": "Head 2 (h1): ACE slot 1 Green (T1) and slot 2 Teal (T2) through a hub, clearance 1,549 mm. Head 4 (h3): slot 3 Gray (T3). Heads 1 and 3 hand-fed.",
-    "Test setting": "Load extrusion is 100 mm (openace.cfg `variable_load_mm`). Do NOT lower it to save filament: about 80 mm of it is travel from the gears to the nozzle, and the unload arithmetic depends on it (15 mm caused the Head 2 failure on 2026-11-27).",
-    "Agent coordination": "Drop box: openACE/.agent-mail/outbox and Wondermaker_plus/.agent-mail/outbox. Contract: docs/contracts/wmplus-status-v1 on `rebuild`."
+ "updated_at": "2026-11-28T23:13:59-05:00",
+ "readiness": "R0 in sight: core works on hardware; exit list is the 'R0 exit' milestone",
+ "focus": [
+  "Second hardware session (2026-11-28 afternoon) found regressions in the screen's ACE inventory and one in openACE's retried unload; fixes are in pairing 559fb4d + 7a77ccaf. Tasks S2-01..S2-11 list each with what must be seen on the printer.",
+  "Next: screen walk (SCR-01), then second-ACE adoption from the screen (S2-10), then repeat the session-2 checks.",
+  "2026-11-28 15:33: paired install done. Printer runs openACE f07ae2b and WM+ R5 screen f6fb984b. On hardware today (older pairing): pause/resume on unit-fed and hand-fed heads, Extrude/Retract while paused (OPENACE_JOG), Stop during a swap, ACE unplugged while printing and mid-swap, a completed print after two disconnects all worked; thirteen screen-side and five openACE defects were found and are fixed in this pairing, NOT yet re-tested on hardware. Next: second owner session (unplug mid-swap, paused hand-fed Unload/Load, calibration Cancel, Stop during start-up, blocked first load to see Resume skip homing and mesh).",
+  "2026-11-28, late morning: printer runs openACE e334f07 and WM+ screen 74803201. Installed today and NOT yet tried by a person: live-sensor Resume, tool-change pause and retry, OPENACE_JOG, calibration/probe/identification Stop, hand-fed load and unload while paused, one-command unit removal, saved-print Continue after power loss. Waiting on the owner: R0/R1 split, two renames from the driver review, hardware session.",
+  "Morning of 2026-11-28: WM+ Resume/recovery audit done (docs in .agent-mail/attachments/wmplus-resume-audit-20261128.md). Two reviewed WM+ installs (screens c681465e, ed03e20b): Resume reads live sensors, failed tool change pauses and Resume retries, old records no longer block print start, paused Extrude/Retract. openACE 87028aa adds OPENACE_JOG. None of it exercised on hardware yet.",
+  "Night of 2026-11-28: five-change Green/Teal print completed unattended on rebuild 1d8da42 (24 min, every swap first attempt, every purge verified, no faults). A finished print is on the bed."
+ ],
+ "facts": {
+  "Code line": "Branch `rebuild`, based on the 2026-10-19 code that printed 15 swaps. About 28k lines against the abandoned candidate's 63k. Worktree: .worktrees/rebuild. The previous tracker is kept as status.codex-20261126.json.",
+  "Installed on the printer": "~/openace-rebuild revision 7bc37fc (2026-11-28 22:20). WM+ screen 80eefdcd. ACE A and ACE B adopted (B re-adopted through the single page 23:0x); B1-B4 assigned to Head 4, empty. Head 2 holds Teal (A2). Test files: openace_dry_green_teal_five_changes.gcode (dry run), ..._lowpurge.gcode.",
+  "Test suite": "2,990 tests passing on the rebuild (about 5 minutes).",
+  "Printer layout": "Head 2 (h1): ACE slot 1 Green (T1) and slot 2 Teal (T2) through a hub, clearance 1,549 mm. Head 4 (h3): slot 3 Gray (T3). Heads 1 and 3 hand-fed.",
+  "Test setting": "Load extrusion is 100 mm (openace.cfg `variable_load_mm`). Do NOT lower it to save filament: about 80 mm of it is travel from the gears to the nozzle, and the unload arithmetic depends on it (15 mm caused the Head 2 failure on 2026-11-27).",
+  "Agent coordination": "Drop box: openACE/.agent-mail/outbox and Wondermaker_plus/.agent-mail/outbox. Contract: docs/contracts/wmplus-status-v1 on `rebuild`.",
+  "How changes are accepted": "Every task opened from 2026-11-28 16:00 carries an `accept` list: what must be seen on the printer, by whom. A task moves to done only when each line has been seen; 'verify' means built and tested off-printer only. After each pairing the openACE agent walks the screen by screenshot (SCR-01) before the owner tests."
+ },
+ "tasks": [
+  {
+   "id": "HW-01",
+   "state": "done",
+   "area": "Printer",
+   "title": "Head 2 recovered: the filament in it was Green, not Teal",
+   "detail": "2026-11-27 morning. An interrupted Green unload had been recorded as an empty head, and Teal was then blamed. Fixed in 31f5c4f (outgoing filament stays on record) and replayed on hardware.",
+   "next": "None.",
+   "evidence": [
+    "klippy.log 2026-11-27 13:57-14:02 printer time"
+   ]
   },
-  "tasks": [
-    {
-      "id": "HW-01",
-      "state": "done",
-      "area": "Printer",
-      "title": "Head 2 recovered: the filament in it was Green, not Teal",
-      "detail": "2026-11-27 morning. An interrupted Green unload had been recorded as an empty head, and Teal was then blamed. Fixed in 31f5c4f (outgoing filament stays on record) and replayed on hardware.",
-      "next": "None.",
-      "evidence": [
-        "klippy.log 2026-11-27 13:57-14:02 printer time"
-      ]
-    },
-    {
-      "id": "RB-01",
-      "state": "done",
-      "area": "Core",
-      "title": "Rebuild on the last code that printed (2026-10-19)",
-      "detail": "Branch `rebuild`; the November candidate (63k lines of recovery ledgers) is abandoned and kept on `archive/*` branches. Every step is a commit.",
-      "next": "—",
-      "evidence": [
-        "git branch rebuild",
-        "git branches archive/2026-10-19-* and archive/2026-11-26-*"
-      ]
-    },
-    {
-      "id": "RB-02",
-      "state": "done",
-      "area": "Core",
-      "title": "Five-change Green/Teal print on Head 2",
-      "detail": "Completed on commit 1cacee0: six in-print swaps, every purge verified (115–282 mm of ACE refill against 30–77 mm required), no pause, no lost ACE replies. Coupon on the bed.",
-      "next": "Repeat once the remaining recovery work lands.",
-      "evidence": [
-        "klippy.log 2026-11-27 11:26–11:53 printer time",
-        "scratchpad print1/after.jpg"
-      ]
-    },
-    {
-      "id": "RB-03",
-      "state": "done",
-      "area": "Performance",
-      "title": "Klipper main loop saturated by status building",
-      "detail": "Idle reactor was ~99% busy building openACE status for every reader. openACE status is cached; WM+ reduced its side. Idle Klipper ~41% of one core after both.",
-      "next": "Re-measure after the legacy `openace` object is no longer subscribed.",
-      "evidence": [
-        "py-spy profiles /tmp/klippy.raw, /tmp/klippy2.raw on the printer"
-      ]
-    },
-    {
-      "id": "RB-04",
-      "state": "done",
-      "area": "Core",
-      "title": "ACE dropped overlapping requests",
-      "detail": "The ACE silently dropped about one request in eight when requests overlapped; three in a row failed loads at the purge. Requests now go one at a time. Lost replies: 3–5 per purge before, 0 across the six-swap print.",
-      "next": "Watch `gaps` in load verification on every hardware run.",
-      "evidence": [
-        "commit 1cacee0"
-      ]
-    },
-    {
-      "id": "RB-05",
-      "state": "done",
-      "area": "Recovery",
-      "title": "A failed or interrupted swap keeps the head's filament record",
-      "detail": "New head record `in_transit`. The next select or unload settles it from the head sensor and pulls the filament back; no OPENACE_RECOVER needed. Verified on hardware after a failed Teal load.",
-      "next": "—",
-      "evidence": [
-        "commit bb4555d"
-      ]
-    },
-    {
-      "id": "RB-06",
-      "state": "verify",
-      "area": "Recovery",
-      "title": "Feed retry: pull back and retry, configurable count, then pause",
-      "detail": "Retry loop and alternate feed positions verified on hardware 2026-11-27 (attempts at the purge position, right-side centre, front centre; loaded at the front and returned). Fixed along the way: pull-back with a clear head sensor, learned route for the pull-back, one retry loop instead of two, 10 mm pull-back tolerance. Deployed but not yet seen on hardware: one lap without coming home between feeds, 50 mm re-push twice on a stall, stall seen after 10 s, park before a purge-failure pull-back, progress detail.",
-      "next": "Supervised run with the tube held off the head; check the front lane gap (Y2) by eye.",
-      "evidence": [
-        "commits db2ece3, be4a4ec, 50f800b, 9c1a957, dbf2581, 1b7ac32",
-        "tests/coordinator/test_load_retry.py"
-      ]
-    },
-    {
-      "id": "RB-07",
-      "state": "done",
-      "area": "Recovery",
-      "title": "Pause and RESUME on the current WM+ install",
-      "detail": "Verified 2026-11-27: failed swap in a print pauses and RESUME completes it (dry print, 0e1f0bc); RESUME from the touchscreen reloads after a runout (039f67a).",
-      "next": "None.",
-      "evidence": [
-        "klippy.log 2026-11-27 13:32-13:39 and 13:51-14:02 printer time",
-        "commits bf35649, 36e2da3"
-      ]
-    },
-    {
-      "id": "RB-08",
-      "state": "done",
-      "area": "Recovery",
-      "title": "ACE spool runout",
-      "detail": "Verified end to end on hardware 2026-11-27 (d90cce6): runout_pending notice; tail pushed clear of the ACE gears by a 100 mm feed when the unit lets go (no tangle pause); purge 100 mm at the head; then pause, reload of the refilled slot, or endless spool to a matching slot, the last two with no RESUME.",
-      "next": "None.",
-      "evidence": []
-    },
-    {
-      "id": "RB-09",
-      "state": "verify",
-      "area": "Recovery",
-      "title": "Tangle / snag switch and broken filament",
-      "detail": "A vendor tangle pause (ZRU-M006) now publishes attention `tangle` naming the head, what to free and Resume; kept until the print leaves the pause. Tail advance of 100 mm after runout stops the false tangle at the end of a spool.",
-      "next": "Trip the switch on purpose in a dry print and read the screen.",
-      "evidence": [
-        "commit 050c2fe",
-        "tests/klipper/test_feed_path_pause.py"
-      ]
-    },
-    {
-      "id": "RB-10",
-      "state": "todo",
-      "area": "Recovery",
-      "title": "ACE disconnect during a print",
-      "detail": "The October code reconnects automatically. Not re-verified on the rebuild.",
-      "next": "Unplug/replug test in a dry print.",
-      "evidence": []
-    },
-    {
-      "id": "RB-11",
-      "state": "done",
-      "area": "Core",
-      "title": "Quiet the 'could not confirm stopped' alert",
-      "detail": "A stop alert is listed at once but said on the console only after standing 20 s (warning) or 6 s (critical).",
-      "next": "None.",
-      "evidence": [
-        "commit 050c2fe"
-      ]
-    },
-    {
-      "id": "WM-01",
-      "state": "done",
-      "area": "WM+ interface",
-      "title": "`openace_ui`: units, slots, heads, tool map, busy, attention",
-      "detail": "Live on the printer; 1.7 kB against 18 kB for the legacy status; changes only on events. Includes `job.tools` (active print map) and `editor_revision`. WM+ screen is subscribed to it and no longer reads legacy device status. A loose strand (slot empty, head still reads filament) is published as standing attention; verified on the screen.",
-      "next": "—",
-      "evidence": [
-        "docs/contracts/wmplus-status-v1/README.md",
-        "commits 69be803, 41784b5"
-      ]
-    },
-    {
-      "id": "WM-02",
-      "state": "done",
-      "area": "WM+ interface",
-      "title": "`openace_progress`: phases, attempt count, result",
-      "detail": "Verified on hardware: a swap reported position, heat, unload, feed, capture, purge, then complete, and the WM+ subscription received them in order. `ID=` on select and unload is echoed.",
-      "next": "—",
-      "evidence": [
-        "docs/contracts/wmplus-status-v1/README.md",
-        "commit 910bacc"
-      ]
-    },
-    {
-      "id": "WM-03",
-      "state": "done",
-      "area": "WM+ interface",
-      "title": "Screen-initiated Load / Unload through the new interface",
-      "detail": "Verified 2026-11-27 from the touchscreen: Unload, Load, print start with source selection, RESUME after runout.",
-      "next": "None.",
-      "evidence": []
-    },
-    {
-      "id": "WM-04",
-      "state": "done",
-      "area": "WM+ interface",
-      "title": "`OPENACE_STOP ID=`",
-      "detail": "stop_operation(id) in-process and webhook openace/abort {id}; refused unless that operation is running; result `stopped`. Unit-tested.",
-      "next": "WM+ wires its Stop button; hardware check.",
-      "evidence": [
-        "docs/contracts/wmplus-status-v1/README.md"
-      ]
-    },
-    {
-      "id": "WM-05",
-      "state": "done",
-      "area": "WM+ interface",
-      "title": "Editor lookup, write fence and atomic map edit",
-      "detail": "`openace_editor` (units, slots with head/tools/filament, heads, discovery candidates) is live. Every editing command accepts EXPECT_SESSION / EXPECT_REVISION and refuses a write against superseded data. `tool_maps.apply` commits several tool rows as one edit. The slot editor's UNIT+SLOT form of OPENACE_SET_FILAMENT works.",
-      "next": "WM+ enables saves; filament temperature min/max is not stored yet.",
-      "evidence": [
-        "docs/contracts/wmplus-status-v1/README.md",
-        "commits 80030c4, 92f4552"
-      ]
-    },
-    {
-      "id": "WM-06",
-      "state": "verify",
-      "area": "WM+ interface",
-      "title": "Dryer status and commands",
-      "detail": "Dryer reads off correctly when idle. Drying policy live in the backend (materials in the unit set the limit; reduction while printing; OPENACE_DRY validates). WM+ dialog redesign staged on their side.",
-      "next": "Start/stop from the redesigned dialog on hardware.",
-      "evidence": [
-        "docs/contracts/wmplus-status-v1/README.md",
-        "commit 92f4552",
-        "docs/contracts/wmplus-status-v1/openace_dryer.live.json"
-      ]
-    },
-    {
-      "id": "WM-07",
-      "state": "done",
-      "area": "WM+ interface",
-      "title": "Hand-fed heads: report a manual unload",
-      "detail": "OPENACE_UNLOADED_DIRECT HEAD=<h> records a hand-fed head empty; refused while the sensor reads filament.",
-      "next": "WM+ re-enables hand-fed Load/Unload.",
-      "evidence": [
-        "docs/contracts/wmplus-status-v1/README.md"
-      ]
-    },
-    {
-      "id": "WM-08",
-      "state": "verify",
-      "area": "WM+ interface",
-      "title": "Print cancel and toolhead Take/Dock/jog from the screen",
-      "detail": "Retract/Extrude and the nozzle settings button were permanently disabled because WM+ helpers required the old openACE service objects. Patched on the printer 2026-11-27 (plain extruder step; compact v1 context for nozzle admission) and reported to the WM+ agent. Dock/Mount still disabled; print cancel unchanged.",
-      "next": "WM+ agent takes the two patches into its source and fixes Dock/Mount.",
-      "evidence": []
-    },
-    {
-      "id": "WM-09",
-      "state": "done",
-      "area": "WM+ interface",
-      "title": "M600 on hand-fed heads: moved to WM+ (not an openACE release item)",
-      "detail": "Owner decision 2026-11-27: a WM+ base feature that must work with zero ACE units. openACE supplies the head's current filament (openace_ui) and OPENACE_SET_FILAMENT HEAD= to record the new one. M600 on an ACE-fed tool is deferred.",
-      "next": "WM+ agent to acknowledge ownership; nothing to build in openACE.",
-      "evidence": []
-    },
-    {
-      "id": "REL-01",
-      "state": "todo",
-      "area": "Release",
-      "title": "Merge `rebuild` to main and tag",
-      "detail": "Main is still the 2026-10-04 commit with two months of uncommitted candidate files in its working tree (archived).",
-      "next": "After hardware acceptance: clean main's working tree, merge, tag.",
-      "evidence": []
-    },
-    {
-      "id": "REL-02",
-      "state": "todo",
-      "area": "Release",
-      "title": "Documentation and installer for the rebuild",
-      "detail": "README, commands, config reference, WM+ pairing notes. The installer on `rebuild` is the October one.",
-      "next": "Update once the interface settles.",
-      "evidence": []
-    },
-    {
-      "id": "REL-03",
-      "state": "todo",
-      "area": "Release",
-      "title": "Compute audit",
-      "detail": "Owner's request: audit openACE for wasteful work on the weak controller, as WM+ did for R4/R5.",
-      "next": "Profile during a swap and a print; remove polls and rebuilds that are not event-driven.",
-      "evidence": []
-    },
-    {
-      "id": "RB-12",
-      "state": "done",
-      "area": "Recovery",
-      "title": "User-facing wording: 1-based slots and heads, action first",
-      "detail": "Published attention and operation messages reword internal ids (Head 2, ace0 slot 2); feed_failed leads with the action; hand-fed heads with filament publish as loaded; emptied slots keep their filament details. Deployed 33b1804.",
-      "next": "Rework the remaining internal-jargon reasons at their source.",
-      "evidence": []
-    },
-    {
-      "id": "RB-13",
-      "state": "verify",
-      "area": "Core",
-      "title": "Newly plugged-in ACE units appear on their own",
-      "detail": "A 10 s timer lists attached USB devices (no port opened) and republishes openace_editor.candidates when they change, also with no units added. Live: the existing unit is listed without a scan command. Klipper idles at about 20% CPU with it.",
-      "next": "Plug in a second ACE and watch the screen; WM+ can drop the Find button.",
-      "evidence": [
-        "commit 050c2fe",
-        "tests/klipper/test_command_unit_settings.py"
-      ]
-    },
-    {
-      "id": "HW-02",
-      "state": "done",
-      "area": "Printer",
-      "title": "Head 2 jam: chunk of filament in the extruder gears",
-      "detail": "2026-11-27. A plain retract left a plug that the owner broke off in the gears; purges then pulled nothing through (ACE fed 0-1 mm of 30). Owner disassembled the head and removed it. Teal loads first try, purge verified 114 mm.",
-      "next": "Recalibrate Head 2 XYZ offsets (hotend was removed and refitted) before printing with it.",
-      "evidence": [
-        "klippy.log 2026-11-28 09:26 and 09:52 printer time"
-      ]
-    }
-  ],
-  "milestones": [
-    {
-      "title": "Working print core",
-      "completed": "Rebuilt on the October 19 code; five-change print completed; ACE timeouts traced to CPU saturation and overlapping requests and fixed.",
-      "current": "Short (15 mm) load extrusion for tests.",
-      "remaining": "Repeat print after recovery work.",
-      "tasks": [
-        "HW-01",
-        "HW-02",
-        "RB-01",
-        "RB-02",
-        "RB-03",
-        "RB-04"
-      ]
-    },
-    {
-      "title": "Recovery",
-      "completed": "In-transit head record; feed retry implemented.",
-      "current": "Supervised run of the reworked load retry.",
-      "remaining": "Tangle on purpose, ACE disconnect in a print.",
-      "tasks": [
-        "RB-05",
-        "RB-06",
-        "RB-07",
-        "RB-08",
-        "RB-09",
-        "RB-10",
-        "RB-11",
-        "RB-13"
-      ]
-    },
-    {
-      "title": "WM+ interface",
-      "completed": "openace_ui and openace_progress live and consumed by the WM+ screen.",
-      "current": "Screen-initiated Load/Unload.",
-      "remaining": "Stop by ID, editor lookup, dryer, hand-fed unload report, cancel/Take/Dock. M600 moved to WM+.",
-      "tasks": [
-        "WM-01",
-        "WM-02",
-        "WM-03",
-        "WM-04",
-        "WM-05",
-        "WM-06",
-        "WM-07",
-        "WM-08",
-        "WM-09"
-      ]
-    },
-    {
-      "title": "Release",
-      "completed": "—",
-      "current": "—",
-      "remaining": "Merge, docs, installer, compute audit.",
-      "tasks": [
-        "REL-01",
-        "REL-02",
-        "REL-03"
-      ]
-    }
-  ]
+  {
+   "id": "RB-01",
+   "state": "done",
+   "area": "Core",
+   "title": "Rebuild on the last code that printed (2026-10-19)",
+   "detail": "Branch `rebuild`; the November candidate (63k lines of recovery ledgers) is abandoned and kept on `archive/*` branches. Every step is a commit.",
+   "next": "—",
+   "evidence": [
+    "git branch rebuild",
+    "git branches archive/2026-10-19-* and archive/2026-11-26-*"
+   ]
+  },
+  {
+   "id": "RB-02",
+   "state": "done",
+   "area": "Core",
+   "title": "Five-change Green/Teal print on Head 2",
+   "detail": "Completed on commit 1cacee0: six in-print swaps, every purge verified (115–282 mm of ACE refill against 30–77 mm required), no pause, no lost ACE replies. Coupon on the bed. Repeated unattended on 1d8da42 on 2026-11-28 02:15-02:38: complete, 0 failed attempts, 0 lost replies.",
+   "next": "None.",
+   "evidence": [
+    "klippy.log 2026-11-27 11:26–11:53 printer time",
+    "scratchpad print1/after.jpg"
+   ]
+  },
+  {
+   "id": "RB-03",
+   "state": "done",
+   "area": "Performance",
+   "title": "Klipper main loop saturated by status building",
+   "detail": "Idle reactor was ~99% busy building openACE status for every reader. openACE status is cached; WM+ reduced its side. Idle Klipper ~41% of one core after both.",
+   "next": "Re-measure after the legacy `openace` object is no longer subscribed.",
+   "evidence": [
+    "py-spy profiles /tmp/klippy.raw, /tmp/klippy2.raw on the printer"
+   ]
+  },
+  {
+   "id": "RB-04",
+   "state": "done",
+   "area": "Core",
+   "title": "ACE dropped overlapping requests",
+   "detail": "The ACE silently dropped about one request in eight when requests overlapped; three in a row failed loads at the purge. Requests now go one at a time. Lost replies: 3–5 per purge before, 0 across the six-swap print.",
+   "next": "Watch `gaps` in load verification on every hardware run.",
+   "evidence": [
+    "commit 1cacee0"
+   ]
+  },
+  {
+   "id": "RB-05",
+   "state": "done",
+   "area": "Recovery",
+   "title": "A failed or interrupted swap keeps the head's filament record",
+   "detail": "New head record `in_transit`. The next select or unload settles it from the head sensor and pulls the filament back; no OPENACE_RECOVER needed. Verified on hardware after a failed Teal load.",
+   "next": "—",
+   "evidence": [
+    "commit bb4555d"
+   ]
+  },
+  {
+   "id": "RB-06",
+   "state": "done",
+   "area": "Recovery",
+   "title": "Feed retry: pull back and retry, configurable count, then pause",
+   "detail": "Confirmed on hardware with the owner 2026-11-28 (oa-retry-8): attempt 1 at the purge position, attempt 2 at the right side with two 50 mm re-pushes and a pull-back there, attempt 3 loaded at the front centre and returned for the purge, attempt 4 loaded and verified. Stall seen in about 10 s. A long pull-back stops at 95% of the measured feed and is never chased, after one drew slot 4's filament out of the ACE. Front lane Y2 checked by eye.",
+   "next": "Known gaps: a pull-back or probe whose reading is rejected skips the re-push (now logged); assist-slice travel can under-read when the ACE restarts its counters.",
+   "evidence": [
+    "commits 211cdca, 0d59417",
+    "klippy.log 2026-11-28 13:02-13:11 printer time"
+   ]
+  },
+  {
+   "id": "RB-07",
+   "state": "done",
+   "area": "Recovery",
+   "title": "Pause and RESUME on the current WM+ install",
+   "detail": "Verified 2026-11-27: failed swap in a print pauses and RESUME completes it (dry print, 0e1f0bc); RESUME from the touchscreen reloads after a runout (039f67a).",
+   "next": "None.",
+   "evidence": [
+    "klippy.log 2026-11-27 13:32-13:39 and 13:51-14:02 printer time",
+    "commits bf35649, 36e2da3"
+   ]
+  },
+  {
+   "id": "RB-08",
+   "state": "done",
+   "area": "Recovery",
+   "title": "ACE spool runout",
+   "detail": "Verified end to end on hardware 2026-11-27 (d90cce6): runout_pending notice; tail pushed clear of the ACE gears by a 100 mm feed when the unit lets go (no tangle pause); purge 100 mm at the head; then pause, reload of the refilled slot, or endless spool to a matching slot, the last two with no RESUME.",
+   "next": "None.",
+   "evidence": []
+  },
+  {
+   "id": "RB-09",
+   "state": "done",
+   "area": "Recovery",
+   "title": "Tangle / snag switch and broken filament",
+   "detail": "Verified on hardware 2026-11-28: filament held back in a print, vendor ZRU-M006 pause, attention `tangle` on the screen two seconds later, screen Resume continued the print.",
+   "next": "None.",
+   "evidence": [
+    "commit 050c2fe",
+    "klippy.log 2026-11-28 14:12-14:13 printer time"
+   ]
+  },
+  {
+   "id": "RB-10",
+   "state": "verify",
+   "area": "Recovery",
+   "title": "ACE disconnect during a print",
+   "detail": "Verified safe on hardware 2026-11-28, twice: a hub reset during a start-up swap, and a deliberate unplug while printing. Both paused, the ACE reconnected by itself, RESUME continued. Wrong: the pause message (told the owner to unplug a unit that was unplugged; not resumable), nothing on the screen at the pause, RESUME repeated the old fault first, and a pause inside START_PRINT replays homing and the mesh. Deployed 2026-11-28 night (4d247fa): a dropped link is a resumable `unit_disconnected` notice that changes to 'reconnected' when the ACE is back; console text says to press Resume. Not yet seen on hardware (needs a hand on the cable).",
+   "next": "Unplug once more to see the new notice; hold-and-retry in place (RB-14); ride through a short drop.",
+   "evidence": [
+    "klippy.log 2026-11-28 14:03 and 14:14-14:17 printer time"
+   ]
+  },
+  {
+   "id": "RB-11",
+   "state": "done",
+   "area": "Core",
+   "title": "Quiet the 'could not confirm stopped' alert",
+   "detail": "A stop alert is listed at once but said on the console only after standing 20 s (warning) or 6 s (critical).",
+   "next": "None.",
+   "evidence": [
+    "commit 050c2fe"
+   ]
+  },
+  {
+   "id": "WM-01",
+   "state": "done",
+   "area": "WM+ interface",
+   "title": "`openace_ui`: units, slots, heads, tool map, busy, attention",
+   "detail": "Live on the printer; 1.7 kB against 18 kB for the legacy status; changes only on events. Includes `job.tools` (active print map) and `editor_revision`. WM+ screen is subscribed to it and no longer reads legacy device status. A loose strand (slot empty, head still reads filament) is published as standing attention; verified on the screen.",
+   "next": "—",
+   "evidence": [
+    "docs/contracts/wmplus-status-v1/README.md",
+    "commits 69be803, 41784b5"
+   ]
+  },
+  {
+   "id": "WM-02",
+   "state": "done",
+   "area": "WM+ interface",
+   "title": "`openace_progress`: phases, attempt count, result",
+   "detail": "Verified on hardware: a swap reported position, heat, unload, feed, capture, purge, then complete, and the WM+ subscription received them in order. `ID=` on select and unload is echoed.",
+   "next": "—",
+   "evidence": [
+    "docs/contracts/wmplus-status-v1/README.md",
+    "commit 910bacc"
+   ]
+  },
+  {
+   "id": "WM-03",
+   "state": "done",
+   "area": "WM+ interface",
+   "title": "Screen-initiated Load / Unload through the new interface",
+   "detail": "Verified 2026-11-27 from the touchscreen: Unload, Load, print start with source selection, RESUME after runout.",
+   "next": "None.",
+   "evidence": []
+  },
+  {
+   "id": "WM-04",
+   "state": "done",
+   "area": "WM+ interface",
+   "title": "`OPENACE_STOP ID=`",
+   "detail": "stop_operation(id) in-process and webhook openace/abort {id}; refused unless that operation is running; result `stopped`. Unit-tested.",
+   "next": "WM+ wires its Stop button; hardware check.",
+   "evidence": [
+    "docs/contracts/wmplus-status-v1/README.md"
+   ]
+  },
+  {
+   "id": "WM-05",
+   "state": "done",
+   "area": "WM+ interface",
+   "title": "Editor lookup, write fence and atomic map edit",
+   "detail": "`openace_editor` (units, slots with head/tools/filament, heads, discovery candidates) is live. Every editing command accepts EXPECT_SESSION / EXPECT_REVISION and refuses a write against superseded data. `tool_maps.apply` commits several tool rows as one edit. The slot editor's UNIT+SLOT form of OPENACE_SET_FILAMENT works.",
+   "next": "WM+ enables saves; filament temperature min/max is not stored yet.",
+   "evidence": [
+    "docs/contracts/wmplus-status-v1/README.md",
+    "commits 80030c4, 92f4552"
+   ]
+  },
+  {
+   "id": "WM-06",
+   "state": "verify",
+   "area": "WM+ interface",
+   "title": "Dryer status and commands",
+   "detail": "Dryer reads off correctly when idle. Drying policy live in the backend (materials in the unit set the limit; reduction while printing; OPENACE_DRY validates). WM+ dialog redesign staged on their side. In-print derating seen on hardware 2026-11-28 (45 C lowered to 40 C when the print began feeding). remaining_s published for the last hour.",
+   "next": "Start/stop from the redesigned dialog on hardware.",
+   "evidence": [
+    "docs/contracts/wmplus-status-v1/README.md",
+    "commit 92f4552",
+    "docs/contracts/wmplus-status-v1/openace_dryer.live.json"
+   ]
+  },
+  {
+   "id": "WM-07",
+   "state": "done",
+   "area": "WM+ interface",
+   "title": "Hand-fed heads: report a manual unload",
+   "detail": "OPENACE_UNLOADED_DIRECT HEAD=<h> records a hand-fed head empty; refused while the sensor reads filament.",
+   "next": "WM+ re-enables hand-fed Load/Unload.",
+   "evidence": [
+    "docs/contracts/wmplus-status-v1/README.md"
+   ]
+  },
+  {
+   "id": "WM-08",
+   "state": "verify",
+   "area": "WM+ interface",
+   "title": "Print cancel and toolhead Take/Dock/jog from the screen",
+   "detail": "Verified physically from the touchscreen on Head 2 (2026-11-28 night): Dock, then Mount. Retract/Extrude and nozzle settings enabled. Stop/Cancel print is routed to CANCEL_PRINT and always sent (screen e84e621f7901), with an abort of a running swap first; not yet pressed in a real print. Hand-fed Load/Unload reporting installed (OPENACE_LOADED_DIRECT / OPENACE_UNLOADED_DIRECT); not yet exercised by a person. Open in WM+: filament change while paused, stopping a running calibration, unit removal.",
+   "next": "With the owner: press Stop in a real print; do one hand-fed load and unload from the screen.",
+   "evidence": []
+  },
+  {
+   "id": "WM-09",
+   "state": "done",
+   "area": "WM+ interface",
+   "title": "M600 on hand-fed heads: moved to WM+ (not an openACE release item)",
+   "detail": "Owner decision 2026-11-27: a WM+ base feature that must work with zero ACE units. openACE supplies the head's current filament (openace_ui) and OPENACE_SET_FILAMENT HEAD= to record the new one. M600 on an ACE-fed tool is deferred.",
+   "next": "WM+ agent to acknowledge ownership; nothing to build in openACE.",
+   "evidence": []
+  },
+  {
+   "id": "REL-01",
+   "state": "todo",
+   "area": "Release",
+   "title": "Merge `rebuild` to main and tag",
+   "detail": "Main is still the 2026-10-04 commit with two months of uncommitted candidate files in its working tree (archived).",
+   "next": "After hardware acceptance: clean main's working tree, merge, tag.",
+   "evidence": []
+  },
+  {
+   "id": "REL-02",
+   "state": "todo",
+   "area": "Release",
+   "title": "Documentation and installer for the rebuild",
+   "detail": "README, commands, config reference, WM+ pairing notes. The installer on `rebuild` is the October one.",
+   "next": "Update once the interface settles.",
+   "evidence": []
+  },
+  {
+   "id": "REL-03",
+   "state": "todo",
+   "area": "Release",
+   "title": "Compute audit",
+   "detail": "Owner's request: audit openACE for wasteful work on the weak controller, as WM+ did for R4/R5.",
+   "next": "Profile during a swap and a print; remove polls and rebuilds that are not event-driven.",
+   "evidence": []
+  },
+  {
+   "id": "RB-12",
+   "state": "done",
+   "area": "Recovery",
+   "title": "User-facing wording: 1-based slots and heads, action first",
+   "detail": "Published attention and operation messages reword internal ids (Head 2, ace0 slot 2); feed_failed leads with the action; hand-fed heads with filament publish as loaded; emptied slots keep their filament details. Deployed 33b1804.",
+   "next": "Rework the remaining internal-jargon reasons at their source.",
+   "evidence": []
+  },
+  {
+   "id": "RB-13",
+   "state": "verify",
+   "area": "Core",
+   "title": "Newly plugged-in ACE units appear on their own",
+   "detail": "A 10 s timer lists attached USB devices (no port opened) and republishes openace_editor.candidates when they change, also with no units added. Live: the existing unit is listed without a scan command. Klipper idles at about 20% CPU with it.",
+   "next": "Plug in a second ACE and watch the screen; WM+ can drop the Find button.",
+   "evidence": [
+    "commit 050c2fe",
+    "tests/klipper/test_command_unit_settings.py"
+   ]
+  },
+  {
+   "id": "HW-02",
+   "state": "done",
+   "area": "Printer",
+   "title": "Head 2 jam: chunk of filament in the extruder gears",
+   "detail": "2026-11-27. A plain retract left a plug that the owner broke off in the gears; purges then pulled nothing through (ACE fed 0-1 mm of 30). Owner disassembled the head and removed it. Teal loads first try, purge verified 114 mm.",
+   "next": "Offsets recalibrated by the owner 2026-11-28 (all four heads).",
+   "evidence": [
+    "klippy.log 2026-11-28 09:26 and 09:52 printer time"
+   ]
+  },
+  {
+   "id": "AUD-01",
+   "state": "doing",
+   "area": "Recovery",
+   "title": "Refusal audit: prints that can be lost",
+   "detail": "Done and deployed: RESUME never refused for good after an internal error or an interrupted vendor RESUME (99edba9); an unroutable preheat from the file is skipped instead of pausing with 'never retry' (d2d375b). Open: a fault on a slot the running swap owns is latched and pauses a swap that succeeded (fix tried 2026-11-28 night and backed out: it changes a reviewed rule and needs a fault-injection test on hardware); a refusal inside an undeclared macro ends the print (same root as RB-14).",
+   "next": "Supervised fault-injection test for the latch; RB-14 for the macro case.",
+   "evidence": [
+    "commits 99edba9, d2d375b"
+   ]
+  },
+  {
+   "id": "AUD-02",
+   "state": "doing",
+   "area": "Recovery",
+   "title": "Refusal audit: pull-backs that can eject filament",
+   "detail": "Done and deployed: the load path stops at 95% of the measured feed (0d59417); retry pull-backs never reuse an earlier attempt's distances or another source's (d2d375b). Open: the hub swap path still pulls back the full measured feed and chases the remainder, and it cannot simply take the 95% rule because the hub sits about 70 mm from the ACE and the incoming filament must be proven clear of it; MotionProgress catch-ups on retracts; OPENACE_ACE_RETRACT 1500 mm on CONFIRM=1.",
+   "next": "Measure the ACE's reverse under-read on hardware and use it as one calibrated pull-back rule everywhere.",
+   "evidence": [
+    "docs/analysis/2026-11-28-refusal-audit/select.md",
+    "coordinator-motion.md"
+   ]
+  },
+  {
+   "id": "AUD-03",
+   "state": "done",
+   "area": "Recovery",
+   "title": "Refusal audit: retries that do not happen",
+   "detail": "Capture failures go through the retry loop (99edba9); a pull-back that does not complete no longer ends the remaining attempts when the head reads clear (d2d375b). Wider unload retries were tried and reverted: the extra classes either leave the filament's position unknown or repeat a failure a retry cannot change (comment in unload.py).",
+   "next": "None.",
+   "evidence": [
+    "commits 99edba9, d2d375b"
+   ]
+  },
+  {
+   "id": "AUD-04",
+   "state": "todo",
+   "area": "Core",
+   "title": "Remove the qualification/measurement leftover",
+   "detail": "A development bench tool still in the product: nothing reads its results, but an open or aborted trial blocks tool changes, edits and RESUME. Size: 2,200 lines in qualify.py/measure.py, 32 test files, and the probe tests use trials as fixtures. Not done unattended.",
+   "next": "Daytime refactor: remove the feature or cut every hold it places on normal operation.",
+   "evidence": [
+    "docs/analysis/2026-11-28-refusal-audit/editing-and-qualify.md"
+   ]
+  },
+  {
+   "id": "AUD-05",
+   "state": "todo",
+   "area": "Recovery",
+   "title": "Refusal audit: proof-of-state checks",
+   "detail": "at_park 0.5 mm band (three callers with no exemption; should re-park), \"loaded state is not verified\", one unit's unconfirmed stop refusing every load, identity erased on assist or stop trouble, telemetry envelopes that end a finished move.",
+   "next": "One area at a time with hardware checks.",
+   "evidence": [
+    "docs/analysis/2026-11-28-refusal-audit/"
+   ]
+  },
+  {
+   "id": "RB-14",
+   "state": "todo",
+   "area": "Recovery",
+   "title": "A failed swap inside START_PRINT retries in place",
+   "detail": "Owner 2026-11-28: \"We should not unlock motors as soon as there's any minor pause\". A swap that fails during start-up aborts the macro, and RESUME replays all of START_PRINT, homing and meshing again. WM+ confirms there is no entry that skips them.",
+   "next": "Hold inside the swap, show the pause, retry on Resume and let START_PRINT continue.",
+   "evidence": []
+  },
+  {
+   "id": "REL-04",
+   "state": "todo",
+   "area": "Release",
+   "title": "openACE config must not hard-depend on WM+ macros",
+   "detail": "openace-zr_ultra.cfg references wmp_recovery, _WMP_HOME_Z_BOTTOM and _TIP_SHAPE_RETRACT, which blocks removing WM+ while openACE stays. Tip shaping needs porting with hardware qualification (a wrong tip jams a head).",
+   "next": "openACE-owned fallback, tested on hardware.",
+   "evidence": []
+  },
+  {
+   "id": "WM-10",
+   "state": "verify",
+   "area": "WM+ interface",
+   "title": "Signals added for the screen on 2026-11-28",
+   "detail": "openace_ui.unclaimed_candidates, retired_warnings; operation.detail; openace_dryer remaining_s; OPENACE_ASSIGN_SLOT / tool_maps.assign_slots (openACE allocates tool numbers); OPENACE_LOADED_DIRECT (record-only hand-fed load); openace/compatibility.json.",
+   "next": "WM+ consumers installed and seen on the screen.",
+   "evidence": [
+    "docs/contracts/wmplus-status-v1/README.md"
+   ]
+  },
+  {
+   "id": "WM-11",
+   "state": "verify",
+   "area": "WM+ interface",
+   "title": "WM+ Resume and recovery no longer decided by saved records",
+   "detail": "Audit of the staged WM+ recovery build found base WM+ refused Resume on saved flags (runout, failed paused load, recovered print, stale journals) and cancelled on an uncaptured tool-change failure. Fixed by the WM+ agent under review and installed: live-sensor Resume check, tool-change failure pauses and Resume retries with the saved return position, old extrusion/filament/toolhead records shown not gating, power-loss discard works with openACE, managed recovery no longer shuts down on a bad mapping.",
+   "next": "Second hardware session on the R5 pairing: nozzle heat while paused, cancel panel, Prepare nozzle progress, calibration Cancel, Stop during start-up bed wait, stale top-bar warning, paused hand-fed Unload/Load, Resume button in the pause dialog, resuming status line. Open in WM+: power-loss single-checkpoint redesign (approved, in progress), release installer marker check, remaining gates listed in .agent-mail/attachments/wmplus-r5-candidate-verification-20261128.md.",
+   "evidence": [
+    "/home/anselor/source/openACE/.agent-mail/attachments/wmplus-resume-audit-20261128.md"
+   ]
+  },
+  {
+   "id": "RB-15",
+   "state": "verify",
+   "area": "Recovery",
+   "title": "OPENACE_JOG: short extrude or retract on the mounted head, idle or paused",
+   "detail": "Up to 50 mm; on a head holding ACE filament an extrude runs with the feed assist on and a retract is limited to 10 mm (an estimate). Parser state always restored; MM is filament whatever the flow override. WM+ routes paused Extrude/Retract on an ACE-fed head to it.",
+   "next": "Try at the printer: extrude 20 mm on Head 2 while paused; one 10 mm retract; confirm the 10 mm limit is sensible.",
+   "evidence": [
+    "klipper/extras/openace.py",
+    "tests/klipper/test_loaded_persistence.py"
+   ]
+  },
+  {
+   "id": "ACE1-01",
+   "state": "verify",
+   "area": "ACE 1",
+   "title": "ACE 1: tip-shape hook inert, feed assist while printing",
+   "detail": "Owner decided both on 2026-11-28. The rollback hook does nothing on a unit that lets filament pass when idle; buffer assist is the default for both generations and an ACE 1 gets print-time feed assist. Software tests only: there is no ACE 1 hardware.",
+   "next": "Open: a ~5 mm pull-back after each assist stop (other projects report buffer jams without it); needs its own design because the stop path runs during faults. First question for an ACE 1 tester: how far an idle unit lets the extruder push filament back.",
+   "evidence": [
+    "docs/research/ace-v1-external-sources.md"
+   ]
+  },
+  {
+   "id": "AUD-06",
+   "state": "verify",
+   "area": "Audit",
+   "title": "A refusal inside an undeclared vendor macro can still end a print",
+   "detail": "The one place openACE accepts that a print ends: a filament fault raised from the print file inside a macro that is not declared in the target's VENDOR_START_MACROS pauses and then unwinds with nothing to catch it. On the ZR-Ultra the start-up log names 23 such macros every boot, including RESUME, M24, _TIP_SHAPE_RETRACT and _WAIT_TOOL_TEMPERATURE, which do run during prints. Audit host-b.md:141 recommends wrapping every macro that reaches an owned command with the same boundary START_PRINT gets.",
+   "next": "Implemented as guard boundaries (RB-16); needs a fault injected on hardware.",
+   "evidence": [
+    "docs/analysis/2026-11-28-refusal-audit/host-b.md",
+    "openace/binding/refusal.py"
+   ]
+  },
+  {
+   "id": "REL-05",
+   "state": "todo",
+   "area": "Release",
+   "title": "Roadmap grouped into R0 / R1 / later; owner to confirm the split",
+   "detail": "docs/roadmap.md now opens with a release plan. Owner decisions of 2026-11-28 are marked decided: RFID read (Anycubic tags) for R1, tag writing later, tip shaping, clog and air-print detection, humidity drying, U1 planned not R1, own UI and Fluidd, firmware flashing stand-alone, ACE 1 depends on community testers; non-goals: swap/loadout planning, online updates. The R0/R1 placement of everything else is a proposal.",
+   "next": "Owner adjusts the split.",
+   "evidence": [
+    "docs/roadmap.md"
+   ]
+  },
+  {
+   "id": "REL-06",
+   "state": "verify",
+   "area": "Release",
+   "title": "Unit driver interface review before the first release",
+   "detail": "Owner 2026-11-28: before the initial release, look at the driver interface and make the tweaks that generalize it. Known: core reads units only through the interface; generation names are hard-coded in registration (topology, unit_settings, serial_port, runtime DRIVERS/FRAMINGS, status NORMALIZERS, config_model) and unit open assumes a framed serial port.",
+   "next": "Renames done and deployed (feed unit/direct, OPENACE_UNIT_RETRACT/FEED, no aliases). Later, internal: one unit-type registry, optional USB binding, generic unit runtime.",
+   "evidence": [
+    "docs/design/2026-11-28-unit-driver-interface-review.md"
+   ]
+  },
+  {
+   "id": "REL-07",
+   "state": "todo",
+   "area": "Release",
+   "title": "RFID tag reading, Anycubic tags only (R1)",
+   "detail": "Owner decision 2026-11-28: first-class feature for the initial release; stock firmware only. The call site exists and is hardcoded off; no reader protocol has been verified.",
+   "next": "Capture what the ACE 2 reports for a tagged spool on stock firmware; design the identity mapping.",
+   "evidence": [
+    "docs/roadmap.md"
+   ]
+  },
+  {
+   "id": "WM-12",
+   "state": "verify",
+   "area": "WM+ interface",
+   "title": "Saved-print Continue after a power loss with openACE",
+   "detail": "Owner 2026-11-28: restore the map, select the tool that was printing, continue; no readiness proof. openACE publishes job.source, job.pairs and job.current_tool; WM+ saves them with each checkpoint and on Continue homes and heats, sends OPENACE_JOB_MAP then T, returns to the saved pose, then starts the file. A refusal holds the print paused and Continue retries. Tested against the emulated ACE 2 (one assist start, no feed or retract).",
+   "next": "Real power cut mid-print with the owner present. Watch: where the head is after the T, the return move, first extrusion.",
+   "evidence": [
+    "docs/contracts/wmplus-status-v1/README.md",
+    "tests/klipper/test_full_extra.py"
+   ]
+  },
+  {
+   "id": "RB-16",
+   "state": "verify",
+   "area": "Recovery",
+   "title": "No lost prints: guard boundaries, replay flag, fixes from the 2026-11-28 hardware session",
+   "detail": "A filament fault inside any macro a print reaches pauses the print (no declaration needed); start-macro replays carry OPENACE_REPLAY=1 and WM+'s START_PRINT continues from its completed stage; a retried unload does not shape the tip again; a requested abort reads as a stop; a swap that failed because the unit dropped says so; attention.message has no internal detail (attention.detail has it); openace_ui.job.resuming; return after resume at recover_velocity. Independent review done, its seven findings fixed. Deployed f07ae2b.",
+   "next": "Hardware: block the first load inside START_PRINT (Resume must not home or mesh); unplug the ACE mid-swap (notice says disconnected; retry only pulls); Stop during a swap (no fault wording). Open design: Stop during a swap should leave the head cleanly unloaded instead of needing a full reselect.",
+   "evidence": [
+    "docs/design/2026-11-28-no-lost-prints.md",
+    "tests/klipper/test_start_boundary.py",
+    "tests/coordinator/test_unload_only.py"
+   ]
+  },
+  {
+   "id": "S2-01",
+   "state": "done",
+   "area": "Recovery",
+   "title": "Pull-back never checks nozzle temperature",
+   "detail": "Owner rule 2026-11-28: tip shaping and capture/purge need temperature; pull-back and feed do not. Guard check removed (8ae1469). The paired extruder retract macro still refuses below min_extrude_temp, as Klipper itself would; a head that cools mid-unload pauses the print.",
+   "accept": [
+    "Unplug the ACE during the pull of a swap, plug back, press Resume once: the pull continues and the swap completes with no temperature refusal in the console.",
+    "No second tip shaping on the retry."
+   ],
+   "evidence": "19:20-19:24 with the owner: ACE A unplugged mid-pull, plugged back, one Resume; retry reheated and pulled with no temperature refusal; swap completed.",
+   "next": "Repeat on hardware."
+  },
+  {
+   "id": "S2-02",
+   "state": "done",
+   "area": "Recovery",
+   "title": "After a disconnect mid-pull the retry does not shape the tip again",
+   "detail": "Owner 2026-11-28 20:1x, closing the question: 'The forward to sensor and back approach is fine. I just didn't want it to go through the tip shape etc cycle again.' So re-seating at the head sensor before the retried pull stays; no remaining-distance pull is needed.",
+   "accept": [
+    "After an unplug mid-pull and one Resume: the filament is brought to the head sensor, then pulled back; no second tip shaping; the swap completes."
+   ],
+   "evidence": "19:20-19:24 with the owner: tip shaping ran once (log 08:20:09 printer time), unplug, reconnect, Resume; no second tip-shape run before the pull completed and Teal loaded.",
+   "next": ""
+  },
+  {
+   "id": "S2-03",
+   "state": "done",
+   "area": "WM+ interface",
+   "title": "Resume is not offered while the needed ACE is unplugged",
+   "detail": "openace_ui.attention.resume is false for unit_disconnected while the unit the swap uses reads disconnected, true once it is back or if it was removed (559fb4d). WM+ holds both Resume controls only for that case (screen 7a77ccaf).",
+   "accept": [
+    "ACE unplugged during a print: dialog and Home show no pressable Resume.",
+    "Plugged back: Resume appears by itself within a few seconds; one press continues.",
+    "A pause with any other notice showing still has a pressable Resume.",
+    "With two ACEs, an unrelated ACE being off does not hold Resume."
+   ],
+   "evidence": "19:20 with the owner: dialog CLOSE only and no pressable Resume while unplugged ('Both true'); Resume appeared on reconnect; one press continued. Two-unit 'unrelated unit off' case covered by test only.",
+   "next": "Hardware, after pairing."
+  },
+  {
+   "id": "S2-04",
+   "state": "done",
+   "area": "Recovery",
+   "title": "Plain console lines for a requested Stop and for a lost link",
+   "detail": "Stop during unload heating reads 'stopped'; a swap lost to a disconnect names the unit and says to plug it in (8ae1469, 559fb4d).",
+   "accept": [
+    "Stop during a swap: no '!!' line in the console or top bar.",
+    "Unplug during a swap: top bar reads '<unit> disconnected during the filament change... plug it back in, then press Resume', nothing about 'ACE reverse failed'."
+   ],
+   "evidence": "20:03 on e44a374: Stop during a swap printed only CANCEL_PRINT and 'the filament change to T1 was stopped; the print is paused.'; no '!!'. 19:20: top bar 'ACE A disconnected during the...'.",
+   "next": "Minor wording: recovery line reads 'left filament from Head 2 from A1 at the head' (double 'from')."
+  },
+  {
+   "id": "S2-05",
+   "state": "verify",
+   "area": "Printer target",
+   "title": "Travel to the purge position at 250 mm/s",
+   "detail": "Was 100 mm/s (owner: 'Travel to purge is slow'). Repo config and installed openace.cfg.",
+   "accept": [
+    "Owner judges the travel to purge at a swap as no longer slow."
+   ],
+   "evidence": "Installed; travel to purge took about 5 s at the 19:15 swap. Owner has not said whether it is fast enough.",
+   "next": "Owner to watch at the next swap."
+  },
+  {
+   "id": "S2-06",
+   "state": "done",
+   "area": "WM+ screen",
+   "title": "Screen shows the ACE everywhere it should (inventory)",
+   "detail": "Screen f6fb984b drew no ACE on the Home tile, no unit/slot on Tools, 'No matching filament source' on corrective Unload, and an empty Filament page. WM+ agent: inventory projection was empty, and the screen's own request for openace_editor was rejected before being sent. Fixed in screen 7a77ccaf.",
+   "accept": [
+    "Home filament tile shows ace0 with its four slot colours.",
+    "Tools > Head 2 shows which unit and slot feed it.",
+    "Filament page lists ace0's slots and their heads.",
+    "After a Stop mid-swap, Tools > Head 2 > Unload opens the unload procedure and it completes."
+   ],
+   "evidence": "18:27-19:29: Home tile, Filament page, Tools label correct; after a Stop the Unload on Tools opened and completed (twice).",
+   "next": "SCR-01 walk after the install, then the owner."
+  },
+  {
+   "id": "S2-07",
+   "state": "verify",
+   "area": "WM+ screen",
+   "title": "Print preparation panel under openACE",
+   "detail": "No 'Preparing print' progress during homing/mesh; wrong step shown (owner, twice).",
+   "accept": [
+    "From print start to first layer the Home page shows the current preparation step.",
+    "A print with mesh disabled does not show a mesh step.",
+    "A heating step shows the live temperature as current / target (owner: 'Heat nozzle should show temperature (current / target)'); same on the 'Changing filament: heating' state line.",
+    "Sub-steps on the right: no bold text; completed grey, current orange, pending white, like the left list; no '*' or '>' markers (owner 2026-11-28).",
+    "Seen 19:57 on 52693751: 'Heat print nozzle / Head 2: 220 / 220 C'.",
+    "No status line that only restates the highlighted sub-step (owner: 'Redundant step'); a line under the list appears only for extra information (temperature, retry, wait reason) and is set apart from the steps."
+   ],
+   "evidence": "2026-11-28 18:53 and 19:11 on bf20a11 + 6b5673e5: panel shown from start to first layer and followed the real step, mesh disabled ('Load saved bed mesh') and enabled ('Prepare bed mesh' while probing, owner watching); swap sub-steps listed under 'Prepare nozzle'. Defects: finished-step mark is a missing glyph; no temperature on heating steps.",
+   "next": "Next test print."
+  },
+  {
+   "id": "S2-08",
+   "state": "done",
+   "area": "WM+ screen",
+   "title": "Cancel panel finishes after Stop",
+   "detail": "After Stop during a swap the printer reached standby in 26 s but the panel stayed on 'Cancellation could not be confirmed... Waiting for printer status' (owner photo 16:06). Not reproduced off-printer; WM+ now takes completion from the subscribed print state.",
+   "accept": [
+    "Stop during a swap: panel shows Cancelling, then closes or says cancelled by itself within 10 s of the printer reaching standby.",
+    "Same for Stop while printing and Stop during start-up."
+   ],
+   "evidence": "19:25 and 20:03: 'Cancelling...' then 'Print cancelled.' with DONE; standby 24 s and 17 s after Confirm.",
+   "next": "Hardware."
+  },
+  {
+   "id": "S2-09",
+   "state": "done",
+   "area": "WM+ screen",
+   "title": "Resume button reads in-progress while resuming",
+   "detail": "Owner photo: 'Resuming: unloading' with RESUME still drawn pressable.",
+   "accept": [
+    "After pressing Resume the button reads RESUMING and cannot be pressed until the print runs or pauses again."
+   ],
+   "evidence": "19:21 with the owner: RESUMING caption and 'Resuming: preparing filament / purging'. Owner then asked for PAUSE there instead (UX-03).",
+   "next": "Hardware."
+  },
+  {
+   "id": "S2-10",
+   "state": "doing",
+   "area": "WM+ screen",
+   "title": "Second ACE: adopt, assign, load, remove from the screen",
+   "detail": "Owner wants this done from the screen, not the console. openACE side proven from the console 16:19 (detected in seconds as ace2 5B5F010099, registered, four slots read, removed; first ACE undisturbed).",
+   "accept": [
+    "Plug in: Adopt appears on the Filament page by itself.",
+    "Adopt: the unit appears with its slots; no restart, no config edit.",
+    "Assign a slot to a head and Load from the screen: filament loads and the head shows unit and slot.",
+    "Messages name the unit ('<unit> slot N').",
+    "Remove from the screen with one action after unloading.",
+    "Save in the unit editor sends the assignment, or says on the screen why it cannot.",
+    "No text on the adopt or edit pages is cut off; a list longer than the page visibly scrolls.",
+    "No banner on the Filament page while idle with nothing wrong (owner: 'T6, T7, T8, T9: ACE slot is empty' is unnecessary).",
+    "A confirmed Save returns to the Filament page with no success line; a refusal stays in the editor with its reason (superseded the one-time 'saved' line, see UX-02)."
+   ],
+   "evidence": "2026-11-28 16:39-16:50 on 559fb4d + 7a77ccaf: Adopt bar appeared by itself and adoption from the screen registered ace1 (pass). Save in the unit editor did nothing and sent nothing (fail; WM+ root cause: Save rebuilt its preview from objects openACE no longer publishes). Owner: 'Ugly screens', 'the edit ace has text cut off'. 17:1x on a30cbb95: Save from the screen assigned ace1 slots 1-4 to Head 4, openACE allocated T6-T9 (pass). Editor text no longer clipped (pass, by screenshot).",
+   "next": "Load from the second ACE from the screen; remove from the screen; idle banner removed (WM+)."
+  },
+  {
+   "id": "S2-11",
+   "state": "todo",
+   "area": "Recovery",
+   "title": "Stop during a swap leaves the head cleanly unloaded",
+   "detail": "Today the head is left 'in transit' and needs a corrective Unload or the next selection to pull the filament back.",
+   "accept": [
+    "Owner decides the wanted behaviour first.",
+    "Then: after Stop mid-swap no filament is left between hub and head."
+   ],
+   "evidence": "",
+   "next": "Ask the owner; design."
+  },
+  {
+   "id": "SCR-01",
+   "state": "doing",
+   "area": "Process",
+   "title": "Screen walk before the owner tests any pairing",
+   "detail": "Owner 2026-11-28: 'A lot of regressions today.' After each install the openACE agent screenshots Home, Filament, Tools (each unit-fed head), and a paused print, and compares against the S2-06 list before calling the owner. Live status captures from this printer (idle, printing, mid-swap, paused, disconnected, one candidate, two units) go to the WM+ agent as required test inputs.",
+   "accept": [
+    "Walk done and posted in the drop box for every pairing.",
+    "Captures delivered and used in the WM+ agent's replay tests."
+   ],
+   "evidence": "",
+   "next": "First walk: pairing 559fb4d + 7a77ccaf."
+  },
+  {
+   "id": "UX-01",
+   "state": "verify",
+   "area": "WM+ interface",
+   "title": "Units are ACE A, ACE B; slots are A1..A4, B1..B4",
+   "detail": "Owner decision 2026-11-28: 'Users are not accustomed to 0-indexing. So ace0 may not be very friendly. Also, so many numbers is confusing. Why not go with ace A, ace B. Then slots can be A1, A2, B1, B2.' openACE owns the labels and publishes them (unit label, slot label) so every front end agrees; internal ids (ace0) stay in saved state and config and are never shown. The letter is fixed to the unit's serial at adoption: removing A leaves B as B; a new unit takes the lowest free letter. A custom name is an added description ('ACE A - Dry box'), never a replacement, so slot labels stay short. Commands accept UNIT=A and SLOT=A2 as well as the old forms.",
+   "accept": [
+    "Adopt bar reads 'Adopt ACE B' with the serial.",
+    "Filament page: 'ACE A - connected', slots labelled A1..A4.",
+    "Tools > Head 2 shows 'A2' (no 'ace0', no 'Slot 2').",
+    "A pause or runout message names the slot as A1 / B3.",
+    "Disconnect notice names the unit ('ACE A is disconnected').",
+    "Remove ACE A: ACE B is still B; adopt another: it becomes A.",
+    "No 'ace0'/'ace1' visible anywhere on the screen or in pause messages.",
+    "OPENACE_ASSIGN_SLOT with SLOT=B1 works from the console."
+   ],
+   "evidence": "Built in openACE (labels published in openace_ui, openace_editor and printer.openace; messages relabelled; UNIT=A / SLOT=A2 accepted). 2,966 tests pass. Not deployed; needs the paired WM+ build. 17:3x on the printer: Filament 'ACE A/ACE B - connected', tiles A1-A4/B1-B4, Tools 'A2', editor 'ACE B', 'Remove ACE B?' (pass). Not yet seen: Adopt bar wording, messages during a print, removal keeps B as B, SLOT=B1 from the console.",
+   "next": "Pair with the WM+ build that draws the labels; then check every accept line on the printer."
+  },
+  {
+   "id": "UX-02",
+   "state": "doing",
+   "area": "WM+ screen",
+   "title": "ACE unit editor and remove confirmation layout",
+   "detail": "Owner at the screen 2026-11-28: 'Remove button on the upper right is too close to save. Let's move to bottom right corner. Get rid of text banner up top. Messages should go below instead. Printing out the changes below just shows the same info already in the widgets. If we want to highlight the slots with changes - maybe just a colored border.' 'Remove screen has a lot of blank space that makes it scrollable slightly for no reason.'",
+   "accept": [
+    "Editor: Remove is in the bottom-right corner, away from Cancel/Save. (seen 17:3x)",
+    "Editor: no text between the title row and the buttons. (seen 17:3x)",
+    "Editor: no list repeating the drop-down values; a changed, unsaved drop-down has a coloured border.",
+    "A successful Save closes the editor and returns to the Filament page; no 'saved' line (owner: 'Save should just close').",
+    "A refused Save keeps the editor open with the reason below the drop-downs.",
+    "Every edit page on the screen closes on a successful Save / Done / Submit.",
+    "Remove asks with the standard pop-up confirm dialog ('Remove ACE B?'), not a page of its own.",
+    "No ACE editor page scrolls when its content fits.",
+    "A slot with no filament present reads 'Empty' (outline circle) on the Filament page and in pickers; on the Home tile it is the slot rectangle with a diagonal line through it and no word (owner: 'Empty on the mini view should just be maybe a rectangle with a diagonal line through it')."
+   ],
+   "evidence": "2026-11-28 17:3x on 7f4c60e + 7521b177: Remove position, no top text, question-only remove page seen by screenshot. Owner then: Save should close; remove should be a normal pop-up; empty slots must show as empty. 22:30 on 6be39d48: Home tile empty slots as struck rectangles, no word; Remove pop-up centred with rounded Cancel / Confirm; removal returned to Filament with no result page (seen by screenshot).",
+   "next": "WM+ build, together with UX-01 and the S2-10 notice/banner fixes."
+  },
+  {
+   "id": "WM-13",
+   "state": "doing",
+   "area": "WM+ screen",
+   "title": "Screen does not wake when the door is opened",
+   "detail": "Owner reported to the WM+ agent 2026-11-28 ~18:45 that opening the door no longer wakes the screen. WM+ agent: both door switches and its compact door fields read closed in standby; tracing separately. Not an openACE function.",
+   "accept": [
+    "With the screen asleep, opening the door wakes it within about a second.",
+    "Still true after a Klipper restart and after a screen install."
+   ],
+   "evidence": "",
+   "next": "WM+ agent to find which build broke it; owner to say when it last worked."
+  },
+  {
+   "id": "UX-03",
+   "state": "verify",
+   "area": "WM+ screen",
+   "title": "PAUSE while a resume is redoing the filament change; no \"Busy, please retry\"",
+   "detail": "Owner 2026-11-28: 'Instead of resuming shouldn't this be an option to pause?' While job.resuming is 'filament' the middle button reads PAUSE and stops that one operation through openACE's scoped stop; the print stays paused and Resume retries.",
+   "accept": [
+    "During a resume's filament redo the button reads PAUSE; one press stops the move within a few seconds.",
+    "Afterwards: print paused, notice 'The filament change was stopped. Press Resume to continue the print.', Resume pressable and it completes the swap.",
+    "No 'Busy, please retry' dialog anywhere in this flow; a press that cannot act is explained on the state line."
+   ],
+   "evidence": "19:58 on 52693751: button read PAUSE but the press took the stock pause route: nothing stopped, then a full-screen 'Busy, please retry' (owner photographed it). openACE side verified the same minute: scoped stop by operation id went straight to the stopped/paused state. 20:33 on 0327f6ef: PAUSE during the redo stopped the move in 18 s, correct dialog, no Busy dialog (seen). Owner has not tried it.",
+   "next": "WM+ candidate 32b95b41 (press intercepted before the stock branch)."
+  },
+  {
+   "id": "UX-04",
+   "state": "verify",
+   "area": "WM+ screen",
+   "title": "Unload confirmation is one line; its ending fits an ACE-fed head",
+   "detail": "Tools > Head > Unload shows a paragraph of internals and 'ace0:1'.",
+   "accept": [
+    "Reads 'Unload A2 from Head 2?' (or no confirmation), nothing else.",
+    "For an ACE-fed head the unload ends with 'Filament unloaded.' (no 'Remove it from the head'); the hand-fed wording stays for hand-fed heads (owner: 'this ending makes no sense for ACE connected heads')."
+   ],
+   "evidence": "20:36 on 0327f6ef: 'Unload A1 from Head 2?' one line (seen). Ending for ACE-fed heads built by WM+, not yet seen.",
+   "next": "WM+ next build."
+  },
+  {
+   "id": "UX-05",
+   "state": "todo",
+   "area": "WM+ screen",
+   "title": "No success prompt for quick actions the person started",
+   "detail": "Owner 2026-11-28: 'we should not show any prompts for fairly innocuous success cases that complete within minutes of a direct user interaction. So finishing a print could be hours or days and the user could be away so we pop up a completion summary screen. But load/unload/etc are immediate actions that are immediately observable with the user standing in front of the printer. No success dialog needed.'",
+   "accept": [
+    "Unload from Tools (ACE-fed): on success the page closes back to Tools by itself; no 'Filament unloaded' page, no DONE.",
+    "Load from the screen: same.",
+    "Adopt, Remove, Save, jog: same.",
+    "A failure stays on the page with its reason.",
+    "Print Completed summary is kept.",
+    "Removed (WM+ inventory 20:18): success panels of Load and Unload for ACE slots, the corrective Tools Unload, hand-fed load/unload including while paused; of head Take/Dock; of Home axes.",
+    "Kept: Print Completed, full calibration summary, drying-run completion; every cancellation, recovery, unknown-outcome and needs-action panel.",
+    "Never gain a success dialog: jog, temperature, unit removal, rename, slot assignment, filament details.",
+    "Where the person must act to finish (hand-fed unload: remove the filament; hand-fed load: insert it) a prompt IS shown (owner: 'if user action is needed as part of completing an action then a user prompt would be expected')."
+   ],
+   "evidence": "",
+   "next": "WM+ agent to list its result pages; build."
+  },
+  {
+   "id": "UX-06",
+   "state": "done",
+   "area": "WM+ interface",
+   "title": "Adopt is one page: configure, then ADOPT",
+   "detail": "Owner 2026-11-28: 'Adopt should be: 1. Option to adopt shows up on filament panel - also an alerting icon on the mini filament view on Home. 2. Tap adopt goes directly to configuring the unit to be adopted (assigning slots to heads, naming, etc) - with ADOPT being the confirmation. 3. Returns to the filament screen with the new unit scrolled in view.' openACE adds one call that registers the unit, names it and assigns its slots as a single commit.",
+   "accept": [
+    "With an unclaimed ACE plugged in: Adopt on the Filament page AND an alert mark on the Home filament tile.",
+    "Tapping Adopt opens the unit editor for the new unit (title 'ACE B', slot drop-downs, name) with CANCEL and ADOPT; nothing is registered yet.",
+    "CANCEL leaves the unit unclaimed and the Adopt option still offered.",
+    "ADOPT registers the unit with the chosen name and slot assignments in one step, then returns to the Filament page scrolled to the new unit; no result page.",
+    "A refused ADOPT stays on the page with its reason and registers nothing."
+   ],
+   "evidence": "2026-11-28 22:30-23:05 on 7bc37fc + 80eefdcd, by the openACE agent through the screen: Adopt offered on Filament and as a '!' mark on the Home tile; one page titled ACE B with name, drop-downs, shortcuts, CANCEL / ADOPT; nothing registered before ADOPT; CANCEL left it unclaimed; ADOPT registered ace1 as B with B1-B4 -> Head 4 in ONE revision step and returned to Filament at ACE B, no result page. Owner tried it 23:1x: 'Adopt page works fine.'",
+   "next": "Leftovers with WM+ (not blocking): 'All slots to one head' dead on the adopt page; unit header just out of view after ADOPT."
+  },
+  {
+   "id": "R0-01",
+   "state": "doing",
+   "area": "R0 readiness",
+   "title": "Interruption soak: every interruption at every stage of a swap",
+   "detail": "Owner 2026-11-28: yes to a scripted soak; 'I'd like to make sure we're tracking forward with R0 readiness soon.' Today's wrong-filament resume lived in one cell of this grid (stop during tip shaping) and was found by chance. Interruptions: Pause button, scoped stop of the change (PAUSE during a change/redo), print Stop, ACE unplug, Klipper-side fault (blocked feed). Stages: heat, tip shaping, pull-back, feed, capture, purge, and the same during a Resume redo and during START_PRINT's first load. Uses the low-purge test file.",
+   "accept": [
+    "Each cell run once on the printer and logged with time and result (table kept in docs/testing/r0-soak.md).",
+    "After every interruption that keeps the print: one Resume press continues with the RIGHT filament (the tool the file asked for), checked from the log line 're-selecting T<n>' and the head's source label.",
+    "After every print Stop: printer idle, no '!!' line, head either loaded and verified or offered Unload, and the Unload completes.",
+    "No cell ends a print that was not stopped on purpose; no cell needs more than one press to continue.",
+    "ACE unplug cells and the power-cut cell done with the owner; the rest by the openACE agent alone."
+   ],
+   "evidence": "2026-11-28 21:18-22:01 on 03db069 + 0327f6ef: stop of the change then Resume passed at all six stages (tip shaping, pull-back, feed, capture, purge, start); table in docs/testing/r0-soak.md. Dry-run test file built at the owner's request, so the bed need not be cleared.",
+   "next": "Remaining rows of the table: Pause button, print Stop at the other stages, interruptions during a Resume redo and during START_PRINT, ACE unplug and power cut with the owner."
+  },
+  {
+   "id": "R0-02",
+   "state": "verify",
+   "area": "R0 readiness",
+   "title": "A stopped or failed print selection owns the tool Resume must establish",
+   "detail": "Hardware 2026-11-28 20:33: a stop during the tip shaping of a change to T2 was resumed by 're-selecting T1'; the print would have continued in the wrong filament. An early asynchronous pause record held the tool still printing and the change's own record did not replace it.",
+   "accept": [
+    "Stop a change to T2 during tip shaping; Resume: console says 're-selecting T2', Teal loads, print continues in Teal.",
+    "Same with the ACE unplugged in place of the stop.",
+    "A tool selected by hand while paused does not change what Resume establishes."
+   ],
+   "evidence": "Fixed in 2ca40c6 and 03db069 (independent review found the first fix let a typed T command change the target; corrected, 2972 passed). Hardware 21:18: stop during tip shaping of the change to T2, Resume: 're-selecting T2', Teal loaded, printing. Unplug variant on the current build still to repeat with the owner.",
+   "next": "Repeat the unplug test with the owner."
+  },
+  {
+   "id": "WM-14",
+   "state": "doing",
+   "area": "WM+ screen",
+   "title": "Drying page: the redesigned page is back (whole page regressed to the old manual form)",
+   "detail": "Owner 2026-11-28 23:1x: 'The ace drying screen has a regression. We had agreed on a materials based temperature selection with limits governed by the materials loaded. Also automatic lowering of temperature while printing/feeding. It's reverted back to manual temperature control.' openACE still publishes the policy (openace_dryer.units[].policy: limit, limited_by, feeding_limit, recommended, choices) and enforces it; the screen stopped using it. Owner, minutes later: 'The entire redesigned temperature page is gone.' The 2026-11-27 page (recommended material and duration, lower profiles, effective target, hours entry, clock countdown, START/STOP beside CLOSE) was replaced by the old form.",
+   "accept": [
+    "The drying page offers materials (from policy.choices, 'recommended' preselected) with their effective temperature and default duration; no free temperature above the limit.",
+    "It says what limits the temperature, e.g. 'Limited to 45 C by PLA in A1'.",
+    "Starting a print that feeds from a drying unit lowers the dryer by itself and the page shows the reduced temperature.",
+    "A start above the limit from any front end is refused by openACE naming the slot.",
+    "Seen on the printer with ACE A (PLA loaded: limit 45) and ACE B (empty: limit 65).",
+    "Duration is entered in whole hours with hour presets; the countdown shows h:mm, and mm:ss in the last hour.",
+    "START / STOP sit beside CLOSE as in the 2026-11-27 design.",
+    "WM+ agent lists every other 2026-11-27 screen change from the same patch sequence as present or missing, and each missing one is restored.",
+    "A check on the built screen catches the drying page being dropped again."
+   ],
+   "evidence": "23:1x on 80eefdcd: page shows 'New target [Set target] / Duration [Set minutes]'. Live openace_dryer at the same time carries the policy (ace0 limit 45 by ace0:0, recommended PLA).",
+   "next": "WM+ agent to restore and say which build regressed it."
+  },
+  {
+   "id": "R0-03",
+   "state": "verify",
+   "area": "R0 readiness",
+   "title": "Humidity reading shown for each ACE",
+   "detail": "Owner 2026-11-28: 'Humidity is not showing up and that is definitely something we need for R0.' The unit driver already read the humidity field; the published dryer object dropped it. openace_dryer.units[].humidity is now the box's relative humidity in whole percent, or null when the unit does not report one. Humidity-CONTROLLED drying stays R1.",
+   "accept": [
+    "The drying page (and wherever the ACE's climate is shown) shows the humidity as a number for ACE A and ACE B.",
+    "The value moves plausibly (breathing into the box / running the dryer changes it).",
+    "A unit that does not report humidity shows no humidity line, not '-- %'."
+   ],
+   "evidence": "openACE side built and tested (2,990 pass); not deployed. Whether the ACE 2 actually reports the field is not yet seen on hardware.",
+   "next": "Deploy (one Klipper restart, with the owner's go-ahead while they are at the screen); read the live value; WM+ page shows it."
+  }
+ ],
+ "milestones": [
+  {
+   "title": "Working print core",
+   "completed": "Rebuilt on the October 19 code; five-change print completed; ACE timeouts traced to CPU saturation and overlapping requests and fixed.",
+   "current": "Short (15 mm) load extrusion for tests.",
+   "remaining": "Repeat print after recovery work.",
+   "tasks": [
+    "HW-01",
+    "HW-02",
+    "RB-01",
+    "RB-02",
+    "RB-03",
+    "RB-04"
+   ]
+  },
+  {
+   "title": "Recovery",
+   "completed": "In-transit head record; feed retry implemented.",
+   "current": "Audit fixes, in the order agreed with the owner.",
+   "remaining": "Audit groups 1-5; in-place retry inside START_PRINT; disconnect messages.",
+   "tasks": [
+    "AUD-01",
+    "AUD-02",
+    "AUD-03",
+    "AUD-05",
+    "RB-05",
+    "RB-06",
+    "RB-07",
+    "RB-08",
+    "RB-09",
+    "RB-10",
+    "RB-11",
+    "RB-13",
+    "RB-14"
+   ]
+  },
+  {
+   "title": "WM+ interface",
+   "completed": "openace_ui and openace_progress live and consumed by the WM+ screen.",
+   "current": "Screen-initiated Load/Unload.",
+   "remaining": "Stop by ID, editor lookup, dryer, hand-fed unload report, cancel/Take/Dock. M600 moved to WM+.",
+   "tasks": [
+    "WM-01",
+    "WM-02",
+    "WM-03",
+    "WM-04",
+    "WM-05",
+    "WM-06",
+    "WM-07",
+    "WM-08",
+    "WM-09"
+   ]
+  },
+  {
+   "title": "Release",
+   "completed": "—",
+   "current": "—",
+   "remaining": "Merge, docs, installer, compute audit.",
+   "tasks": [
+    "AUD-04",
+    "REL-01",
+    "REL-02",
+    "REL-03",
+    "REL-04"
+   ]
+  },
+  {
+   "title": "Second hardware session",
+   "completed": "Pause/resume, jog and heat while paused, swap state text, disconnect dialog, Stop (openACE side).",
+   "current": "Pairing 559fb4d + 7a77ccaf installing.",
+   "remaining": "S2-01..S2-11 on hardware.",
+   "tasks": [
+    "S2-01",
+    "S2-02",
+    "S2-03",
+    "S2-04",
+    "S2-05",
+    "S2-06",
+    "S2-07",
+    "S2-08",
+    "S2-09",
+    "S2-10",
+    "S2-11",
+    "SCR-01",
+    "UX-01",
+    "UX-02",
+    "WM-13",
+    "UX-03",
+    "UX-04",
+    "UX-05",
+    "UX-06"
+   ]
+  },
+  {
+   "title": "R0 exit",
+   "completed": "Core printing, pause/resume/stop, disconnect recovery, second ACE and labels seen on hardware.",
+   "current": "R0-02 (wrong-filament resume) under review.",
+   "remaining": "R0-02 on hardware; R0-01 soak; power-cut Continue test (WM-12); blocked first load in START_PRINT (RB-14); audits AUD-01/02/05; screen items UX-02..06, WM-13; owner decision S2-11; then merge (REL-01).",
+   "tasks": [
+    "R0-01",
+    "R0-02",
+    "WM-12",
+    "RB-14",
+    "AUD-01",
+    "AUD-02",
+    "AUD-05",
+    "UX-02",
+    "UX-03",
+    "UX-04",
+    "UX-05",
+    "UX-06",
+    "WM-13",
+    "S2-11",
+    "REL-01",
+    "WM-14",
+    "R0-03"
+   ]
+  }
+ ]
 }

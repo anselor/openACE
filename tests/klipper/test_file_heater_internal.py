@@ -68,7 +68,7 @@ def test_file_heater_native_safety_error_is_not_reclassified(rig, tmp_path, monk
 
 
 @pytest.mark.parametrize('command', ['M104', 'M109'])
-def test_uncorrected_file_heater_internal_error_has_only_one_replay_attempt(rig, tmp_path, monkeypatch, command):
+def test_uncorrected_file_heater_internal_error_can_be_resumed_again_and_pauses_again(rig, tmp_path, monkeypatch, command):
     r = rig(); r.setup_map()
     pr, events, path = vendor_printer(r, tmp_path)
     gcode = r.printer.lookup_object('gcode')
@@ -86,8 +86,11 @@ def test_uncorrected_file_heater_internal_error_has_only_one_replay_attempt(rig,
     r.run('RESUME')
     assert pr.is_paused and record is r.obj.resume_transaction.pending
     assert record.internal_retry_used and len(calls) == 2
+    # Refusal audit 2026-11-28: every RESUME is the operator's decision. A second one tries again
+    # (and pauses again while the fault is still there); it is never answered with "repair the
+    # implementation", which was a lost print.
     r.run('RESUME')
-    assert len(calls) == 2 and 'vendor_resume' not in events
+    assert len(calls) == 3 and pr.is_paused and 'vendor_resume' not in events
     assert record.replay['macro'] == command
 
 

@@ -137,11 +137,11 @@ def test_operator_retract_is_allowed_while_a_print_is_paused_but_not_running(rig
     ps = r.printer.lookup_object('print_stats')
     ps.note_start(); r.obj._reconcile_print_state()
     with pytest.raises(FakeCommandError, match='while a print is running'):
-        r.run('OPENACE_ACE_RETRACT UNIT=ace0 SLOT=0 MM=20 CONFIRM=1')
+        r.run('OPENACE_UNIT_RETRACT UNIT=ace0 SLOT=0 MM=20 CONFIRM=1')
     ps.note_pause(); r.obj._reconcile_print_state()
     moves = len(r.device.moves)
     try:
-        r.run('OPENACE_ACE_RETRACT UNIT=ace0 SLOT=0 MM=20 CONFIRM=1')
+        r.run('OPENACE_UNIT_RETRACT UNIT=ace0 SLOT=0 MM=20 CONFIRM=1')
     except FakeCommandError as exc:
         assert 'print' not in str(exc), exc          # any other refusal is about the move, not the print
     assert len(r.device.moves) >= moves
@@ -624,3 +624,32 @@ def test_clear_pause_safety_error_is_not_replaced_by_flag_reset(rig):
         r.obj._verified_pause(gcmd)
     assert raised.value is safety
     assert pr.is_paused and pr.pause_command_sent
+
+
+def test_jog_on_an_ace_fed_head_extrudes_with_the_ace_feeding_and_bounds_the_retract(rig, monkeypatch):
+    """An idle ACE 2 holds the filament, so a bare extrude on an ACE-fed head grinds: the move runs
+    inside the same assisted operation the vendor purge uses. A long retract is refused, because the
+    ACE end does not give; OPENACE_UNLOAD takes filament out."""
+    import pytest
+    from tests.klipper.fake_klippy import FakeCommandError
+    from openace.model.loaded import HeadLoad, Evidence
+    from openace.model.topology import Destination
+    r = booted(rig)
+    d = next(dest for dest in r.obj._effective_map().assigned().values() if dest.head == 'h0')
+    identity = r.obj.store.loaded.get('h0').identity
+    r.obj.store.loaded.set('h0', HeadLoad.loaded(d, identity, Evidence.TOOLHEAD_SENSOR))
+    monkeypatch.setattr(r.obj.heater, 'active_head', lambda: 'h0')
+    assisted, sent = [], []
+    gcode = r.printer.lookup_object('gcode')
+    monkeypatch.setattr(gcode, 'run_script_from_command', sent.append)
+    monkeypatch.setattr(r.obj.coordinator, 'run_with_assist', lambda dest, fn: (assisted.append(dest), fn(), '')[2])
+    r.run('OPENACE_JOG HEAD=h0 MM=30')
+    assert assisted == [d] and 'G1 E30.000' in sent[1]
+    r.run('OPENACE_JOG HEAD=h0 MM=-10')
+    assert assisted == [d] and 'G1 E-10.000' in sent[4]        # a short retract needs no assist
+    with pytest.raises(FakeCommandError, match='retract at most 10 mm'):
+        r.run('OPENACE_JOG HEAD=h0 MM=-30')
+    monkeypatch.setattr(r.obj.coordinator, 'run_with_assist', lambda dest, fn: 'unit ace0 is not connected')
+    with pytest.raises(FakeCommandError, match='not connected'):
+        r.run('OPENACE_JOG HEAD=h0 MM=5')
+    assert r.obj.operation is None and len(sent) == 6

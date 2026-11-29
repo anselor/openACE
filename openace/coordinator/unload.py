@@ -5,7 +5,7 @@ from ..interfaces.types import EventKind, FailureClass
 from .typed_failure import (OutcomeClass, TypedFailure, telemetry_values, slot_reading, SLOT_EMPTY_CAUSES,
                             SLOT_UNREADABLE_CAUSES, TELEMETRY_CAUSES)
 from ..model.lane_data import identity_key
-from .unit_caps import measures_travel
+from .unit_caps import holds_filament_when_idle, measures_travel
 
 
 # Stage 2's unload types are the shared typed outcomes (typed_failure.py), used on the load side too.
@@ -14,6 +14,11 @@ UnloadClass = OutcomeClass
 
 # Track 1: only measured no-progress and a refusal before any motion may be retried. A possibly
 # executed reverse stays non-retryable even after a confirmed stop until track 3 can bound it.
+# Refusal audit 2026-11-28 proposed widening this; tried and reverted the same night. The other
+# classes either leave how far the filament already moved unknown (a faulted or budget-cut reverse:
+# retracting the same distance again is how a spool is drawn out of the unit), or repeat a failure a
+# retry cannot change (a cold head refuses the extruder retract every time). They pause, and RESUME
+# starts the unload again from a sensor reading. Widen only with a bounded retract.
 UNLOAD_RETRYABLE = frozenset((UnloadClass.NO_PROGRESS, UnloadClass.NOT_SUBMITTED))
 
 
@@ -153,10 +158,13 @@ class AutoUnloadMixin:
         if present is None or (require_clear and present is not False):
             return UnloadFailure({C.SENSOR_UNREADABLE if present is None else C.INSPECT},
                                  "qualified inlet is unavailable or no longer clear")
-        if target is not None:
-            ok, why = self.temp_observed_ready(old.head, target)
-            if not ok:
-                return UnloadFailure({C.TARGET_ACTION_FAILED}, why)
+        # No nozzle-temperature condition here (owner on hardware, 2026-11-28): "Tip shaping needs to
+        # be at temp and capture/purge does as well. Pullback and feed should not care about the
+        # temperature ... retracting with ACE pullback is a just in case measure in case a little is
+        # still gripped by the extruder. But it should be above the hotend." A retried pull refused
+        # with "heater target is 220, not the frozen 250" on filament that only needed pulling.
+        # `target` is still accepted so callers need not change; Klipper's own cold-extrude limit is
+        # the only thermal rule on the short extruder retract.
         return ""
 
     def _unload_travel(self):
@@ -351,7 +359,19 @@ class AutoUnloadMixin:
         inlet after a stuck reverse -- no tip-shape macro, no extrusion; just the assisted retract again.
 
         Returns "" or an `UnloadFailure`; an untyped reason is an internal error (fail closed)."""
+        old = recipe["source"]
+        shaped = self.__dict__.setdefault("_tip_shaped", {})
+        remembered = shaped.get(old.head)
+        if not retry and not clearance_only and remembered is not None and remembered[0] == old:
+            # An earlier attempt on this head shaped this filament's tip and was then interrupted (a
+            # dropped link, a pause). Shaping again starts by pushing the shaped tip back into the hot
+            # end (owner on hardware, 2026-11-28: "it seems to have pushed the filament forward into
+            # the head"). Pick up where it stopped: only the pull runs.
+            recipe["reverse_target"] = remembered[1]
+            retry = True
         why = self._automatic_unload_steps(recipe, op, retry, clearance_only)
+        if not why:
+            shaped.pop(old.head, None)
         if why and not isinstance(why, UnloadFailure):
             why = (UnloadFailure(why.classes, why, why.detail) if isinstance(why, TypedFailure)
                    else UnloadFailure({C.INTERNAL_ERROR}, why))
@@ -481,6 +501,9 @@ class AutoUnloadMixin:
                 # Floor conservatively: never command more than the frozen maximum recipe.
                 bound = int(remainder)
                 recipe["reverse_target"] = target
+                # Remembered until this filament is out of the head, so a later attempt does not
+                # shape it a second time. In memory only: after a restart the tip is shaped again.
+                self.__dict__.setdefault("_tip_shaped", {})[old.head] = (old, target)
             self.unload_status.update(state="reverse", reverse_limit_mm=bound, target=target)
             if edge.result == "event" and self._presence(old.head, caps) is not False:
                 return UnloadFailure({C.INSPECT}, "inlet changed back after its clear edge; assess the path manually "
@@ -669,6 +692,13 @@ class AutoUnloadMixin:
         if not pending:
             return "no openACE unload in progress; rollback assist not armed"
         old, op = pending
+        unit = self.units[old.unit]
+        if not unit.capabilities().assist.rollback and not holds_filament_when_idle(unit):
+            # A unit with no rollback assist that lets go when idle (ACE 1): the extruder pushes the
+            # filament back through it unaided, which is how every other ACE 1 driver shapes a tip.
+            # Refusing here failed every ACE 1 unload (review 2026-11-28; owner: make the hook inert).
+            self.unload_status["tip_rollback_assist_armed"] = False
+            return ""
         why = self._start_buffer(old, op, direction="rollback")
         if why:
             return "rollback assist could not be armed: %s" % why

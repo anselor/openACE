@@ -296,10 +296,11 @@ def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: 
             raise ConfigError("[openace_unit %s] usb_serial or usb_path is required" % uid)
         unit_cfgs.append(UnitConfig(
             uid, gen, v.get("usb_serial") or None, v.get("usb_path") or None, int(v.get("slots", 4)),
-            # Buffer (feed) assist is how an ACE 2 loads at all: the default for that generation, an
-            # explicit value always wins; the V1 driver has no such mode (operator 2026-09-22).
-            _choice("openace_unit %s" % uid, "assist_mode", v.get("assist_mode", "buffer" if gen == "ace2" else "disabled"),
-                    ("disabled", "device_bounded", "buffer") if gen == "ace2" else ("disabled", "device_bounded")),
+            # Buffer (feed) assist is how an ACE 2 loads at all, and on an ACE 1 it keeps the buffer fed
+            # while a print pulls (owner 2026-11-28; the stock firmware and nearly every other ACE 1
+            # driver run it). The default for both generations; an explicit value always wins.
+            _choice("openace_unit %s" % uid, "assist_mode", v.get("assist_mode", "buffer"),
+                    ("disabled", "device_bounded", "buffer")),
             _boolean("openace_unit %s" % uid, "stop_survives_disconnect",
                      v.get("stop_survives_disconnect", "false")),
             int(v.get("feed_speed", 50)), int(v.get("retract_speed", 50)),

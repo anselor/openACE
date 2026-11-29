@@ -17,23 +17,37 @@ No timestamps, counters or diagnostics. Temperatures are whole degrees C. Source
 `ace0:1` (unit id, slot index from 0) or `external:h0` (a hand-fed head). Never parse `message` text;
 branch on `code`. Absent optional keys mean "not applicable", not "unknown".
 
+### Labels: what a person sees
+
+People do not see `ace0` or `ace0:1`. Each registered unit has a display **letter** (`"A"`, `"B"`, ...)
+that openACE owns, saves and publishes, so every front end agrees. A unit takes the lowest free letter
+when it is registered and keeps it across reconnects, renames, restarts and the removal of another unit
+(remove A and B stays B; the next unit added takes A). A slot's label is the letter and the 1-based
+slot number: `ace0` slot index 1 is `"A2"`. The unit's custom `name` is an added description, never a
+replacement for the letter; when `name` equals the unit `id` or is empty there is no description.
+Ids, keys, `source` values and command arguments are unchanged. Show `label`; send ids. The fields are
+present when `"labels"` is in `openace_ui.features`. Every `message` and `detail` openACE writes uses
+the labels ("ACE A is disconnected", "Slot A2 is not feeding").
+
 ## `openace_ui` — units, heads, routes, ownership, attention
 
 | Field | Type | Meaning |
 |---|---|---|
 | `config_revision` | int | Bumps when units, wiring or the tool map change. Bind editor reads to it. |
 | `busy` | null or object | null: openACE holds no operation (the idle/ownership condition; re-check at dispatch). Otherwise `{kind, head, source, tool}` with `kind` one of `select`, `unload`, `load_direct`, `other` (includes the runout tail purge). |
+| `retired_warnings` | list of strings | Up to 8 exact console error texts (without the leading `!! `) that openACE raised for conditions since resolved: the print resumed, the job ended, or an idle load succeeded. Remove a warning from your list when its text equals one of these; leave every other warning alone. A text raised again for a live problem leaves this list at once. |
 | `unclaimed_candidates` | int | Number of unclaimed USB candidates with a serial or path. Show Adopt when positive. Full candidates stay in the on-demand editor lookup. |
 | `editor_revision` | int | Moves when anything an editor shows changes (filament identities, unit names, discovery candidates, wiring, the configured map). An open editor re-reads its lookup when it moves; progress and busy changes never move it. |
-| `job` | object | `active`: a print owns routing. `paused_tool`: the tool RESUME will retry, or null. `tools`: the ACTIVE print's map (same row shape as `tools`), present only while a job is active; it can differ from the configured map. |
-| `units[]` | list | `id`, `name`, `connected`, `dryer` (has one), `slots[]`. |
-| `units[].slots[]` | list | `index`, `present` (true / false / null = unknown or unit disconnected), `head` (the physical head this slot's tube goes to, or null; independent of any tool), and the filament summary `material`, `color`, `name`, `vendor`, `temp`. |
-| `heads[]` | list | `id`, `feed` (`ace` or `direct`), `state`, `source`, `sensor` (head filament sensor: true / false / null), `can`, and the filament summary of what it holds. |
+| `features` | list of strings | What this build supports beyond the base contract: `"jog"` (`OPENACE_JOG`), `"unit_remove_unmap"` (`OPENACE_UNIT_REMOVE UNIT= UNMAP=1`), `"labels"` (unit letters and slot labels: `units[].label`, `units[].slots[].label`, `heads[].source_label`, and `label` on `openace_editor` units and candidates), `"feed_unit"` (a head's `feed` and `contents` say `unit`, not `ace`, and the maintenance commands are `OPENACE_UNIT_RETRACT` / `OPENACE_UNIT_FEED`; a screen built for this must not pair with a build that lacks it), `"adopt_unit"` (`tool_maps.adopt_unit`, `OPENACE_UNIT_ADOPT` and `slots` on `openace_editor.candidates[]`). Show a control only when its name is present; an absent key or name means not supported. |
+| `job` | object | `active`: a print owns routing. `paused_tool`: the tool RESUME will retry, or null. `resuming`: null, or where an accepted RESUME is: `"filament"` while openACE retries or re-selects filament, then `"printer"` while the printer's own resume heats and returns to the print; null again when the file is running or the resume failed (feature `job_resuming`). `tools`: the ACTIVE print's map (same row shape as `tools`), present only while a job is active; it can differ from the configured map. |
+| `units[]` | list | `id`, `label` (the unit's display letter, `"A"`), `name`, `connected`, `dryer` (has one), `slots[]`. |
+| `units[].slots[]` | list | `index`, `label` (`"A2"`: the unit's letter and the 1-based slot number), `present` (true / false / null = unknown or unit disconnected), `head` (the physical head this slot's tube goes to, or null; independent of any tool), and the filament summary `material`, `color`, `name`, `vendor`, `temp`. |
+| `heads[]` | list | `id`, `feed` (`unit` when a filament unit slot is assigned to the head, `direct` when it is fed by hand; was `ace` before 2026-11-28), `state`, `source`, `source_label` (`"A2"` when `source` is a unit slot; null for a hand-fed head or no source), `sensor` (head filament sensor: true / false / null), `can`, and the filament summary of what it holds. |
 | `heads[].state` | string | `loaded`, `empty`, `in_transit` (a change is under way or was interrupted; `source` names the only filament that can be in the head), `unknown`. |
 | `heads[].can` | list | Actions the backend will accept for this head now. Today: `["unload"]` for an ACE-fed `in_transit` head, or a `loaded` one whose sensor does not read clear; else `[]`. This is the admission fact for a screen: do not also gate on the legacy `openace.loaded[].verified`. A load remembered across a restart is corroborated against the head sensor by openACE when the operation starts. `in_transit` never enables anything that needs empty or loaded. |
 | `tools` | object | The CONFIGURED map: tool number (string) to `{head, source}`, plus `blocked` when the route cannot be selected now. `blocked` is omitted when usable. |
 | `tools[].blocked` | string | `head_hand_loaded`, `unit_disconnected`, `slot_empty`. |
-| `attention` | null or object | The one highest-priority problem needing the operator: `{code, head, source, tool, message, resume}`. `resume` true means RESUME retries it. Cleared when resolved. |
+| `attention` | null or object | The one highest-priority problem needing the operator: `{code, head, source, tool, message, resume, detail}`. `message` is what to show: what happened and what to do, with no internal wording. `detail` is openACE's own account of what failed (may be empty), for a log or an optional "more" view; never show it in place of `message`. `resume` true means RESUME can act on it now; for `unit_disconnected` it is false while the unit is still unplugged and becomes true when it reconnects, so a Resume control should follow it. Cleared when resolved. |
 | `attention.code` | string | `feed_failed`, `unload_stuck`, `unknown_filament`, `heater_not_ready`, `toolhead_not_ready`, `storage_failed`, `operation_failed`, `assist_runaway`, `stop_unconfirmed`, `unit_disconnected`, `runout` (the spool ran out; the tail was purged; replace the spool and RESUME). `tangle` (the feed path is under tension after a load), `printer_error` (a printer macro failed during a change). More may be added; treat an unknown code as a generic problem and show `message`. |
 
 `tangle` also appears for a pause openACE did not make: the print is paused and the printer's own feed-path switch reads tension on a head fed from a unit (the ZR-Ultra's ZRU-M006). `head`, `source` and `tool` name the filament, `resume` is true, and it stays until the print leaves the pause even after the filament has been freed.
@@ -78,8 +92,9 @@ filament.
 
 ## `openace_dryer` — units with a controllable dryer
 
-`units: {"ace0": {state, target, temp, remaining_min, min, max, max_min}}`, whole numbers; a unit
-without dryer control is absent. `state`: `off`, `heating`, `holding`, `error`, `unknown` (no fresh
+`units: {"ace0": {state, target, temp, humidity, remaining_min, remaining_s, min, max, max_min}}`, whole numbers; `humidity` is the relative humidity in the box in percent, or null when the unit does not report one (hide the reading then, do not draw "-- %"); a unit
+without dryer control is absent. `remaining_s` (optional) is whole seconds and is present only inside the
+last hour (show mm:ss from it); above an hour it is null and `remaining_min` is the value to show as h:mm. `state`: `off`, `heating`, `holding`, `error`, `unknown` (no fresh
 reading). `min`/`max` are degrees C and `max_min` minutes: the limits a start must respect.
 Rebuilt at most every 2 s; it changes when a degree or a minute does.
 
@@ -109,11 +124,11 @@ Query it (do not subscribe for drawing) on entering an editor, and again when
 |---|---|
 | `write_fence`, `tool_maps` | Capability flags, `1` when present: every editing command enforces `EXPECT_SESSION` / `EXPECT_REVISION`; the atomic `tool_maps.apply` exists. Enable saves only when advertised. |
 | `max_virtual_tools` | How many tool numbers exist (0 .. max-1); allocate an unused one from this, never by guessing. |
-| `units.<id>` | `name`, `generation`, `connected`, `usb_serial`, `usb_path`, `device` (the accepted device identity), `observed_device` (what is on the connection now, as text), `replacement` (true only when the observed device is not the accepted one: offer Accept only then), `slots[]`. |
+| `units.<id>` | `label` (the unit's display letter), `name`, `generation`, `connected`, `usb_serial`, `usb_path`, `device` (the accepted device identity), `observed_device` (what is on the connection now, as text), `replacement` (true only when the observed device is not the accepted one: offer Accept only then), `slots[]`. |
 | `units.<id>.slots[]` | `index`, `head` (physical assignment or null), `tools` (configured tools that use this slot: the routes a removal or reassignment affects), `filament`. |
 | `heads.<id>` | `feed`, `tools` (configured hand-fed tools on this head), `filament` (for a hand-fed head; null for an ACE-fed one). |
 | `filament` | null, or `material`, `color`, `name`, `vendor`, `line`, `color_name`, `temp`, `bed`, `spool_id`. |
-| `candidates[]` | Result of the last `OPENACE_UNIT_SCAN`: `device`, `generation`, `usb_serial`, `usb_path`, `claimed_by`. |
+| `candidates[]` | Result of the last `OPENACE_UNIT_SCAN`: `device`, `generation`, `usb_serial`, `usb_path`, `claimed_by`, `label` (for an unclaimed row, the letter the unit WOULD get if adopted now, i.e. the lowest free one; for a claimed row, its unit's letter), `slots` (int: how many slots the unit has; for an unclaimed row, the count it will have once adopted, so an adoption page draws exactly that many slot rows with indexes `0..slots-1`). |
 | `tools` | The configured map, as in `openace_ui`. |
 
 ### Writes and the write fence
@@ -129,10 +144,11 @@ optional (a console omits them). `EXPECT_CONTEXT=` and `ID=` are accepted and no
 | Unit name | `OPENACE_RENAME_UNIT UNIT= NAME=` |
 | Unit adoption | `openace_editor.candidates` refreshes by itself every 10 s (`OPENACE_UNIT_SCAN` forces it); show Adopt for a row with `claimed_by: null`, then `OPENACE_UNIT_ADD UNIT=<new id> USB_SERIAL=<candidate.usb_serial>` (or `USB_PATH=`). A candidate is named by its `usb_serial` (or `usb_path`) from `openace_editor.candidates[]`; openACE binds by that identity itself, so a candidate that has gone away simply does not connect. |
 | Unit replacement | `OPENACE_UNIT_ACCEPT UNIT=<id>` accepts the device now observed on a unit whose identity changed. |
-| Unit removal | `OPENACE_UNIT_REMOVE UNIT=<id>`; the affected tools are `units.<id>.slots[].tools`. |
+| Unit removal | `OPENACE_UNIT_REMOVE UNIT=<id> UNMAP=1`: unassigns the unit's slots and removes it, one command, no tool numbers. Refused only while a print is active, an operation is running, or a head still holds that unit's filament (the message names the head). Show the person which slots and heads are affected from `units.<id>.slots[]` before they confirm; there is no preview call and no session or revision to pass. After it returns, the unit is gone from `openace_ui.units`; if it is still there with no slots assigned, the second half failed and pressing Remove again finishes it. |
+| Unit adoption as one commit (preferred for screens) | In-process: `printer.lookup_object("openace").tool_maps.adopt_unit(expected_revision, request)` with `expected_revision = openace_ui.config_revision` and `request = {"usb_serial": "<candidate.usb_serial>"` or `"usb_path": "<candidate.usb_path>"`, `"name": "" \| "Dry box"`, `"slots": [{"slot": 0, "head": "h3" \| null}, ...]}`. Registers the unit, stores the name and assigns the slots as ONE saved edit, or does nothing: nothing is registered before the call, and a refusal or a failed save leaves the configuration, the revision and the runtime exactly as they were. openACE chooses the unit id (the lowest free `ace<N>`), its letter (the candidate's `label`), its generation (the attached device's) and the tool numbers (the lowest free ones, as `assign_slots` does). `name` empty or absent stores no custom name. `slots` rows may come in any order; a slot not listed, or listed with `head: null`, is unassigned. Refused with nothing changed: `usb_serial`/`usb_path` already used by a registered unit, an unknown head, a slot index outside `candidates[].slots`, the same slot twice, a job in progress. Returns `{"ok", "state": "committed"\|"refused", "reason", "code", "config_revision", "unit", "detail"}`: the `tool_maps.apply` shape and codes plus `unit`, the new unit's id (`"ace1"`) on success and `null` on a refusal, and `detail`, what was done in words. `code` is `"stale_revision"` (revision not current), `"busy"` (an operation is running, or a print is in progress: try again later) or `"refused"` (this request cannot be adopted as given). On success `detail` reads like "ACE B adopted (ace1): B1 -> Head 4, ..." and ends with "unavailable: <why>" when the unit was saved but could not be opened; show that, because `state: "committed"` alone would hide it. After a commit the unit is opened and `openace_ui.units` / `openace_editor.units` carry it. Advertised by `"adopt_unit"` in `openace_ui.features`. Console form: `OPENACE_UNIT_ADOPT USB_SERIAL=<s> \| USB_PATH=<p> [NAME=<text>] [SLOTS=h3,h3,none,h1]` (positional by slot; `none` or empty = unassigned), which honours `EXPECT_SESSION` / `EXPECT_REVISION` and answers `ACE B adopted (ace1): B1 -> Head 4, B2 -> Head 4, B3 unassigned, B4 -> Head 1`. |
 | Which head a slot feeds (preferred for screens) | `OPENACE_ASSIGN_SLOT UNIT= SLOT= HEAD=<head>\|none`, or several slots as one edit in-process: `printer.lookup_object("openace").tool_maps.assign_slots(expected_revision, rows)` with rows `{"unit", "slot", "head"}` (`head: null` unassigns). openACE picks and keeps the tool numbers: a slot already in use keeps its tools, moved to the new head; an unused slot gets the lowest free number. A screen never has to show or choose a tool number (owner decision, 2026-11-27). Advertised by `openace_editor.slot_assign == 1`. Same result shape as `tool_maps.apply`. |
 | One tool row | `OPENACE_MAP_TOOL TOOL= HEAD= [UNIT= SLOT=]`, `OPENACE_UNMAP_TOOL TOOL=` |
-| Several tool rows as one edit | In-process: `printer.lookup_object("openace").tool_maps.apply(expected_revision, changes)` with `expected_revision = openace_ui.config_revision` and rows `{"tool", "head", "unit", "slot"}` or `{"tool", "remove": true}`. All rows are applied and saved together or none; returns `{"ok", "state": "committed"|"refused", "reason", "config_revision"}`. Use this when moving a slot that several tools use: a slot's head is derived from its tools, so there is no separate wiring edit. |
+| Several tool rows as one edit | In-process: `printer.lookup_object("openace").tool_maps.apply(expected_revision, changes)` with `expected_revision = openace_ui.config_revision` and rows `{"tool", "head", "unit", "slot"}` or `{"tool", "remove": true}`. All rows are applied and saved together or none; returns `{"ok", "state": "committed"|"refused", "reason", "code", "config_revision"}`. `code` is `""` on success; on a refusal it is `"stale_revision"` (the `expected_revision` was not current), `"busy"` (an operation is running) or `"refused"` (anything else). `stale_revision` and `busy` are decided before anything is built, written or queued, so nothing changed and the same edit may be sent again with the returned `config_revision`; `assign_slots` returns the same shape. Use this when moving a slot that several tools use: a slot's head is derived from its tools, so there is no separate wiring edit. |
 
 Not yet published: temperature min/max per filament.
 
@@ -149,8 +165,40 @@ state.
 | Stop: Klipper webhook `openace/abort` with `{"id": "<operation id>", "reason": "..."}`, or in-process `printer.lookup_object("openace").stop_operation(id, reason)` → `{"accepted", "reason"}`. Refused unless that operation is the one running. Not a G-code command: a running operation holds the G-code mutex, so a G-code stop would queue behind it. Outcome: `result: "stopped"`. | exists |
 | `OPENACE_SET_FILAMENT`, `OPENACE_MAP_TOOL`, `OPENACE_UNMAP_TOOL`, `OPENACE_UNIT_ADD`, `OPENACE_UNIT_ACCEPT`, `OPENACE_UNIT_REMOVE`, `OPENACE_RENAME_UNIT` | exist |
 | `OPENACE_LOAD_DIRECT HEAD=<h> DONE=1 PRIME=<mm>` | exists |
+| `OPENACE_JOG HEAD=<h> MM=<signed> [SPEED=<mm/s>]` — short extrude or retract on the mounted head, idle or paused, at most 50 mm (retract at most 10 mm on a head holding ACE filament); openACE runs the ACE feed assist for an extrude on an ACE-fed head. Detect it by `OPENACE_JOG` in `printer.gcode.commands` | exists |
+| `OPENACE_LOADED_DIRECT HEAD=<h>` — records a hand-fed head loaded after a load the caller performed itself; moves and heats nothing; refused while the head sensor reads clear | exists |
 | `OPENACE_UNLOADED_DIRECT HEAD=<h>` — records a hand-fed head empty after its filament was pulled out by hand; refused while the head sensor still reads filament | exists |
 | `OPENACE_DRY UNIT= TEMP= MINUTES= [ID=]`, `OPENACE_DRY_STOP UNIT= [ID=]` — answer when the unit acknowledges (or a G-code error). Start is refused while the dryer is active or faulted. The spool is never rotated. | exists (not yet run on hardware) |
 
 Pause, resume and cancel are the printer's own `PAUSE`, `RESUME` and `CANCEL_PRINT`, which openACE
 wraps. There is no separate openACE cancel port.
+
+## Continuing a saved print after a power loss
+
+Owner decision, 2026-11-28: restore the map, select the tool that was printing, continue. Nothing is
+proved beforehand; if the filament was changed while the printer was off, the normal check finds it
+and the print pauses.
+
+Save with the recovery record, from `printer.openace.job` while the print is active (at print start,
+and `current_tool` again after each tool change):
+
+| Field | Use |
+|---|---|
+| `job.source` | Begins with `default` (`default`, `default_frozen`): restore with `OPENACE_JOB_MAP DEFAULT=1`. `override`: use `pairs`. |
+| `job.pairs` | `[[sliced, virtual], ...]`: restore with `OPENACE_JOB_MAP MAP="<that list as JSON>"`. |
+| `job.current_tool` | openACE's tool number of the last successful selection in this print, or null. |
+
+On Continue, once `print_stats` shows the recovered print as printing or paused and before the first
+recovered file line: `OPENACE_JOB_MAP ...`, then `T<current_tool>`. Selecting the tool the mounted
+head already holds moves no filament; it turns the ACE feed assist on, which an ACE 2 needs before
+the extruder can pull. A second `OPENACE_JOB_MAP` for the same job is refused as already established;
+on a retry send only the `T` line.
+
+## Units that are not an ACE on USB
+
+Nothing else exists today; these two rules keep a later unit type from being a breaking change.
+
+- `generation` is a driver id. `"ace"` and `"ace2"` are the values today; treat any other value as an
+  opaque name to display, not as an error.
+- `usb_serial`, `usb_path` and the USB fields of `candidates[]` describe a USB-attached unit. A unit
+  attached another way will not have them; do not require them to show or manage a unit.

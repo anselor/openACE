@@ -65,7 +65,7 @@ def head_contents(load: HeadLoad, sensor: Optional[bool]) -> str:
     in where there is no record (operator, 2026-09-24: "we should be able to read from the sensor
     whether it is loaded and unknown vs empty")."""
     if load.state == "loaded":
-        return "hand_loaded" if load.destination is not None and load.destination.is_direct else "ace"
+        return "hand_loaded" if load.destination is not None and load.destination.is_direct else "unit"
     if load.state == "empty":
         return "empty"
     if sensor is True:
@@ -118,7 +118,10 @@ def build_status(store: StateStore, config: OpenACEConfig, ownership: Ownership,
                    "contents": head_contents(store.loaded.get(h.id), (sensors or {}).get(h.id))}
                   for h in topo.heads.values()],
         "units": [{"id": u.id, "generation": u.generation, "binding": u.binding, "slots": u.slots,
-                   "name": store.unit_names.get(u.id, u.id)} for u in topo.units.values()],
+                   "name": store.unit_names.get(u.id, u.id),
+                   # The unit's display letter ("A"); its slots read "A1", "A2", ...
+                   "label": (getattr(store, "unit_letters", None) or {}).get(u.id)}
+                  for u in topo.units.values()],
         "destinations": [_dest(d) for d in topo.destinations()],
         # 2026-09-24: a tool IS the route, so a slot no tool uses has no known head -- openACE cannot say
         # where its tube goes, and must not pretend. It is still real inventory, so it is listed here,

@@ -437,7 +437,7 @@ def test_job_map_default_establishes_the_map_and_unblocks_routing(tmp_path):
     st = obj.get_status(0.0)
     assert st["job"]["state"] == "established" and st["job"]["restored_from"] == "OPENACE_JOB_MAP"
     assert st["job"]["source"] == "default_frozen"
-    with pytest.raises(FakeCommandError, match="unit ace0 is unbound"):
+    with pytest.raises(FakeCommandError, match="ACE A is unbound"):
         gcode.run("OPENACE_SELECT TOOL=0")               # routing is established; the mapped ACE source is genuinely absent
     ps.note_complete()
     printer.get_reactor().advance(3.0)
@@ -510,7 +510,7 @@ def test_a_fresh_start_through_the_wrappers_is_unaffected(tmp_path):
     gcode.run('SDCARD_PRINT_FILE FILENAME="m.gcode"')
     st = obj.get_status(0.0)
     assert st["job"]["state"] == "established" and st["job"]["source"] == "default_frozen"
-    with pytest.raises(FakeCommandError, match="unit ace0 is unbound"):
+    with pytest.raises(FakeCommandError, match="ACE A is unbound"):
         gcode.run("OPENACE_SELECT TOOL=0")
 
 
