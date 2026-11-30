@@ -4,7 +4,7 @@ import math
 from typing import Any, Dict, Tuple
 
 from .labels import valid_letter
-from .loaded import Evidence, FilamentIdentity, HeadLoad
+from .loaded import Evidence, FilamentIdentity, HeadLoad, route_key
 from .topology import Destination
 from .unit_settings import (PersistenceError, REGISTRATION_KEYS, SOURCE_KEYS,
                             validated_registrations, validated_sources)
@@ -21,18 +21,26 @@ SCHEMA_VERSION = 1
 # 2 (2026-09-24): filament identities may carry `vendor`, `line` and `color_name`.
 # 3 (2026-10-19): sparse command-managed registration and source settings authority.
 # 4 (2026-11-28): `unit_letters`, the stable display letter of each registered unit.
-FEATURE_LEVEL = 4
+# 5 (2026-11-30): `slot_distances` (each slot's learned hub and head distances, RB-25) and `parked`
+# (where openACE left a slot's filament out of rest). Both optional on read and additive on write.
+FEATURE_LEVEL = 5
 
 _ROOT_KEYS = {"schema", "features", "layout", "wiring", "default_map", "identities", "loads",
-              "units", "unit_identities", "learned_paths", "registrations", "source_settings",
-              "unit_letters"}
+              "units", "unit_identities", "registrations", "source_settings",
+              "unit_letters", "slot_distances", "parked"}
 _DEST_KEYS = {"head", "unit", "slot"}
 _IDENTITY_KEYS = {"material", "color", "nozzle_temp", "bed_temp", "name", "spool_id", "weight", "source",
                   "vendor", "line", "color_name"}
 _LOAD_KEYS = {"state", "destination", "identity", "evidence"}
 _UNIT_KEYS = {"id", "name"}
 _UNIT_IDENTITY_KEYS = {"location", "adapter", "device"}
-_LEARNED_PATH_KEYS = {"head", "clearance_mm", "fingerprint"}
+_SLOT_DISTANCE_KEYS = {"head", "unit", "slot", "hub_mm", "head_mm", "fingerprint"}
+_PARKED_KEYS = {"head", "unit", "slot", "out_mm", "exact", "low_mm", "approx", "clean", "back_mm", "from_mm", "cmd_mm",
+                "clear"}
+# Learned distances are whole millimetres within these bounds (RB-25).
+DISTANCE_MIN_MM = 20
+DISTANCE_MAX_MM = 5000
+PARKED_MAX_MM = 10000
 
 
 @dataclass
@@ -47,51 +55,150 @@ class RuntimeState:
     # observation, not configuration -- it is what lets a replacement be recognised after a restart
     # rather than only within one session (phase-3 R9).
     unit_identities: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    # Optional learned clearance cache. A missing/invalid entry is a cache miss, never movement
-    # evidence; its fingerprint must match the caller's current topology/settings before reuse.
-    learned_paths: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     registrations: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     source_settings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     # Per unit, its display letter ("A", "B", ...): given at registration and stable from then on
     # (see model/labels.py). A document from before letters existed has none; the store assigns them.
     unit_letters: Dict[str, str] = field(default_factory=dict)
+    # RB-25: per route (`route_key`), the slot's learned distances from its resting position: to just
+    # short of the shared hub (`hub_mm`) and to the head's sensor (`head_mm`). A cache: the fingerprint
+    # must match the route's current geometry before either is used; a malformed entry is a miss.
+    slot_distances: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # RB-25: per route, where openACE left that slot's filament out of rest (`out_mm` from rest, or
+    # None when the position is not known; `exact` when it was measured). A record of filament, not a
+    # cache: a slot with no entry is at rest. Malformed entries read as an unknown position.
+    parked: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
-def validated_learned_path(key, entry):
-    """Return a detached canonical cache entry, rejecting unusable observation records.
-
-    Entries are keyed by HEAD (operator, 2026-09-20: the clearance is a property of the head's hub,
-    and a slot key was wiped every time a spool changed). Slot-keyed pre-release entries are not
-    migrated: accepting one would revive a cache whose geometry this build cannot establish."""
-    if not isinstance(key, str) or not key or ":" in key:
-        raise PersistenceError("learned path key must be a head id")
+def _route_fields(key, entry, what):
     if not isinstance(entry, dict):
-        raise PersistenceError("learned path entry must be a mapping")
-    head, clearance, fingerprint = (entry.get("head", key), entry.get("clearance_mm"),
-                                    entry.get("fingerprint"))
-    if not isinstance(head, str) or not head:
-        raise PersistenceError("learned path head must be a nonempty string")
-    if head != key:
-        raise PersistenceError("learned path %s names head %s" % (key, head))
-    if (isinstance(clearance, bool) or not isinstance(clearance, (int, float))
-            or not 0 <= clearance <= 10000 or not math.isfinite(clearance)):
-        raise PersistenceError("learned path clearance_mm must be finite in 0..10000")
+        raise PersistenceError("%s entry must be a mapping" % what)
+    head, unit, slot = entry.get("head"), entry.get("unit"), entry.get("slot")
+    if not isinstance(head, str) or not head or not isinstance(unit, str) or not unit:
+        raise PersistenceError("%s head and unit must be nonempty strings" % what)
+    if isinstance(slot, bool) or not isinstance(slot, int) or slot < 0:
+        raise PersistenceError("%s slot must be a non-negative integer" % what)
+    if key != route_key(head, unit, slot):
+        raise PersistenceError("%s %r does not name %s" % (what, key, route_key(head, unit, slot)))
+    return head, unit, slot
+
+
+def _whole_distance(value, name):
+    if value is None:
+        return None
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+            or value != int(value) or not DISTANCE_MIN_MM <= value <= DISTANCE_MAX_MM):
+        raise PersistenceError("slot distance %s must be null or a whole number in %d..%d"
+                               % (name, DISTANCE_MIN_MM, DISTANCE_MAX_MM))
+    return int(value)
+
+
+def validated_slot_distance(key, entry):
+    """A detached canonical slot-distance entry, or PersistenceError."""
+    head, unit, slot = _route_fields(key, entry, "slot distance")
+    hub, to_head = _whole_distance(entry.get("hub_mm"), "hub_mm"), _whole_distance(entry.get("head_mm"), "head_mm")
+    if hub is not None and to_head is not None and not hub < to_head:
+        raise PersistenceError("slot distance hub_mm must be less than head_mm")
+    fingerprint = entry.get("fingerprint")
     if not isinstance(fingerprint, str):
-        raise PersistenceError("learned path fingerprint must be a string")
-    return {"head": head, "clearance_mm": clearance, "fingerprint": fingerprint}
+        raise PersistenceError("slot distance fingerprint must be a string")
+    return {"head": head, "unit": unit, "slot": slot, "hub_mm": hub, "head_mm": to_head,
+            "fingerprint": fingerprint}
 
 
-def _learned_paths_from(records):
-    # A corrupt optional cache never poisons the authoritative wiring/map document. The binding
-    # reports discarded entries and leaves the original stored document untouched for inspection.
+def exact_at_rest(entry, out):
+    return entry.get("exact") is True and out == 0.0
+
+
+def validated_parked(key, entry):
+    """A detached canonical parked-filament record, or PersistenceError. Strict: a combination this
+    build did not write is an error (read as an unknown position by `_parked_from`, never as rest).
+
+      * exact, `out_mm` 0: at rest. `clean`: the ACE loaded a spool since openACE last moved it.
+        `back_mm`/`from_mm` (and `cmd_mm`, what was commanded, for calibration): openACE brought it
+        home with a measured withdrawal of `back_mm` (by the
+        ACE's count) from `from_mm` out (calibration of the reverse under-read; see slot_distances).
+      * exact, `out_mm` > 0: measured there. `approx`: from a reverse reading; `low_mm` is then its
+        nearest-rest estimate (`low_mm` <= `out_mm`).
+      * not exact, `out_mm` set: somewhere between `low_mm` (0 when absent: an older, wide bound) and
+        `out_mm`.
+      * `out_mm` None: openACE moved it and does not know where it ended (`back_mm`: it came back that
+        far, by the ACE's count, from the head's sensor). `clear`: it was localized
+        (probed forward to a contact, or a probe met nothing within its bound) and backed off: it is
+        behind the hub, distance unknown."""
+    head, unit, slot = _route_fields(key, entry, "parked record")
+
+    def number(value, name):
+        if value is None:
+            return None
+        if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                or not 0 <= value <= PARKED_MAX_MM):
+            raise PersistenceError("parked %s must be null or finite in 0..%d" % (name, PARKED_MAX_MM))
+        return float(value)
+    out, low = number(entry.get("out_mm"), "out_mm"), number(entry.get("low_mm"), "low_mm")
+    back, start = number(entry.get("back_mm"), "back_mm"), number(entry.get("from_mm"), "from_mm")
+    command = number(entry.get("cmd_mm"), "cmd_mm")
+    if command is not None and not (exact_at_rest(entry, out) and back is not None):
+        raise PersistenceError("cmd_mm belongs with back_mm on an at-rest record")
+    flags = {}
+    for name in ("exact", "approx", "clean", "clear"):
+        value = entry.get(name, False)
+        if not isinstance(value, bool):
+            raise PersistenceError("parked %s must be a boolean" % name)
+        flags[name] = value
+    exact = flags["exact"]
+    if exact and out is None:
+        raise PersistenceError("an exact parked record needs out_mm")
+    at_rest = exact and out == 0.0
+    if flags["clean"] and not at_rest:
+        raise PersistenceError("a clean-rest record must be exact at 0 mm")
+    unknown_back = out is None and not flags["clear"] and back is not None and start is None
+    if (back is not None or start is not None) and not unknown_back and \
+            not (at_rest and back is not None and start is not None):
+        raise PersistenceError("back_mm/from_mm belong together on an at-rest record (or back_mm alone "
+                               "on an unknown position: how far it came back from the head)")
+    if flags["approx"] and not (exact and out > 0):
+        raise PersistenceError("approx belongs on a measured position")
+    if flags["clear"] and out is not None:
+        raise PersistenceError("clear belongs on a record with no distance")
+    if low is not None:
+        if out is None or low > out or (exact and not flags["approx"]):
+            raise PersistenceError("low_mm needs an upper bound or an approximate position above it")
+    record = {"head": head, "unit": unit, "slot": slot, "out_mm": out, "exact": exact}
+    for name, value in (("low_mm", low), ("back_mm", back), ("from_mm", start), ("cmd_mm", command)):
+        if value is not None:
+            record[name] = value
+    for name in ("approx", "clean", "clear"):
+        if flags[name]:
+            record[name] = True
+    return record
+
+
+def _slot_distances_from(records):
     result = {}
     if isinstance(records, dict):
         for key, entry in records.items():
             try:
-                valid = validated_learned_path(key, entry)
-            except (PersistenceError, ValueError, OverflowError):
+                result[key] = validated_slot_distance(key, entry)
+            except (PersistenceError, ValueError, OverflowError, TypeError):
                 continue
-            result[key] = valid
+    return result
+
+
+def _parked_from(records):
+    """Filament positions are never dropped: an entry that cannot be read becomes an unknown position
+    for the route it names (when it names one), never "at rest"."""
+    result = {}
+    if isinstance(records, dict):
+        for key, entry in records.items():
+            try:
+                result[key] = validated_parked(key, entry)
+            except (PersistenceError, ValueError, OverflowError, TypeError):
+                try:
+                    head, unit, slot = _route_fields(key, entry, "parked record")
+                except (PersistenceError, ValueError, OverflowError, TypeError, AttributeError):
+                    continue
+                result[key] = {"head": head, "unit": unit, "slot": slot, "out_mm": None, "exact": False}
     return result
 
 
@@ -138,10 +245,11 @@ def unrecognized_document_paths(doc):
     if isinstance(identities, dict):
         for key, value in identities.items():
             unknown(value, _UNIT_IDENTITY_KEYS, "unit_identities.%s." % key)
-    learned = doc.get("learned_paths")
-    if isinstance(learned, dict):
-        for key, value in learned.items():
-            unknown(value, _LEARNED_PATH_KEYS, "learned_paths.%s." % key)
+    for section, keys in (("slot_distances", _SLOT_DISTANCE_KEYS), ("parked", _PARKED_KEYS)):
+        records = doc.get(section)
+        if isinstance(records, dict):
+            for key, value in records.items():
+                unknown(value, keys, section + ".%s." % key)
     for section, keys in (("registrations", REGISTRATION_KEYS), ("source_settings", SOURCE_KEYS)):
         records = doc.get(section)
         if isinstance(records, dict):
@@ -211,10 +319,11 @@ def to_document(state: RuntimeState) -> Dict[str, Any]:
                   for h, l in state.loads.items()},
         "units": [{"id": u, "name": n} for u, n in sorted(state.unit_names.items())],
         "unit_identities": {u: dict(v) for u, v in sorted(state.unit_identities.items())},
-        "learned_paths": _learned_paths_from(state.learned_paths),
         "registrations": validated_registrations(state.registrations),
         "source_settings": validated_sources(state.source_settings),
         "unit_letters": _unit_letters_from(state.unit_letters),
+        "slot_distances": _slot_distances_from(state.slot_distances),
+        "parked": _parked_from(state.parked),
     }
 
 
@@ -236,7 +345,10 @@ def from_document(doc: Dict[str, Any]) -> RuntimeState:
         document_feature_level(doc)       # strict even when this reader ignores newer feature data
         if schema > SCHEMA_VERSION:
             raise PersistenceError("state schema %d is newer than supported %d" % (schema, SCHEMA_VERSION))
-        # schema 0 (pre-release) and 1 share this shape; future migrations go here.
+        if schema != SCHEMA_VERSION:
+            # RB-29: no build before schema 1 was ever published; there is nothing to migrate from.
+            raise PersistenceError("state schema %d is not supported (this build reads schema %d)"
+                                   % (schema, SCHEMA_VERSION))
         wiring = {(u, int(s)): h for u, s, h in doc.get("wiring", [])}
         default_map = {int(t): _dest_from(d) for t, d in doc.get("default_map", {}).items()}
         identities = {k: _ident_from(v) for k, v in doc.get("identities", {}).items()}
@@ -255,10 +367,12 @@ def from_document(doc: Dict[str, Any]) -> RuntimeState:
                 unit_identities[str(unit_id)] = {k: record.get(k) for k in
                                                  ("location", "adapter", "device")}
         return RuntimeState(wiring, default_map, identities, loads, doc.get("layout", "head_major"),
-                            unit_names, unit_identities, _learned_paths_from(doc.get("learned_paths", {})),
+                            unit_names, unit_identities,
                             _authority_from(doc, "registrations", REGISTRATION_KEYS, validated_registrations),
                             _authority_from(doc, "source_settings", SOURCE_KEYS, validated_sources),
-                            _unit_letters_from(doc.get("unit_letters")))
+                            _unit_letters_from(doc.get("unit_letters")),
+                            _slot_distances_from(doc.get("slot_distances")),
+                            _parked_from(doc.get("parked")))
     except PersistenceError:
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as e:

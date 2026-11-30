@@ -3,7 +3,7 @@ import pytest
 
 from openace.interfaces.types import ASSIST_BUFFER, AssistCaps
 from openace.model.topology import Destination
-from tests.coordinator.test_measure_path import assist_probe, assist_ready
+from tests.coordinator.rig_helpers import assist_ready, live_scope
 
 
 def _buffer(rig, rollback=True):
@@ -29,7 +29,7 @@ def test_select_assist_transport_parent_is_owner_id(rig):
 def test_adaptive_probe_assist_transport_parent_is_owner_id(rig):
     c, _printer, unit = assist_ready(rig)
     c.config.adaptive_probe_mode = "assist"
-    trial = c.current_trial()
+    trial = live_scope(c)
     d = Destination("h0", "ace0", 1)
     out = c._adaptive_assist_probe(d, trial.op, 0, time_s=0.1,
                                    frozen=c._adaptive_freeze(d), require_park=False)
@@ -37,13 +37,6 @@ def test_adaptive_probe_assist_transport_parent_is_owner_id(rig):
     assert _start_calls(unit)[-1][2] == out["sub"]
 
 
-def test_measure_probe_assist_transport_parent_is_owner_id(rig):
-    c, _printer, unit = assist_ready(rig)
-    out = assist_probe(c, probe_time_s=1)
-    assert out.ok, out.reason
-    sub = c.current_trial().assist_observation["op_id"]
-    assert sub.startswith("buffer-") and sub.endswith(":start")
-    assert _start_calls(unit)[-1][2] == sub
 
 
 def test_rollback_hook_assist_transport_parent_is_owner_id(rig):

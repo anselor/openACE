@@ -559,7 +559,7 @@ def test_unload_vendor_heater_wait_has_heat_budget_and_next_load_restores_target
 
 @pytest.mark.parametrize('observations,success,requests', [([3],True,[5]),([0,0],False,[5,5])])
 def test_capture_measured_target_finishes_before_extruder_or_stops(rig,monkeypatch,observations,success,requests):
-    from tests.coordinator.test_measure_path import observed_unit
+    from tests.coordinator.rig_helpers import observed_unit
     from openace.model.topology import Destination
     c,u,p=rig['coord'],rig['unit'],rig['printer']
     observed_unit(u,rig['clock'])

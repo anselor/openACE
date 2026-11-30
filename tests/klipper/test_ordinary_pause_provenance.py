@@ -1,6 +1,6 @@
 """Reproduce lifecycle polling inside a public pause's real assist-stop path."""
 from tests.klipper.test_full_extra import rig
-from tests.klipper.test_wm_staged_resume_operational import actual_wm_resume
+from tests.klipper.test_wm_resume_operational import actual_wm_resume
 
 
 def test_confirmed_pause_stop_keeps_verified_source_through_lifecycle_poll(rig,tmp_path,monkeypatch):

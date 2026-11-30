@@ -6,6 +6,7 @@ so spool changes need an openACE path: mount the head, park, heat, run the same 
 swap runs, retract the hub clearance, mark the head empty, and optionally walk the filament back to
 the ACE's own parking point in bounded steps.
 """
+import logging
 import math
 
 from ..interfaces.types import EventKind
@@ -28,7 +29,7 @@ class UnloadOnlyMixin:
         self._stop_window = self._deferred_stop = None   # a stop here is never held (owner: unchanged)
         # An earlier failed change is a record, not a gate (see `select_destination`).
         self._supersede_pause("unloading %s" % head)
-        stop_refusal = self._unit_stop_refusal(*self.units)
+        stop_refusal = self._settle_stops(*self.units)
         if stop_refusal:
             return Outcome(False, "preflight", stop_refusal, op)
         if head not in self.topology.heads:
@@ -41,6 +42,9 @@ class UnloadOnlyMixin:
         if blocked is not None and blocked[0] == head:
             return Outcome(False, "preflight", blocked[1], op)
         if load.state == "empty" and load.verified_empty:
+            if self._reservation_keys_for_parked(head):
+                # Owner decision 2026-11-30 point 4: an Unload leaves nothing of this head out of rest.
+                return self._bring_home_parked(head, op)
             return Outcome(True, "done", "head %s is already empty" % head, op)
         if load.state == "loaded" and load.destination is not None and load.destination.is_direct:
             return Outcome(False, "preflight", "head %s holds filament that was loaded by hand, which openACE cannot "
@@ -54,22 +58,25 @@ class UnloadOnlyMixin:
         if not unload_temp:
             return Outcome(False, "preflight", "no unload temperature for head %s: set the filament identity "
                            "(OPENACE_SET_FILAMENT)" % head, op)
-        adaptive = bool(self._adaptive_sources(old))   # per-move telemetry available, as a swap decides it
+        rb25 = self._rb25(old)
+        # per-move telemetry available, as a swap decides it (RB-25: any measuring unit's slot)
+        adaptive = bool(self._adaptive_sources(old)) or rb25
         recipe, problems = self._unload_recipe(old, load, adaptive=adaptive)
         if problems:
             return Outcome(False, "preflight", "; ".join(problems), op)
-        if adaptive and self.config.read_learned_path:
-            try:
-                learned = self.config.read_learned_path(old, self._adaptive_fingerprint(old))
-            except Exception:
-                learned = None
-            if learned is not None:
-                recipe["path_clear_mm"] = int(math.ceil(learned))
-        recipe["clearance_known"] = recipe["path_clear_mm"] > 0
+        if rb25:
+            # RB-25 (spec section 3): an explicit Unload goes all the way back to rest, in measured
+            # steps; an unknown head distance falls back to the normal rollback. Never 0 mm.
+            self._plan_withdrawal(recipe, old, "rest")
+        if not rb25:
+            recipe["clearance_known"] = recipe["path_clear_mm"] > 0
         self._selection_unload_recipe = recipe
         self._selection_adaptive_sources = []
         self._selection_adaptive_deadline = None
         keys = ["head:%s" % head, "printer:motion"] + unit_keys(old.unit, old.slot, self.units[old.unit].capabilities())
+        if rb25:
+            # Every parked slot of this head may move too (taken back before, or home after): reserved.
+            keys = list(dict.fromkeys(keys + self._reservation_keys_for_parked(head)))
         operation = self.operation_manager.open(op, head, "unload", keys)
         if operation is None:
             busy = [k for k in keys if self.operation_manager.holder(k) not in (None, op)]
@@ -116,6 +123,13 @@ class UnloadOnlyMixin:
             if quiet_problem:
                 return self._fail("quiet", quiet_problem, op, head)
             self._selection_adaptive_deadline = self.clock.now() + self.config.adaptive_timeout_s
+            if rb25:
+                # Hub-jam rule: a parked slot of this head that may be in the hub goes back BEFORE the
+                # head's own filament moves (an interrupted staging can leave one there).
+                why = self._clear_path_for(head, op, home=True)
+                if why:
+                    self._pause(None, old, "unload", why)
+                    return self._fail("unload", why, op, head)
             self._progress("phase", "heat")
             if not self.motion_executor.heater_ready(
                     head, unload_temp, op + ":unload_heat", self.config.heat_timeout_s,
@@ -145,9 +159,24 @@ class UnloadOnlyMixin:
                 self.unload_status["reason"] = why
                 self._pause(None, old, "unload", why)
                 return self._fail("unload", why, op, head)
+            if (recipe.get("adaptive")
+                    and float(recipe.get("clearance_observed_mm", 0.0) or 0.0) <= 0):
+                # Never record the head empty after a 0 mm withdrawal (hardware 2026-11-29: only the
+                # tip-shaping pulls ran, the head was recorded empty, and the next slot jammed into
+                # this one at the hub). The record stays; the next press tries again.
+                why = ("%s:%d was only pulled clear of the nozzle, not back along its tube; it is still on "
+                       "record in head %s" % (old.unit, old.slot, head))
+                self._pause(None, old, "unload", why)
+                return self._fail("unload", why, op, head)
             self.loaded.set(head, HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
             self._head_tool.pop(head, None)
             note = ""
+            if rb25:
+                self._record_withdrawal(recipe)
+                home = self._pull_home_head(head, op, skip=old)
+                if home:
+                    logging.warning("openace: after unloading %s: %s", head, home)
+                    note = (note + "; " + home) if note else home
             if to_unit:
                 note = self._retract_to_unit(old, op)
                 if self.stop_pending.get(old.unit):
@@ -159,6 +188,52 @@ class UnloadOnlyMixin:
                 note = (note + "; " + restore) if note else restore
             if cool:
                 self.printer.set_temp(head, 0.0, op + ":cool")
+            operation.finish(Commit(note))
+            return Outcome(True, "done", note, op)
+        except Exception as original:
+            critical = self.operation_manager.cleanup_exception(
+                op, original, lambda: self.abort(op, "internal error during unload", head), "unload",
+                completed_cleanup=lambda: self._cleanup_unhanded_assist(op))
+            if critical is not None:
+                raise critical from original
+            raise
+
+    def _bring_home_parked(self, head, op):
+        """Unload of an empty head whose slots openACE left waiting at the hub: bring them home."""
+        from .select import Outcome
+        keys = list(dict.fromkeys(["head:%s" % head, "printer:motion"] + self._reservation_keys_for_parked(head)))
+        operation = self.operation_manager.open(op, head, "unload", keys)
+        if operation is None:
+            busy = [k for k in keys if self.operation_manager.holder(k) not in (None, op)]
+            return Outcome(False, "reserve", "resources busy: %s" % busy, op)
+        operation.begin_printer(self._printer_operation_horizon())
+        self.last_note = ""
+        self._progress("plan", ["position", "unload"])
+        self._progress("phase", "position")
+        try:
+            snap = self.printer.snapshot()
+            if snap.active_head != head or not snap.mounted.get(head, False):
+                if not self.motion_executor.printer_event(
+                        EventKind.HEAD_SELECTED, op + ":select", self.config.select_timeout_s,
+                        lambda sub: self.printer.select_head(head, sub),
+                        verify=lambda: (self.printer.snapshot().active_head == head
+                                        and self.printer.snapshot().mounted.get(head, False)),
+                        operation_id=op).ok:
+                    return self._fail("select_head", "head %s selection failed" % head, op, head)
+            park = self._action("park", head, op, lambda sub: self.printer.park(head, sub))
+            if not park.ok:
+                return self._fail("park", "park did not complete%s" % (": %s" % park.reason if park.reason else ""),
+                                  op, head)
+            self._progress("phase", "unload")
+            self._brought_home = []
+            why = self._pull_home_head(head, op)
+            if why:
+                parked = [d for d in (Destination(h, u, s) for (u, s), h in sorted(self.topology.wiring.items())
+                                      if h == head) if self.loaded.parked(d)]
+                self._pause(None, parked[0] if parked else Destination(head), "unload", why)
+                return self._fail("unload", why, op, head)
+            moved = ", ".join("%s:%d" % (d.unit, d.slot) for d in self._brought_home)
+            note = "head %s was empty; %s brought home" % (head, moved) if moved else "head %s is already empty" % head
             operation.finish(Commit(note))
             return Outcome(True, "done", note, op)
         except Exception as original:

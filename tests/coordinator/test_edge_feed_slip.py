@@ -2,7 +2,7 @@
 import pytest
 
 from openace.model.topology import Destination
-from tests.coordinator.test_measure_path import observed_unit
+from tests.coordinator.rig_helpers import observed_unit
 
 
 D = Destination('h0', 'ace0', 0)

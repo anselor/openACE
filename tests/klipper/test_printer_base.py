@@ -167,7 +167,6 @@ def test_a_stub_target_satisfies_the_contract_and_runs_the_shared_machinery(tmp_
     assert target.preflight_load("h0", 210.0, 12.0) == []
     problems = target.preflight_load("h1", 210.0, 12.0)
     assert problems == ["stub: latch sensor for h1 not fitted"]
-    assert target.preflight_qualify("h0", 210.0) == []
     target.macros["park"] = "NO_SUCH"
     assert any("NO_SUCH" in p and "install stub.cfg" not in p for p in target.preflight_load("h0", 210.0, 12.0))
     target.macros["park"] = "GO_PARK"
@@ -178,7 +177,6 @@ def test_a_stub_target_satisfies_the_contract_and_runs_the_shared_machinery(tmp_
     # extrude/retract through the target's helper names
     assert target.extrude("h0", 5, "op:ext").ok and printer.lookup_object("gcode_macro STEP_IN").calls == [{"MM": "5"}]
     assert target.retract("h0", 7, "op:ret").ok and printer.lookup_object("gcode_macro STEP_OUT").calls == [{"MM": "7"}]
-    assert not target.assist_pull("h0", 5, "op:pull").ok          # the stub declares no assist-pull helper
     assert target.at_park("h0")[0] is False                          # position is not at X5 Y7 in the fake
     # sensor quiet/restore: the base disables and restores, the target cancels its own vendor pause
     sensor = printer.lookup_object("filament_switch_sensor filament0")

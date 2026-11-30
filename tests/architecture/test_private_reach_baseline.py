@@ -184,7 +184,8 @@ BASELINE = {('openace_heater.py', 'HeaterRouting', 'failed_standby', 'host', '_r
  ('openace_publication.py', 'Publication', 'start', 'host', '_publisher_generation', 'write'): 1,
  ('openace_publication.py', 'Publication', 'stop', 'host', '_retry_timer', 'read'): 2,
  ('openace_runtime.py', '', 'build_coordinator', 'host', '_assist_fault', 'read'): 1,
- ('openace_runtime.py', '', 'build_coordinator', 'host', '_persist_candidate', 'call'): 1,
+ ('openace_runtime.py', '', 'build_coordinator', 'host', '_persist_candidate', 'call'): 2,
+ ('openace_runtime.py', '', 'save_distances', 'host', '_persist_candidate', 'call'): 1,
  ('openace_runtime.py', '', 'save_path', 'host', '_persist_candidate', 'call'): 1,
  ('openace_runtime.py', 'RoutingAdapter', 'selection_for', 'coordinator', '_head_tool', 'read'): 1}
 

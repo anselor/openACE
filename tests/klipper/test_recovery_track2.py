@@ -424,7 +424,7 @@ def test_an_interrupted_vendor_handoff_can_be_resumed_again(rig, tmp_path):
     assert extruded == [10, 10, 10]
     assert pr.is_paused
     assert r.obj.resume_transaction.pending is not None
-    assert r.obj.get_status(0)["recovery"]["handoff"]["restartable"] is False
+    assert r.obj.get_status(0)["recovery"]["handoff"]["restartable"] is True
 
 
 @pytest.mark.parametrize("map_command", ["DEFAULT=1", 'MAP="[[0,0]]"'])

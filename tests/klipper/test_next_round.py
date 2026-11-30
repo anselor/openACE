@@ -1,6 +1,6 @@
 import pytest
 from tests.klipper.test_full_extra import Rig, rig  # noqa: F401
-from tests.klipper.test_qualify import booted, heat_h0, qstatus
+from tests.klipper.klipper_helpers import booted
 from tests.klipper.fake_klippy import FakeCommandError
 from openace.protocol.v2 import FEED_MODE_FEED, FEED_MODE_ROLLBACK
 from openace.interfaces.types import EventKind
@@ -15,35 +15,6 @@ def assist_arrival(r, sensor):
     r.obj.coordinator.units["ace0"].subscribe(accepted)
 
 
-def test_pending_resume_through_command_and_status_without_duplicate_ace(rig):
-    r = booted(rig)
-    r.run('OPENACE_QUALIFY UNIT=ace0 SLOT=0 STAGE=begin')
-    heat_h0(r)
-    r.run('OPENACE_QUALIFY TRIAL=1 STAGE=advance MM=5')
-    unit = r.obj.coordinator.units['ace0']
-    feed = unit.feed
-    heater = r.printer.lookup_object('heaters').heater('extruder')
-    def overshoot(*args):
-        out = feed(*args)
-        heater.target = 205
-        return out
-    unit.feed = overshoot
-    with pytest.raises(FakeCommandError, match='thermal readiness'):
-        r.run('OPENACE_QUALIFY TRIAL=1 STAGE=pair MM=5')
-    unit.feed = feed
-    assert qstatus(r)['stage'] == 'pair_pending'
-    assert qstatus(r)['pending_half']['mm'] == 5
-    before = list(r.device.moves)
-    with pytest.raises(FakeCommandError, match='no MM'):
-        r.run('OPENACE_QUALIFY TRIAL=1 STAGE=resume MM=5')
-    with pytest.raises(FakeCommandError, match='thermal readiness'):
-        r.run('OPENACE_QUALIFY TRIAL=1 STAGE=resume')
-    heater.current = heater.target = 210
-    r.run('OPENACE_QUALIFY TRIAL=1 STAGE=resume')
-    assert qstatus(r)['stage'] == 'paired'
-    assert r.device.moves == before
-    with pytest.raises(FakeCommandError, match='accepted from pair_pending'):
-        r.run('OPENACE_QUALIFY TRIAL=1 STAGE=resume')
 
 
 def test_auto_unload_real_codec_source_config_and_barriers(rig):

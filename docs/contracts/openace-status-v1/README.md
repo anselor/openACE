@@ -41,10 +41,10 @@ the labels ("ACE A is disconnected", "Slot A2 is not feeding").
 | `retired_warnings` | list of strings | Up to 8 exact console error texts (without the leading `!! `) that openACE raised for conditions since resolved: the print resumed, the job ended, or an idle load succeeded. Remove a warning from your list when its text equals one of these; leave every other warning alone. A text raised again for a live problem leaves this list at once. |
 | `unclaimed_candidates` | int | Number of unclaimed USB candidates with a serial or path. Show Adopt when positive. Full candidates stay in the on-demand editor lookup. |
 | `editor_revision` | int | Moves when anything an editor shows changes (filament identities, unit names, discovery candidates, wiring, the configured map). An open editor re-reads its lookup when it moves; progress and busy changes never move it. |
-| `features` | list of strings | What this build supports beyond the base contract: `"jog"` (`OPENACE_JOG`), `"unit_remove_unmap"` (`OPENACE_UNIT_REMOVE UNIT= UNMAP=1`), `"labels"` (unit letters and slot labels: `units[].label`, `units[].slots[].label`, `heads[].source_label`, and `label` on `openace_editor` units and candidates), `"feed_unit"` (a head's `feed` and `contents` say `unit`, not `ace`, and the maintenance commands are `OPENACE_UNIT_RETRACT` / `OPENACE_UNIT_FEED`; a screen built for this must not pair with a build that lacks it), `"adopt_unit"` (`tool_maps.adopt_unit`, `OPENACE_UNIT_ADOPT` and `slots` on `openace_editor.candidates[]`). Show a control only when its name is present; an absent key or name means not supported. |
+| `features` | list of strings | What this build supports beyond the base contract: `"slot_position"` (`units[].slots[].position`), `"jog"` (`OPENACE_JOG`), `"unit_remove_unmap"` (`OPENACE_UNIT_REMOVE UNIT= UNMAP=1`), `"labels"` (unit letters and slot labels: `units[].label`, `units[].slots[].label`, `heads[].source_label`, and `label` on `openace_editor` units and candidates), `"feed_unit"` (a head's `feed` and `contents` say `unit`, not `ace`, and the maintenance commands are `OPENACE_UNIT_RETRACT` / `OPENACE_UNIT_FEED`; a screen built for this must not pair with a build that lacks it), `"adopt_unit"` (`tool_maps.adopt_unit`, `OPENACE_UNIT_ADOPT` and `slots` on `openace_editor.candidates[]`). Show a control only when its name is present; an absent key or name means not supported. |
 | `job` | object | `active`: a print owns routing. `paused_tool`: the tool RESUME will retry, or null. `resuming`: null, or where an accepted RESUME is: `"filament"` while openACE retries or re-selects filament, then `"printer"` while the printer's own resume heats and returns to the print; null again when the file is running or the resume failed (feature `job_resuming`). `tools`: the ACTIVE print's map (same row shape as `tools`), present only while a job is active; it can differ from the configured map. |
 | `units[]` | list | `id`, `label` (the unit's display letter, `"A"`), `name`, `connected`, `dryer` (has one), `slots[]`. |
-| `units[].slots[]` | list | `index`, `label` (`"A2"`: the unit's letter and the 1-based slot number), `present` (true / false / null = unknown or unit disconnected), `head` (the physical head this slot's tube goes to, or null; independent of any tool), and the filament summary `material`, `color`, `name`, `vendor`, `temp`. |
+| `units[].slots[]` | list | `index`, `label` (`"A2"`: the unit's letter and the 1-based slot number), `present` (true / false / null = unknown or unit disconnected), `head` (the physical head this slot's tube goes to, or null; independent of any tool), `position` (feature `slot_position`, see below), and the filament summary `material`, `color`, `name`, `vendor`, `temp`. |
 | `heads[]` | list | `id`, `feed` (`unit` when a filament unit slot is assigned to the head, `direct` when it is fed by hand; was `ace` before 2026-11-28), `state`, `source`, `source_label` (`"A2"` when `source` is a unit slot; null for a hand-fed head or no source), `sensor` (head filament sensor: true / false / null), `can`, and the filament summary of what it holds. |
 | `heads[].state` | string | `loaded`, `empty`, `in_transit` (a change is under way or was interrupted; `source` names the only filament that can be in the head), `unknown`. |
 | `heads[].can` | list | Actions the backend will accept for this head now. `["load", "unload"]` for an ACE-fed `in_transit` head (a Load of the same slot feeds it on; a Load of any other slot of the head first brings the interrupted filament back and withdraws it clear of the hub, then loads; Unload withdraws it); `["unload"]` for a `loaded` one whose sensor does not read clear; else `[]`. An `empty` head accepts a load as before (not listed here). This is the admission fact for a screen: do not also gate on the legacy `openace.loaded[].verified`. A load remembered across a restart is corroborated against the head sensor by openACE when the operation starts. |
@@ -85,6 +85,9 @@ attention set).
   `stopped` (the stop call below named this operation).
 - Reported for `OPENACE_SELECT`, in-print `T<n>` and `OPENACE_UNLOAD`. An in-print change has openACE's
   own id (`oa-<session>-<n>`).
+- Also reported while a RESUME waits for the printing head to reach its print temperature: `kind`
+  `"resume"`, one `heat` phase, and `message` set WHILE it runs ("Waiting for Head 1 to reach 220 °C").
+  It ends `complete`, or `paused` with the reason (the attention row then has `heater_not_ready`).
 
 Fixtures: `openace_progress.idle.json`, `.running.json`, `.retry.json` (second attempt after a
 pull-back), `.paused.json`, `.complete.json`.
@@ -93,6 +96,15 @@ A slot whose `present` is false carries empty filament fields in `openace_ui`: a
 nothing. The last filament's details stay on record and are offered by `openace_editor` (the slot's
 `filament`, with `last_known: true`) as the default when editing; they show again when the slot has
 filament.
+
+`units[].slots[].position` (feature `slot_position`, 2026-11-30) says where openACE left that slot's
+filament: `"rest"` (where the ACE itself leaves it after loading; also every slot openACE has not moved
+out of rest), `"hub"` (after a filament change openACE pulled it back only to just behind the shared hub,
+so the next change to it is quicker; any openACE action on it first takes it the rest of the way home),
+or `"unknown"` (openACE moved it and could not measure where it ended). Show "Waiting at hub" for
+`"hub"`; show nothing new for `"rest"`; for `"unknown"` nothing is required. A slot that is the source
+of a head is described by that head's row (`heads[].source`), not by `position`. Always one of these
+three strings; treat any other value as `"rest"`. Fixture: `openace_ui.slot_at_hub.json`.
 
 ## `openace_dryer` — units with a controllable dryer
 

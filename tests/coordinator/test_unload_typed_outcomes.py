@@ -10,7 +10,7 @@ import pytest
 from openace.coordinator.unload import UnloadClass, UnloadFailure
 from openace.interfaces.types import EventKind, FailureClass, OpResult
 from tests.conftest import build_rig
-from tests.coordinator.test_measure_path import observed_unit
+from tests.coordinator.rig_helpers import observed_unit
 from tests.coordinator.test_next_unload import loaded
 
 MOTION = ('retract', 'feed')

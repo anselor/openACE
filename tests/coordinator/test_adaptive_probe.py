@@ -2,7 +2,7 @@
 import pytest
 from openace.coordinator.adaptive import AdaptiveSwapMixin
 from openace.model.topology import Destination
-from tests.coordinator.test_measure_path import assist_ready
+from tests.coordinator.rig_helpers import assist_ready
 
 
 def live(c):
@@ -14,7 +14,6 @@ def live(c):
 def ready(rig):
     c,p,u=assist_ready(rig)
     c.config.adaptive_probe_mode='feed'   # this module exercises the 50 mm checked-chunk probe
-    c.qualify('abort',trial=1);c.recover()
     if not isinstance(c,AdaptiveSwapMixin):
         c.__class__=type('AdaptiveTestCoordinator',(AdaptiveSwapMixin,type(c)),{})
     c.operation_manager.ensure('select-test','h0')
@@ -253,7 +252,6 @@ def test_single_normal_rollback_uses_real_observed_primitives_before_first_targe
     recipe=dict(clearance_observed_mm=0)
     why=c._adaptive_arrive(target,occupant,recipe,[occupant,target],'select-test')
     assert not why,why
-    assert c._adaptive_pending==(occupant,900)
     assert c.adaptive_status['rollback_mm']==900
 
 
@@ -377,7 +375,6 @@ def test_initial_900_observed_425_requests_475_before_target_probe(rig):
     recipe=dict(clearance_observed_mm=0)
     assert not c._adaptive_arrive(target,occupant,recipe,[occupant,target],'select-test')
     assert recipe['clearance_observed_mm']==900
-    assert c._adaptive_pending==(occupant,900)
 
 
 def test_small_correction_carries_shortfall_after_initial_900(rig):

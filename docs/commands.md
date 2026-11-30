@@ -55,13 +55,13 @@ the frozen job, live device state) is read here, and can be subscribed to with `
 | `inventory` | `{"<unit>:<slot>" or "<head>": {material, color, nozzle_temp, bed_temp, name, spool_id, weight, source}}` | Filament identity per destination; `source` is `user` or `rfid`; `color` is `#RRGGBB`. Absent key = no identity recorded. |
 | `loaded` | `{"<head>": {state, destination, identity, evidence, verified}}` | What each head holds: `state` is `loaded` / `empty` / `unknown`; `verified` is true only for sensor-corroborated evidence (`evidence` = `persisted` means remembered from before a restart). |
 | `job` | `{source, file, pairs, active, state, ...}` or null | The frozen per-print map: `source` is `override` (OPENACE_MAP was given) or `default_frozen`; `pairs` are `[sliced, virtual]`. |
-| `operation` | str or null | A change / unload / qualification in progress, else null. |
+| `operation` | str or null | A change / unload in progress, else null. |
 | `devices` | `{units: {<id>: {status, connected, port_present, firmware, slots: [...]}}}` | Live unit state; each slot: `index`, `present` (true/false/null), `motion`, `filament` word, identity when the ACE reports one. |
 | `alerts` | list of `{severity, kind, unit, slot, head, message}` | Top-severity operator alerts; empty when there are none. `kind` `assist_stop_unconfirmed` (`severity` `critical`): a feed-assist stop on `unit`:`slot` stayed unconfirmed while the print is paused or no print runs. An ACE 2 assist feeds without bound when nothing pulls, and openACE cannot stop it: power the unit off or unplug it, then run `OPENACE_RECOVER`. Shown on the console once when it appears; it clears by itself once a confirmed stop resolves it. A screen should show it prominently. |
 | `inventory_publication`, `persistence`, `heater_routing`, `last_error`, `declined_commands` | str / dict | Health: whether `lane_data` is current, whether the state file is writable, whether M104/M109 routing is verified, the last error, and interop commands another add-on owns. |
 
 Not part of the contract (may change): `capabilities`, `layout`, `ownership_*`, `vendor_handlers`,
-`pending_temps`, `expectations_declared`, `qualification`, `adaptive_swap`, `load_verify`,
+`pending_temps`, `expectations_declared`, `adaptive_swap`, `load_verify`,
 `path_clear_mm`, `unload_modes`, `unit_settings`, `source_settings`, `unit_discovery`, `unload`,
 `edge_feed`, `assist`, `recovery`.
 
@@ -95,7 +95,6 @@ always an id. Its answer says which letter the unit got ("ACE B registered (ace1
 | `EXTRUDE_FILAMENT T=<i>` | Vendor purge, run with the feed assist on and a verified load. | Vendor macro, taken over on ACE heads only. | no |
 | `OPENACE_SELECT TOOL=<n>` | What every `T<n>` calls; usable directly. A failed load is pulled back and tried again, up to `load_attempts` times (default 5), before the print pauses. | Same as T<n>. | no |
 | `OPENACE_UNLOAD HEAD=<h> [TO_UNIT=1]` | Unload a head back toward its ACE; TO_UNIT parks it at the ACE (eject). | none | no |
-| `OPENACE_SET_CLEARANCE HEAD=<h> MM=<n>` | Write a head's hub clearance by hand instead of measuring it. Normally the first adaptive load on a route measures how far the hub is and saves it; this is for when you already know the number. It is stored exactly like a measured one, against the current route, so it stops being trusted the moment the route changes. Refused on a head with no ACE slot wired to it, and during a print. | none | no |
 | `OPENACE_LOAD_DIRECT HEAD=<h> [TEMP=<c>] [PRIME=<mm>] [DONE=1]` | A head fed by a spool on top of it rather than by an ACE. Without `DONE`: select that head, park it and heat it, then say so and wait. With `DONE=1`: check its sensor if it has one, prime, record the load and return the head to standby. `TEMP` overrides the filament identity's own temperature. `PRIME` defaults to the printer's grip-to-nozzle distance (80 mm on the ZR-Ultra), sent in steps of at most 10 mm; `PRIME=0` extrudes nothing. Refused on an ACE-fed head (use `T<n>`) and while a print is running. | none | no |
 | `OPENACE_RECOVER [HEAD=<h>] [CONFIRM=1] [CLEAR_PAUSE=1] [FORGET=1] [EMPTY=1]` | Reconcile loaded state, resolve pending stops, confirm/forget a load, drop a pending swap retry. `HEAD=<h> EMPTY=1` records the head as empty on your word (for a head with no sensor, after you pull hand-loaded filament); refused if a sensor still sees filament. | none | no |
 | `OPENACE_STATUS` | Topology, maps, loaded state, learned hub clearances, route fingerprints. | none | no |
@@ -106,8 +105,6 @@ always an id. Its answer says which letter the unit got ("ACE B registered (ace1
 | `OPENACE_UNIT_RETRACT UNIT= SLOT= MM= CONFIRM=1` | Maintenance: the ACE alone pulls a slot back a bounded distance, `MM` 1..1500 (for example to seat a filament before RESUME). Takes exactly these four parameters. Refused while a print is running; allowed while it is paused. Afterwards the head's state is unknown, so check it before loading. | none | no |
 | `OPENACE_UNIT_FEED UNIT= SLOT= MM= CONFIRM=1` | Maintenance: the ACE alone pushes a slot forward a bounded distance, `MM` 1..300, even when the slot reads empty (for example to push the last of a spool out of the unit's gears, or to hear whether a feeder turns). Takes exactly these four parameters. Refused while a print is running; allowed while it is paused. Nothing is measured and no record changes. | none | no |
 | `OPENACE_FEED_INFO [UNIT=<id>]` | Read-only diagnostic: print the ACE's per-slot feed counters now. Without `UNIT` it reads the first unit. Commands no motion and gives up after 2 s. | none | no |
-| `OPENACE_CONFIRM_RESUME_REPAIR STAGE= CONFIRM=1` | Accept a RESUME stage that you repaired by hand after it ended uncertain. Only valid on the current paused print with such a stage pending. Issues no motion. | none | no |
-| `OPENACE_QUALIFY STAGE=...` | Maintenance and measurement: step-by-step supervised filament moves (clear a jam, measure a hub path, test capture/reverse). It grants nothing and gates nothing; it reports what it observed as candidate measurements for the operator to put into the config (nothing is written automatically). | none | no |
 
 ## Dryer
 

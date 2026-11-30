@@ -130,17 +130,6 @@ def test_unmeasured_adaptive_discovery_is_refused_without_motion_or_learning(rig
     _assert_no_learning(coord, saved)
 
 
-def test_unmeasured_measure_begin_is_refused_without_motion(rig):
-    coord, unit, _printer = _unmeasured(rig, assist=True)
-    before = list(unit.moves)
-
-    outcome = coord.measure("measure_begin", unit="ace0", slot=0,
-                            probe_unit="ace0", probe_slot=1, confirm=True,
-                            ace_limit=200, probe_limit=20, granularity=5, margin=10)
-
-    assert not outcome.ok
-    assert "measure travel" in outcome.reason.lower()
-    assert unit.moves == before
 
 
 def test_unmeasured_adaptive_probe_and_backoff_refuse_without_motion(rig):

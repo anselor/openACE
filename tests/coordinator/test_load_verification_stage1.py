@@ -9,7 +9,7 @@ from openace.interfaces.types import (ASSIST_BUFFER, AssistCaps, AssistUse, Burs
                                       CounterSamplingCaps, EventKind, FinishLoadReport)
 from openace.model.loaded import Evidence
 from openace.model.topology import Destination
-from tests.coordinator.test_measure_path import assist_probe, assist_ready
+from tests.coordinator.rig_helpers import assist_ready, live_scope
 
 
 def test_contract_values_and_dtos_are_plain_dormant_data():
@@ -34,7 +34,7 @@ def test_contract_values_and_dtos_are_plain_dormant_data():
 def test_current_adaptive_probe_observation_shape_is_pinned(rig):
     coordinator, _printer, _unit = assist_ready(rig)
     destination = Destination("h0", "ace0", 1)
-    trial = coordinator.current_trial()
+    trial = live_scope(coordinator)
     result = coordinator._adaptive_assist_probe(
         destination, trial.op, 0, time_s=.1,
         frozen=coordinator._adaptive_freeze(destination), require_park=False)
@@ -47,15 +47,6 @@ def test_current_adaptive_probe_observation_shape_is_pinned(rig):
     }
 
 
-def test_current_measure_probe_observation_shape_is_pinned(rig):
-    coordinator, _printer, _unit = assist_ready(rig)
-    outcome = assist_probe(coordinator, probe_time_s=1)
-    assert outcome.ok, outcome.reason
-    assist = coordinator.current_trial().assist_observation
-    observation = assist["telemetry"]
-    assert observation["status"] == "measured"
-    assert observation["travel_mm"] == 10.0
-    assert observation["unit"] == "ace0" and observation["op_id"] == assist["op_id"]
 
 
 def test_finish_load_event_and_public_status_shape_are_unchanged(rig):
@@ -151,7 +142,7 @@ def test_a_feed_slice_ends_once_the_filament_has_stood_still(rig):
     holding still for `feed_stall_s` ends it, and that counts as contact."""
     coordinator, _printer, unit = assist_ready(rig)
     destination = Destination("h0", "ace0", 1)
-    trial = coordinator.current_trial()
+    trial = live_scope(coordinator)
     coordinator.config.feed_stall_s = 3.0
     unit.progress_reading = 412.0                      # never changes: the filament is not moving
     started = coordinator.clock.now()
@@ -165,7 +156,7 @@ def test_a_feed_slice_ends_once_the_filament_has_stood_still(rig):
 def test_a_moving_filament_is_not_cut_short(rig):
     coordinator, _printer, unit = assist_ready(rig)
     destination = Destination("h0", "ace0", 1)
-    trial = coordinator.current_trial()
+    trial = live_scope(coordinator)
     coordinator.config.feed_stall_s = 3.0
     readings = iter(range(1, 10000))
     type(unit).progress_reading = property(lambda self: float(next(readings)))
@@ -185,7 +176,7 @@ def test_a_pull_back_is_allowed_at_an_alternate_feed_position(rig):
     coordinator, printer, _unit = assist_ready(rig)
     destination = Destination("h0", "ace0", 1)
     frozen = coordinator._adaptive_freeze(destination)
-    trial = coordinator.current_trial()
+    trial = live_scope(coordinator)
     printer.at_park = lambda head: (False, "away")
     assert "purge position" in str(coordinator._adaptive_guard(destination, trial.op, frozen, require_park=True))
     coordinator._feed_at = {"h0": 1}
@@ -197,7 +188,7 @@ def test_travel_watched_during_a_slice_is_used_when_the_stop_time_count_restarte
     5 mm for about 1.4 m, and the next pull-back and arrival sums were built on it."""
     coordinator, _printer, unit = assist_ready(rig)
     destination = Destination("h0", "ace0", 1)
-    trial = coordinator.current_trial()
+    trial = live_scope(coordinator)
     coordinator.config.feed_stall_s = 30.0
     readings = iter([100.0, 400.0, 800.0, 1200.0, 3.0, 5.0] + [5.0] * 1000)   # climbs, restarts, ends at 5
     type(unit).progress_reading = property(lambda self: next(readings))

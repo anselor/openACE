@@ -1,7 +1,7 @@
 """Codex (2026-09-20): LOAD_FILAMENT must reconcile the print lifecycle before it resolves the tool,
 so a finished job's map cannot pass the head check and then select a different head."""
 from tests.klipper.test_full_extra import rig  # noqa: F401
-from tests.klipper.test_qualify import booted
+from tests.klipper.klipper_helpers import booted
 from openace.model.maps import JobMap
 from openace.model.topology import Destination
 from openace.coordinator.select import Outcome

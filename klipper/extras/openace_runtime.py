@@ -403,8 +403,9 @@ class UnitRuntime:
             pending = session.pending_termination()
         if not pending:
             return ""
-        return ("%s; openACE will not open a second connection over it. Wait for it to finish and "
-                "rerun OPENACE_RECOVER, or restart Klipper." % pending)
+        # Never "restart Klipper": during a paused print that ends the print.
+        return ("%s; openACE will not open a second connection over it. Wait a moment for it to "
+                "finish, then try again." % pending)
 
     def abandon_reopen(self, reason):
         """Disown a reopen attempt that ran out of time.
@@ -530,6 +531,7 @@ class UnitRuntime:
 
 def build_coordinator(host, printer_adapter, units, clock, bridge):
     """Assemble the phase-1 coordinator around real drivers and a real printer adapter."""
+    from openace.model.labels import slot_label
     def _flush_multiplier(host, head):
         """Orca's per-extruder flush multiplier for the head that purges (1.0 when unknown)."""
         values = getattr(host, "_flush_multipliers", None) or []
@@ -541,17 +543,17 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
             return 1.0
         return float(values[index] if index < len(values) else values[0])
 
-    def read_path(destination, fingerprint):
-        # Keyed by head: the clearance is the head's hub distance, shared by every source wired to it.
-        return host.store.read_learned_path(destination.head, fingerprint)
+    def read_distances(destination, fingerprint):
+        return host.store.read_slot_distances(destination, fingerprint)
 
-    def save_path(destination, clearance, fingerprint):
+    def save_distances(destination, fingerprint, hub_mm, head_mm):
+        """RB-25: persist first, then the cache-only apply."""
         if host.persistence != "ok":
             raise RuntimeError("persistence is %s" % host.persistence)
-        candidate = host.store.learned_path_candidate(destination.head, clearance, fingerprint)
+        candidate = host.store.slot_distance_candidate(destination, fingerprint, hub_mm=hub_mm, head_mm=head_mm)
         from openace.model.persistence import to_document
         host._persist_candidate(repr(to_document(candidate)), host.store.config_revision)
-        host.store.apply_learned_path(candidate)
+        host.store.apply_slot_distances(candidate)
 
     import json
     # The learned hub clearance depends on the route's GEOMETRY only: which heads and units exist and
@@ -572,7 +574,12 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
         "paths": sorted((k, str(v)) for k, v in (getattr(host, "path_clear_mm", {}) or {}).items()),
         "unload_modes": sorted((k, str(v)) for k, v in (getattr(host, "unload_modes", {}) or {}).items()),
     }, sort_keys=True, default=str)
-    config = CoordinatorConfig(read_learned_path=read_path, save_learned_path=save_path,
+    config = CoordinatorConfig(read_slot_distances=read_distances, save_slot_distances=save_distances,
+                               source_label=lambda d: slot_label(host.store.unit_letters, d.unit, d.slot),
+                               hub_margin_mm=host.config.hub_margin_mm,
+                               hub_backoff_step_mm=host.config.hub_backoff_step_mm,
+                               withdraw_step_mm=host.config.withdraw_step_mm,
+                               rest_withdraw_fraction=host.config.rest_withdraw_fraction,
                                print_active=lambda: bool(getattr(host, "job_active", False)) and (
                                    host.lifecycle._print_state() == "printing" or getattr(host, "_resuming", False)),
                                job_active=lambda: bool(getattr(host, "job_active", False)),
@@ -659,14 +666,6 @@ class RoutingAdapter:
         self.refresh()
         return self.coordinator.recover(head, confirm)
 
-    def qualify(self, stage, **kwargs):
-        """One OPENACE_QUALIFY stage, against the store's live wiring and identities -- which is what
-        lets C1 revalidation see an edit made since `begin` (plan 2026-09-18)."""
-        self.refresh()
-        if stage.startswith("measure_"):
-            return self.coordinator.measure(stage, **kwargs)
-        return self.coordinator.qualify(stage, **kwargs)
-
     def refresh(self):
         """Re-point the coordinator at the store's LIVE objects.
 
@@ -681,13 +680,13 @@ class RoutingAdapter:
         self.coordinator.topology = self.host.store.topology
         self.coordinator.loaded = self.host.store.loaded
 
-    def selection_for(self, tool, destination, preserve_temperature=False):
+    def selection_for(self, tool, destination):
         self.refresh()
         return Selection(tool, destination, self.host.expectations.exps, self.revision,
-                         self.coordinator.loaded_tool_for_head(destination.head), preserve_temperature)
+                         self.coordinator.loaded_tool_for_head(destination.head))
 
-    def select(self, tool, destination, preserve_temperature=False):
-        return self.coordinator.select_destination(self.selection_for(tool, destination, preserve_temperature))
+    def select(self, tool, destination):
+        return self.coordinator.select_destination(self.selection_for(tool, destination))
 
     def prepare_direct(self, head, temperature):
         self.refresh()

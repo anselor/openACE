@@ -4,7 +4,7 @@ path or a config edit.
 Live 2026-09-20: T1 reused the saved hub clearance, so nothing wrote the state document; the restart
 recovered the PREVIOUS filament (slot 0) as loaded while slot 3 sat in the head."""
 from tests.klipper.test_full_extra import rig  # noqa: F401
-from tests.klipper.test_qualify import booted
+from tests.klipper.klipper_helpers import booted
 
 
 def saved_load(r, head='h0'):
@@ -13,10 +13,8 @@ def saved_load(r, head='h0'):
 
 def test_plain_select_persists_the_new_load_without_a_learned_path(rig):
     r = booted(rig)
-    assert r.obj.store.learned_paths == {}
     r.run('OPENACE_SELECT TOOL=0')
     assert r.obj.store.loaded.get('h0').verified
-    assert r.obj.store.learned_paths == {}      # nothing else wrote the document
     saved = saved_load(r)
     assert saved['state'] == 'loaded' and saved['destination'] == {'head': 'h0', 'unit': 'ace0', 'slot': 0}
 
@@ -68,7 +66,6 @@ def test_save_failure_keeps_the_live_record_and_reports(rig):
 def test_learned_paths_command_reports_fingerprint_inputs(rig):
     r = booted(rig)
     r.run('OPENACE_STATUS')                   # the learned paths and route fingerprints live in STATUS now
-    assert any('learned hub clearances' in m for m in r.printer.lookup_object('gcode').responses)
     d = r.obj.coordinator
     from openace.model.topology import Destination
     report = d.adaptive_fingerprint_report(Destination('h0', 'ace0', 0))
@@ -312,7 +309,7 @@ def test_screen_resume_redoes_the_paused_swap_before_the_vendor_resume(rig):
         selects.append(tool)
         return SimpleNamespace(ok=ok['v'], stage='feed', reason='still failing')
     r.obj.routing.select = select
-    r.obj.coordinator.resume_destination_problems = lambda destination: []
+    r.obj.coordinator.resume_destination_problems = lambda destination, check_thermal=True: []
     r.run('RESUME')                                      # redo fails: vendor RESUME must not run
     assert selects == [1] and resumed == [] and r.obj.coordinator.paused
     ok['v'] = True
@@ -645,6 +642,8 @@ def test_jog_on_an_ace_fed_head_extrudes_with_the_ace_feeding_and_bounds_the_ret
     monkeypatch.setattr(r.obj.coordinator, 'run_with_assist', lambda dest, fn: (assisted.append(dest), fn(), '')[2])
     r.run('OPENACE_JOG HEAD=h0 MM=30')
     assert assisted == [d] and 'G1 E30.000' in sent[1]
+    # plain words (hardware 2026-11-30 read "openace: h3 extruded 50 mm")
+    assert gcode.responses[-1].startswith('openace: Head 1: extruded 30 mm'), gcode.responses[-1]
     r.run('OPENACE_JOG HEAD=h0 MM=-10')
     assert assisted == [d] and 'G1 E-10.000' in sent[4]        # a short retract needs no assist
     with pytest.raises(FakeCommandError, match='retract at most 10 mm'):

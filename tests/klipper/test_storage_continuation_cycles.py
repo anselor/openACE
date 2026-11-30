@@ -45,6 +45,9 @@ def test_final_save_warning_keeps_print_running_then_current_load_is_persisted(r
             original(command)
         saved.fail_next = 'injected final load write failure'
     park.on_call = park_and_lose_storage
+    # RB-25 learns the slot's head distance right after the commit, and that (successful) write carries
+    # the current record; this test is about the failed write alone, so nothing else writes here.
+    r.obj.coordinator.config.save_slot_distances = None
     sd.run_sd_line(gcode, 'T0')
     assert r.obj.store.loaded.get('h0').verified
     assert not pr.is_paused and r.obj.resume_transaction.pending is None

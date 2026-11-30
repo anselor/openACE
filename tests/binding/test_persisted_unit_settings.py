@@ -21,7 +21,7 @@ def test_restore_registration_before_routes_and_preserve_all_write_paths():
     assert s.topology.units['ace0'].binding == 'usb_serial:X'
     assert s.default_map.get(0) == Destination('h0', 'ace0', 0)
     for doc in (ast.literal_eval(s.to_literal()), ast.literal_eval(s.candidate_literal(*s.copies())),
-                to_document(s.learned_path_candidate('h0', 100, 'fingerprint'))):
+                to_document(s.slot_distance_candidate(Destination('h0', 'ace0', 0), 'fingerprint', head_mm=1000))):
         assert doc['registrations']['ace0']['usb_serial'] == 'X'
         assert doc['source_settings']['ace0:0']['feeder_hold_mm'] == 10
 

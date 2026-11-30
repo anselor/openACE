@@ -53,7 +53,8 @@ step after the first two moves filament until its confirmation is on record.
       (tube slot n -> head hn as connected), that the default map routes the tool to that slot, and the
       filament identity for the slot (`OPENACE_SET_FILAMENT`: material and temperature). Preflight
       refuses a load with no temperature or a target below `min_extrude_temp`, so this is not optional.
-   3. **Supervised capture qualification** (the `capture qualification` row), run with
+   3. **Supervised capture qualification** (historical: `OPENACE_QUALIFY` was removed from the product in
+      AUD-04, 2026-11-30; these steps record how the row was qualified then) (the `capture qualification` row), run with
       `OPENACE_QUALIFY`, the staged command of
       `docs/superpowers/plans/2026-09-18-openace-capture-qualification.md`. Every stage reports what it
       COMMANDED, never what happened physically: the ACE 2's spring buffer (about 14 mm) is invisible to
@@ -799,7 +800,7 @@ new stop behavior is accepted on the actual hardware.
 
 At the rollback-assist round, the proposed collision-based `measure_path` stages were
 **not implemented**. The later inlet-reference supervised design and its pending rows
-are recorded below and in [the measurement worksheet](measure-path.md). A physical
+are recorded below and in the measurement worksheet (removed with the measurement tool, AUD-04). A physical
 datum after source A is cleared and source B's buffer relaxes has not been established or reviewed;
 commanded travel from a compressed buffer cannot establish hub-to-inlet distance. The two-source
 reservation/continuation model also needs its separate cross-review before any calibration motion
@@ -876,7 +877,7 @@ extend the shutdown budget solely to conceal a timeout.
 | Shutdown/restart follow-up timing | D19 observed; timing diagnosis and supervised recheck PENDING. |
 | D19 trial-entry and per-stage refusal | Software regression required before measurement; hardware recheck PENDING. |
 | Systematic marked-filament telemetry | PENDING; incidental samples above are not a substitute. |
-| Supervised inlet-reference two-source measurement | PENDING; use [measure-path worksheet](measure-path.md). |
+| Supervised inlet-reference two-source measurement | PENDING; use measure-path worksheet (removed with the measurement tool, AUD-04). |
 | Bisection with independently observed boundaries | PENDING; no automatic blocked inference or physical-accuracy claim. |
 | Source candidate validated by separate unload | PENDING; physical worksheet and existing qualified source recipe remain fallback. |
 
@@ -936,7 +937,7 @@ be bypassed by repeated calls, short firmware rollbacks, faults or a forced retr
 | Inspection/recovery and fresh reference after failed search | PENDING operator session |
 | Repeatable clearance candidate validated by a separate unload | PENDING; no candidate qualified by this session |
 
-Use the revised [measurement worksheet](measure-path.md). If the credit cap cannot
+Use the revised measurement worksheet (removed with the measurement tool, AUD-04). If the credit cap cannot
 withdraw B clear, stop/abort/recover and use a separately supervised clearing procedure;
 never add an automatic reverse margin or keep retracting through the cap. Operator
 confirmation of B's merger clearance is still required. No configuration or token is
@@ -970,7 +971,7 @@ loaded or empty. The no-restart recovery outcome still requires a hardware reche
 
 ## Supervised assist probing — hardware pending
 
-The [assist-probe worksheet](measure-path.md#assist-probe-option--hardware-pending)
+The assist-probe worksheet (removed with the measurement tool, AUD-04)
 adds one owned forward-assist session per `measure_probe`. Omitted MODE selects assist;
 legacy bounded probing requires `MODE=feed`. Missing assist prerequisites refuse rather
 than falling back. PROBE_TIME_S bounds host intervention, not device distance; PROBE_LIMIT
@@ -1021,7 +1022,7 @@ invalidates the remaining allowance; restart never restores it.
 multicycle, reset/sign/attribution row. Neither 96/96 agreement nor the D25 confirmation
 path grants it. The arrival exemption remains once per trial; arrival qualification and
 independent B withdrawal/merger observations remain separate requirements. See the revised
-[measurement worksheet](measure-path.md#assist-probe-option--hardware-pending).
+measurement worksheet (removed with the measurement tool, AUD-04).
 
 
 D25 recovery investigation (software harness, hardware cause unproven): aborted assist,

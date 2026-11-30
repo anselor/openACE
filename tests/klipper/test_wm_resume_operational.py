@@ -2,12 +2,10 @@
 
 Captured template bodies execute through saved native GCodeDispatch and its native
 heater loops; ACE communication loss closes the real PTY driver. Motion/SD/fans,
-persistence and reactor are emulator ports. The stock WM macro has only a combined
-post-wipe M400 barrier, so baseline physical-phase tests expose that combined
-barrier, not independently proved E-only completion. No fake qualified stage plan,
-no successful selection/recovery workflow stub, no source mutation guard tests.
+persistence and reactor are emulator ports. openACE runs the printer's RESUME as one
+opaque handoff (the general resume path; GEN-04 removed the ZR-Ultra staged split):
+an interrupted handoff is simply run again, so its retract/wipe tail can repeat.
 """
-import ast
 from pathlib import Path
 from types import SimpleNamespace
 import jinja2
@@ -16,8 +14,9 @@ from tests.klipper.test_full_extra import rig
 from tests.klipper.test_m190_continuation import setup_bed
 from tests.klipper.fake_klippy import FakeGCodeMacro, FakeCommandError
 from tests.klipper.macro_harness import load_macros, Status
+from tests.klipper.ace_reconnect import recover_after_reconnect
 
-SOURCE = Path(__file__).parent / 'fixtures' / 'wm_resume_contract_20261012.cfg'
+SOURCE = Path(__file__).parent / 'fixtures' / 'wm_resume_20261012.cfg'
 
 
 def actual_wm_resume(rig, tmp_path):
@@ -113,13 +112,10 @@ def tail_counts(r):
 
 
 def complete_after_correction(r, pr, gcode):
-    r.run('OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0')
+    recover_after_reconnect(r)
     r.run('RESUME')
     record = r.obj.resume_transaction.pending
-    assert not pr.is_paused and record is None, (
-        'corrected RESUME remains held', gcode.responses[-12:],
-        record.continuation.status() if record and record.continuation else None)
-    assert tail_counts(r) == (1, 4)
+    assert not pr.is_paused and record is None, ('corrected RESUME remains held', gcode.responses[-12:])
     r.printer.lookup_object('virtual_sdcard').run_sd_line(gcode, 'G1 X7 Y8')
     assert r.printer.lookup_object('gcode_move').gcode_position[:2] == [7., 8.]
 
@@ -142,9 +138,12 @@ def test_actual_wm_resume_heat_loss_then_corrected_continuation(rig, tmp_path):
     assert len(losses) == 1 and pr.is_paused, (losses, pr.is_paused, native.heaters['extruder'].base.target, gcode.responses[-12:])
     assert tail_counts(r) == (0, 0)
     complete_after_correction(r, pr, gcode)
+    assert tail_counts(r) == (1, 4)
 
 
-def test_actual_wm_completed_physical_tail_barrier_loss_then_skip_once(rig, tmp_path):
+def test_actual_wm_completed_physical_tail_barrier_loss_then_rerun(rig, tmp_path):
+    """The handoff is opaque: after a loss at its completed wipe barrier, the corrected RESUME runs
+    the printer's whole RESUME again (a second retract and wipe; nothing ends the print)."""
     r, pr, gcode, native, events = actual_wm_resume(rig, tmp_path)
     toolhead = r.printer.lookup_object('toolhead')
     original = toolhead.wait_moves; losses = []
@@ -159,6 +158,7 @@ def test_actual_wm_completed_physical_tail_barrier_loss_then_skip_once(rig, tmp_
     assert losses and pr.is_paused
     assert tail_counts(r) == (1, 4)
     complete_after_correction(r, pr, gcode)
+    assert tail_counts(r) == (2, 8)
 
 
 def test_actual_wm_barrier_native_safety_preserves_identity(rig, tmp_path):
@@ -175,33 +175,3 @@ def test_actual_wm_barrier_native_safety_preserves_identity(rig, tmp_path):
         r.run('RESUME')
     assert raised.value is error
     assert pr.is_paused and r.obj.resume_transaction.pending is not None
-
-
-@pytest.mark.parametrize('safety', [False, True])
-def test_stage_uses_shared_action_exception_priority(rig, tmp_path, safety):
-    from klipper.extras.openace_printer_base import ScriptFailure
-    r, pr, gcode, native, events = actual_wm_resume(rig, tmp_path)
-    target = r.obj.printer_actions
-    command = gcode.create_gcode_command('RESUME', 'RESUME', {})
-    stage = next(s for s in target.resume_continuation_plan({}, 'h0').stages
-                 if s.name == 'retract')
-    internal = RuntimeError('unexpected physical helper error')
-    barrier = FakeCommandError('independent native barrier safety') if safety else None
-    target._run_script_outcome = lambda *a: ScriptFailure(
-        'physical helper failed', 'unknown', internal, barrier, submitted=True)
-    record = r.obj.resume_transaction.pending
-    with pytest.raises(type(barrier or internal)) as raised:
-        target.run_resume_stage(stage, command, 'h0', record.print_intent, record.resume_states)
-    assert raised.value is (barrier or internal)
-
-
-def test_a_configured_external_recovery_owner_keeps_the_resume_opaque_while_its_recovery_runs(rig, tmp_path):
-    """GEN-02 (owner, 2026-11-29: no screen product names in openACE): which component owns power-loss
-    recovery is the `[openace] external_recovery_macro` setting. While that macro reads active, the
-    printer's resume is not split; with no owner configured, nothing is consulted."""
-    r, pr, gcode, native, events = actual_wm_resume(rig, tmp_path)
-    target = r.obj.printer_actions
-    assert target.resume_continuation_plan({}, 'h0') is not None
-    r.obj.config.external_recovery_macro = '_OTHER_RECOVERY'
-    r.printer.add_object('gcode_macro _other_recovery', SimpleNamespace(get_status=lambda t: {'active': True}))
-    assert target.resume_continuation_plan({}, 'h0') is None

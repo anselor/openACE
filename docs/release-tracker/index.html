@@ -5,126 +5,242 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>openACE release tracker</title>
 <style>
-:root{color-scheme:dark;--bg:#0d1620;--panel:#162333;--line:#304358;--ink:#eff5fb;--soft:#b1c1d3;--accent:#81d9ce}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,sans-serif}main{max-width:1480px;margin:auto;padding:32px clamp(16px,4vw,54px)}header,.tools,.lane header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}h1,h2,h3,p{margin:0}h1{font-size:clamp(26px,4vw,38px);letter-spacing:-.04em}h2{font-size:17px}h3{font-size:16px;line-height:1.32}.quiet,small{color:var(--soft)}.banner{margin:24px 0;padding:17px 20px;border:1px solid #3b5964;border-left:4px solid var(--accent);background:#152a32;border-radius:9px}.banner strong{color:var(--accent)}.banner p{margin-top:5px}.facts{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.facts section,.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:15px}.facts p{margin-top:5px}.tools{margin:22px 0 16px;justify-content:start}input,select,button{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:8px 11px}input{flex:1;min-width:180px}button,select,summary{cursor:pointer}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.board{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;align-items:start}.lane>header{border-bottom:2px solid var(--marker);padding:2px 0 9px;margin-bottom:11px}.lane{--marker:#a1b3c7}.lane[data-state=working]{--marker:#f0bd82}.lane[data-state=verify]{--marker:#8ac7ff}.lane[data-state=done]{--marker:#81d9ae}.card{margin-bottom:11px}.card small{display:block;color:var(--marker);margin-bottom:6px}.card p{margin-top:8px;color:var(--soft)}.card .next{padding-top:8px;border-top:1px solid var(--line)}.card b{color:var(--ink)}details{margin-top:9px;color:var(--soft);overflow-wrap:anywhere}summary{color:var(--ink)}ul{padding-left:18px}.empty{color:var(--soft)}footer{border-top:1px solid var(--line);margin-top:24px;padding-top:14px;color:var(--soft)}@media(max-width:1050px){.board{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:620px){.board,.facts{grid-template-columns:1fr}}
-.overview{margin-top:28px}.overview>h2{margin-bottom:12px}.milestones{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,305px),1fr));gap:12px}.milestone .label{display:block;margin-top:10px;color:var(--accent);font-weight:bold}.milestone button{margin-top:12px}
+:root{color-scheme:dark;--bg:#0d1620;--panel:#162333;--panel2:#1b2b3e;--line:#304358;--ink:#eff5fb;--soft:#b1c1d3;--accent:#81d9ce;
+--done:#81d9ae;--verify:#8ac7ff;--working:#f0bd82;--todo:#5d6f84;--blocked:#ef8a8a}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,sans-serif}
+main{max-width:1480px;margin:auto;padding:28px clamp(16px,4vw,54px)}
+h1,h2,h3,h4,p{margin:0}h1{font-size:clamp(26px,4vw,36px);letter-spacing:-.03em}h2{font-size:20px;margin:30px 0 12px}h3{font-size:17px}h4{font-size:15px}
+small,.quiet{color:var(--soft)}a{color:var(--accent)}
+header.top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}
+.banner{margin:20px 0 0;border-left:4px solid var(--accent);background:#152a32}.banner strong{color:var(--accent)}.banner p{margin-top:4px}
+.summary{display:grid;grid-template-columns:minmax(260px,1fr) 2fr;gap:16px;margin-top:16px}@media(max-width:900px){.summary{grid-template-columns:1fr}}
+.big{font-size:44px;font-weight:700;letter-spacing:-.03em;line-height:1}.big small{font-size:15px;font-weight:400}
+.bar{display:flex;height:12px;border-radius:6px;overflow:hidden;background:var(--todo);margin:10px 0 6px}.bar.thin{height:7px;margin:6px 0 2px}
+.bar span{display:block;height:100%}.s-done{background:var(--done)}.s-verify{background:var(--verify)}.s-working{background:var(--working)}.s-todo{background:var(--todo)}.s-blocked{background:var(--blocked)}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:13px;color:var(--soft)}.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.owner ol{margin:8px 0 0;padding-left:20px}.owner li{margin:5px 0}
+.releases{display:grid;gap:16px}
+.release>header{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px}
+.release .pct{font-size:22px;font-weight:700}
+.release p.goal{margin-top:4px}.release p.exit{margin-top:4px;font-size:14px;color:var(--soft)}
+.milestones{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:12px;margin-top:14px}
+.milestone{background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:12px}
+.milestone>header{display:flex;justify-content:space-between;gap:8px}
+.epic{margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}
+.epic header{display:flex;justify-content:space-between;gap:8px;align-items:baseline}.epic p{font-size:13px;color:var(--soft)}
+details summary{cursor:pointer;color:var(--soft);font-size:13px;margin-top:4px}
+.tasklist{list-style:none;padding:0;margin:6px 0 0;font-size:13px}.tasklist li{display:flex;gap:7px;align-items:baseline;margin:3px 0}
+.chip{font-size:11px;padding:1px 6px;border-radius:9px;color:#0d1620;font-weight:600;white-space:nowrap}
+.joint{font-size:11px;padding:0 6px;border:1px solid var(--accent);color:var(--accent);border-radius:9px;white-space:nowrap}
+.roadmap{margin:8px 0 0;padding-left:20px;color:var(--soft)}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px;margin-top:10px}.facts p{margin-top:4px;font-size:14px}
+.tools{display:flex;flex-wrap:wrap;gap:10px;margin:8px 0 14px}
+input,select,button{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:7px 10px}input[type=search]{flex:1;min-width:180px}
+button,select,summary{cursor:pointer}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}label.check{display:flex;align-items:center;gap:6px;color:var(--soft)}
+.board{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:14px;align-items:start}@media(max-width:1250px){.board{grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:760px){.board{grid-template-columns:1fr}}
+.lane>header{border-bottom:2px solid var(--marker);padding:2px 0 8px;margin-bottom:10px;display:flex;justify-content:space-between}
+.lane[data-state=working]{--marker:var(--working)}.lane[data-state=verify]{--marker:var(--verify)}.lane[data-state=todo]{--marker:#a1b3c7}.lane[data-state=blocked]{--marker:var(--blocked)}.lane[data-state=done]{--marker:var(--done)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:13px;margin-bottom:10px;scroll-margin-top:20px}
+.card.target{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent)}
+.card .meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px;color:var(--marker);margin-bottom:5px}
+.card h3{font-size:15px;line-height:1.35}.card p{margin-top:7px;color:var(--soft);font-size:14px}.card .next{padding-top:7px;border-top:1px solid var(--line)}.card b{color:var(--ink)}
+.card details{margin-top:7px;color:var(--soft);overflow-wrap:anywhere;font-size:13px}.card ul{padding-left:18px;margin:4px 0}
+.empty{color:var(--soft)}footer{border-top:1px solid var(--line);margin-top:24px;padding-top:14px;color:var(--soft);font-size:14px}
 </style>
 </head>
 <body>
 <main>
-<header><h1>openACE release tracker</h1><small id="sync" role="status">Loading tracker…</small></header>
-<section class="banner" aria-label="Release readiness"><strong id="readiness"></strong><p id="focus"></p></section>
+<header class="top"><h1>openACE release tracker</h1><small id="sync" role="status">Loading tracker…</small></header>
+<section class="panel banner" aria-label="Release readiness"><strong id="readiness"></strong><p id="focus"></p></section>
+
+<div class="summary">
+  <section class="panel" aria-labelledby="overall-title">
+    <h3 id="overall-title">Overall</h3>
+    <div class="big" id="overall-pct"></div>
+    <div id="overall-bar"></div>
+    <div class="legend" id="legend"></div>
+  </section>
+  <section class="panel owner" aria-labelledby="owner-title">
+    <h3 id="owner-title">Needs the owner</h3>
+    <ol id="owner"></ol>
+  </section>
+</div>
+
+<h2>Releases</h2>
+<div class="releases" id="releases"></div>
+
+<h2>Facts</h2>
 <div class="facts" id="facts"></div>
-<section class="overview" aria-labelledby="overview-title"><h2 id="overview-title">Progress across openACE</h2><div id="milestones" class="milestones"></div></section>
-<p><a href="ace-ui-checklist.html">WM+ acceptance checklist for ACE-connected heads</a></p>
-<div class="tools"><input type="search" id="search" aria-label="Search tasks" placeholder="Search tasks or evidence"><select id="area" aria-label="Filter by area"><option value="">All areas</option></select><button type="button" id="refresh">Refresh</button></div>
+<p style="margin-top:12px"><a href="ace-ui-checklist.html">WM+ acceptance checklist for ACE-connected heads</a></p>
+
+<h2>All items</h2>
+<div class="tools">
+  <input type="search" id="search" aria-label="Search items" placeholder="Search items or evidence">
+  <select id="release" aria-label="Filter by release"><option value="">All releases</option></select>
+  <select id="epic" aria-label="Filter by major item"><option value="">All major items</option></select>
+  <label class="check"><input type="checkbox" id="joint"> Joint with WM+ only</label>
+  <button type="button" id="clear">Clear filters</button>
+</div>
 <div id="board" class="board"></div>
-<footer>Read-only project record. The page refreshes from the tracker file every 15 seconds. It never contacts or controls the printer.</footer>
+<footer>Read-only project record. Refreshes from status.json every 15 seconds and never contacts the printer.
+Link to an item with <code>#ID</code>, for example <code>http://localhost:8766/#RB-25</code>; ids are stable and shared with the WM+ tracker.</footer>
 </main>
 <script>
 'use strict';
 const el = id => document.getElementById(id);
-const states = [['working','In progress'],['verify','Needs verification'],['todo','Remaining work'],['done','Verified']];
-let snapshot;
-let selectedTrack;
-function renderMilestones() {
-    const overview = el('milestones');
-    overview.replaceChildren();
-    for (const milestone of snapshot.milestones) {
-        const card = add(overview, 'article', undefined, 'card milestone');
-        add(card, 'h3', milestone.title);
-        for (const [key, label] of [['completed','Completed'],['current','Current status'],['remaining','Remaining']]) {
-            add(card, 'strong', label, 'label');
-            add(card, 'p', milestone[key]);
-        }
-        const selected = selectedTrack?.title === milestone.title;
-        const button = add(card, 'button', selected ? 'Show all tasks' : 'Show related tasks');
-        button.type = 'button';
-        button.setAttribute('aria-pressed', String(selected));
-        button.addEventListener('click', () => {
-            selectedTrack = selected ? undefined : milestone;
-            el('search').value = '';
-            el('area').value = '';
-            renderMilestones();
-            render();
-        });
-    }
-}
+const STATES = [['working','In progress'],['verify','Built, needs a printer check'],['todo','To do'],['blocked','Blocked'],['done','Done (seen on the printer)']];
+const LABEL = Object.fromEntries(STATES);
+const ORDER = ['done','verify','working','blocked','todo'];
+let data, byId = {}, epicById = {};
+
 function add(parent, tag, value, className) {
-    const node = document.createElement(tag);
-    if (value !== undefined) node.textContent = value;
-    if (className) node.className = className;
-    parent.append(node);
-    return node;
+    const n = document.createElement(tag);
+    if (value !== undefined) n.textContent = value;
+    if (className) n.className = className;
+    parent.append(n);
+    return n;
 }
-function render() {
-    if (!snapshot) return;
-    el('readiness').textContent = snapshot.readiness;
-    el('focus').textContent = snapshot.focus;
-    el('facts').replaceChildren();
-    for (const [label, fact] of Object.entries(snapshot.facts)) {
-        const section = add(el('facts'), 'section');
-        add(section, 'h2', label);
-        add(section, 'p', fact, 'quiet');
-    }
-    const board = el('board');
-    board.replaceChildren();
-    const search = el('search').value.toLowerCase().trim();
-    const area = el('area').value;
-    const visible = snapshot.tasks.filter(t => (!selectedTrack || selectedTrack.tasks.includes(t.id)) && (!area || t.area === area) &&
-        (!search || JSON.stringify(t).toLowerCase().includes(search)));
-    for (const [state, label] of states) {
-        const lane = add(board, 'section', undefined, 'lane');
-        lane.dataset.state = state;
-        const header = add(lane, 'header');
-        const tasks = visible.filter(t => t.state === state);
-        add(header, 'h2', label);
-        add(header, 'small', String(tasks.length));
-        if (!tasks.length) add(lane, 'p', 'No matching tasks.', 'empty');
-        for (const task of tasks) {
-            const card = add(lane, 'article', undefined, 'card');
-            add(card, 'small', task.area + ' · ' + task.id);
-            add(card, 'h3', task.title);
-            add(card, 'p', task.detail);
-            if (task.next) {
-                const next = add(card, 'p', undefined, 'next');
-                add(next, 'b', 'Next ');
-                next.append(document.createTextNode(task.next));
-            }
-            if (task.evidence.length) {
-                const details = add(card, 'details');
-                add(details, 'summary', 'Evidence');
-                const list = add(details, 'ul');
-                for (const source of task.evidence) add(list, 'li', source);
+function counts(ids) {
+    const c = {done:0, verify:0, working:0, todo:0, blocked:0, total:0};
+    for (const id of ids) { const t = byId[id]; if (!t) continue; c[t.state in c ? t.state : 'todo']++; c.total++; }
+    return c;
+}
+function pct(c) { return c.total ? Math.round(100 * c.done / c.total) : 0; }
+function bar(parent, c, thin) {
+    const b = add(parent, 'div', undefined, 'bar' + (thin ? ' thin' : ''));
+    b.setAttribute('role', 'img');
+    b.setAttribute('aria-label', ORDER.map(s => c[s] + ' ' + LABEL[s].toLowerCase()).join(', '));
+    for (const s of ORDER) if (c[s]) { const seg = add(b, 'span', undefined, 's-' + s); seg.style.width = (100 * c[s] / c.total) + '%'; seg.title = c[s] + ' ' + LABEL[s]; }
+    return b;
+}
+function chip(parent, state) {
+    const c = add(parent, 'span', LABEL[state] || state, 'chip s-' + state);
+    if (state === 'todo') c.style.color = '#eff5fb';
+    return c;
+}
+function link(parent, id) { const a = add(parent, 'a', id); a.href = '#' + id; return a; }
+function epicIds(epicList) { return epicList.flatMap(e => (epicById[e] || {tasks: []}).tasks); }
+
+function renderTop() {
+    el('readiness').textContent = data.readiness;
+    el('focus').textContent = Array.isArray(data.focus) ? data.focus.join(' ') : data.focus;
+    const all = counts(data.tasks.map(t => t.id));
+    const big = el('overall-pct'); big.replaceChildren(String(pct(all)) + '%');
+    add(big, 'small', ' done · ' + all.done + ' of ' + all.total + ' items');
+    const ob = el('overall-bar'); ob.replaceChildren(); bar(ob, all);
+    const legend = el('legend'); legend.replaceChildren();
+    for (const s of ORDER) { const span = add(legend, 'span'); add(span, 'i', undefined, 's-' + s); span.append(LABEL[s] + ': ' + all[s]); }
+    const owner = el('owner'); owner.replaceChildren();
+    for (const item of data.owner || []) { const li = add(owner, 'li'); if (item.task) { link(li, item.task); li.append(' '); } li.append(item.text); }
+    if (!(data.owner || []).length) add(owner, 'li', 'Nothing right now.');
+}
+function renderReleases() {
+    const root = el('releases'); root.replaceChildren();
+    for (const r of data.releases) {
+        const ids = data.epics.filter(e => e.release === r.id).flatMap(e => e.tasks);
+        const c = counts(ids);
+        const card = add(root, 'section', undefined, 'panel release');
+        const h = add(card, 'header'); add(h, 'h3', r.title);
+        if (c.total) add(h, 'span', pct(c) + '% done', 'pct');
+        add(card, 'p', r.goal, 'goal');
+        if (r.exit) add(card, 'p', 'Exit: ' + r.exit, 'exit');
+        if (c.total) { bar(card, c); add(card, 'small', c.done + ' done, ' + c.verify + ' built awaiting a printer check, ' + (c.working) + ' in progress, ' + (c.todo + c.blocked) + ' to do, of ' + c.total); }
+        if (r.roadmap) { const ul = add(card, 'ul', undefined, 'roadmap'); for (const item of r.roadmap) add(ul, 'li', item); }
+        if (!r.milestones.length) continue;
+        const grid = add(card, 'div', undefined, 'milestones');
+        for (const m of r.milestones) {
+            const mc = counts(epicIds(m.epics));
+            const box = add(grid, 'article', undefined, 'milestone');
+            const mh = add(box, 'header'); add(mh, 'h4', m.id + ' ' + m.title); add(mh, 'small', pct(mc) + '%');
+            bar(box, mc, true);
+            for (const eid of m.epics) {
+                const e = epicById[eid]; if (!e) continue;
+                const ec = counts(e.tasks);
+                const ep = add(box, 'div', undefined, 'epic');
+                const eh = add(ep, 'header'); add(eh, 'strong', e.title); add(eh, 'small', e.id + ' · ' + ec.done + '/' + ec.total);
+                bar(ep, ec, true);
+                add(ep, 'p', e.summary);
+                if ((e.wmplus || []).length) { const wp = add(ep, 'p'); wp.append('WM+ tracker: '); e.wmplus.forEach((w, i) => { if (i) wp.append(', '); const a = add(wp, 'a', w); a.href = 'http://localhost:8765/#' + encodeURIComponent(w); }); }
+                const det = add(ep, 'details');
+                add(det, 'summary', 'Items');
+                const ul = add(det, 'ul', undefined, 'tasklist');
+                for (const tid of e.tasks) {
+                    const t = byId[tid]; if (!t) continue;
+                    const li = add(ul, 'li'); chip(li, t.state); link(li, t.id);
+                    add(li, 'span', t.title);
+                    if (t.joint) add(li, 'span', 'WM+', 'joint');
+                }
+                const show = add(ep, 'button', 'Show these in the board'); show.type = 'button'; show.style.marginTop = '6px'; show.style.fontSize = '13px';
+                show.addEventListener('click', () => { el('epic').value = e.id; el('release').value = ''; el('search').value = ''; renderBoard(); el('board').scrollIntoView({behavior: 'smooth'}); });
             }
         }
     }
+}
+function renderFacts() {
+    const f = el('facts'); f.replaceChildren();
+    for (const [label, fact] of Object.entries(data.facts)) { const s = add(f, 'section', undefined, 'panel'); add(s, 'h4', label); add(s, 'p', fact, 'quiet'); }
+}
+function fillFilters() {
+    for (const [id, opts] of [['release', data.releases.map(r => [r.id, r.title])], ['epic', data.epics.map(e => [e.id, e.id + ' ' + e.title])]]) {
+        const s = el(id), keep = s.value;
+        s.replaceChildren(s.options[0]);
+        for (const [v, l] of opts) s.add(new Option(l, v));
+        s.value = [...s.options].some(o => o.value === keep) ? keep : '';
+    }
+}
+function renderBoard() {
+    const board = el('board'); board.replaceChildren();
+    const q = el('search').value.toLowerCase().trim(), rel = el('release').value, ep = el('epic').value, joint = el('joint').checked;
+    const target = decodeURIComponent(location.hash.slice(1));
+    const visible = data.tasks.filter(t => (!rel || t.release === rel) && (!ep || t.epic === ep) && (!joint || t.joint) &&
+        (!q || JSON.stringify(t).toLowerCase().includes(q)));
+    for (const [state, label] of STATES) {
+        const lane = add(board, 'section', undefined, 'lane'); lane.dataset.state = state;
+        const tasks = visible.filter(t => t.state === state);
+        const h = add(lane, 'header'); add(h, 'h3', label); add(h, 'small', String(tasks.length));
+        if (!tasks.length) add(lane, 'p', 'None.', 'empty');
+        for (const t of tasks) {
+            const card = add(lane, 'article', undefined, 'card' + (t.id === target ? ' target' : '')); card.id = t.id;
+            const meta = add(card, 'div', undefined, 'meta');
+            add(meta, 'span', t.id + ' · ' + (t.release || '') + ' · ' + ((epicById[t.epic] || {}).title || t.area));
+            if (t.joint) add(meta, 'span', 'Joint with WM+', 'joint');
+            for (const w of t.wmplus || []) { const a = add(meta, 'a', 'WM+ ' + w, 'joint'); a.href = 'http://localhost:8765/#' + encodeURIComponent(w); }
+            add(card, 'h3', t.title);
+            if (t.detail) add(card, 'p', t.detail);
+            if (t.next) { const n = add(card, 'p', undefined, 'next'); add(n, 'b', 'Next '); n.append(t.next); }
+            for (const [key, title] of [['accept', 'Accepted when'], ['evidence', 'Evidence']]) {
+                if (!(t[key] || []).length) continue;
+                const d = add(card, 'details'); add(d, 'summary', title);
+                const ul = add(d, 'ul'); for (const x of t[key]) add(ul, 'li', x);
+            }
+        }
+    }
+    if (target && byId[target]) { const n = document.getElementById(target); if (n) n.scrollIntoView({block: 'center'}); }
 }
 async function refresh() {
     try {
-        const response = await fetch('status.json', {cache:'no-store'});
+        const response = await fetch('status.json', {cache: 'no-store'});
         if (!response.ok) throw Error('HTTP ' + response.status);
-        const data = await response.json();
-        if (!Array.isArray(data.tasks) || !Number.isFinite(Date.parse(data.updated_at))) throw Error('Invalid tracker data');
-        if (JSON.stringify(data) !== JSON.stringify(snapshot)) {
-            const area = el('area');
-            const selected = area.value;
-            area.replaceChildren(new Option('All areas', ''));
-            for (const label of [...new Set(data.tasks.map(t => t.area))].sort()) area.add(new Option(label, label));
-            if ([...area.options].some(option => option.value === selected)) area.value = selected;
-            snapshot = data;
-            selectedTrack = data.milestones.find(track => track.title === selectedTrack?.title);
-            renderMilestones();
-            render();
+        const next = await response.json();
+        if (!Array.isArray(next.tasks) || !Array.isArray(next.releases) || !Number.isFinite(Date.parse(next.updated_at))) throw Error('Invalid tracker data');
+        if (JSON.stringify(next) !== JSON.stringify(data)) {
+            data = next;
+            byId = Object.fromEntries(data.tasks.map(t => [t.id, t]));
+            epicById = Object.fromEntries(data.epics.map(e => [e.id, e]));
+            renderTop(); renderReleases(); renderFacts(); fillFilters(); renderBoard();
         }
         el('sync').textContent = 'Updated ' + new Date(data.updated_at).toLocaleString();
-    } catch {
-        el('sync').textContent = snapshot ? 'Refresh failed. Showing last received record.' : 'Tracker data unavailable. Open through the local server.';
+    } catch (err) {
+        el('sync').textContent = data ? 'Refresh failed. Showing last received record.' : 'Tracker data unavailable. Open through the local server.';
     }
 }
-el('search').addEventListener('input', render);
-el('area').addEventListener('change', render);
-el('refresh').addEventListener('click', refresh);
+el('search').addEventListener('input', renderBoard);
+el('release').addEventListener('change', renderBoard);
+el('epic').addEventListener('change', renderBoard);
+el('joint').addEventListener('change', renderBoard);
+el('clear').addEventListener('click', () => { el('search').value = ''; el('release').value = ''; el('epic').value = ''; el('joint').checked = false; history.replaceState(null, '', location.pathname); renderBoard(); });
+window.addEventListener('hashchange', () => { if (data) { el('search').value = ''; el('release').value = ''; el('epic').value = ''; el('joint').checked = false; renderBoard(); } });
 refresh();
 setInterval(refresh, 15000);
 </script>

@@ -5,7 +5,7 @@ import pytest
 
 from openace.model.topology import Destination
 from tests.klipper.test_full_extra import rig  # noqa: F401
-from tests.klipper.test_qualify import booted
+from tests.klipper.klipper_helpers import booted
 
 
 def pending_at_finish(r, fail=False):
@@ -35,72 +35,6 @@ def pending_at_finish(r, fail=False):
             sv.cmd_SAVE_VARIABLE = failing
     r.printer.lookup_object('gcode_macro _OPENACE_ZRU_PURGE').on_call = finish
     return source
-
-
-def test_successful_load_persists_cache_without_config_or_job_revision_change(rig):
-    r = booted(rig)
-    source = pending_at_finish(r)
-    rev, job = r.obj.store.config_revision, copy.deepcopy(r.obj.job)
-    r.run('OPENACE_SELECT TOOL=0')
-    assert r.obj.store.loaded.get('h0').verified
-    fingerprint = r.obj.coordinator._adaptive_fingerprint(source)
-    assert r.obj.coordinator.config.read_learned_path(source, fingerprint) == 125
-    assert r.obj.store.config_revision == rev and r.obj.job == job
-    saved = r.printer.lookup_object('save_variables').allVariables['openace_state']
-    assert saved['learned_paths']['h0']['clearance_mm'] == 125   # keyed by head (2026-09-20)
-
-
-def test_cache_survives_reconstructed_extra_and_a_map_edit_keeps_it(rig):
-    """Operator (2026-09-20): keyed by head, and identity/map edits never move the hub."""
-    r = booted(rig)
-    source = pending_at_finish(r)
-    r.run('OPENACE_SELECT TOOL=0')
-    fingerprint = r.obj.coordinator._adaptive_fingerprint(source)
-    r.close()
-    r2 = rig()
-    c2 = r2.obj.coordinator
-    assert c2.config.adaptive_config_fingerprint == r.obj.coordinator.config.adaptive_config_fingerprint
-    assert c2._unit_identity(c2.units['ace0']) == r.obj.coordinator._unit_identity(r.obj.coordinator.units['ace0'])
-    assert repr(c2.topology) == repr(r.obj.coordinator.topology)
-    assert c2._adaptive_fingerprint(source) == fingerprint
-    assert c2.config.read_learned_path(source, fingerprint) == 125
-    # An ALIAS -- another tool naming a source that already has one -- changes no hardware, so it must
-    # not throw the learned clearance away (Codex, 2026-09-24: aliases are excluded from the fingerprint).
-    r2.run('OPENACE_MAP_TOOL TOOL=7 HEAD=%s UNIT=%s SLOT=%d' % (source.head, source.unit, source.slot))
-    assert c2.config.read_learned_path(source, fingerprint) == 125
-    r2.run('OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=1 MATERIAL=PLA TEMP=215 COLOR=112233')
-    assert c2.config.read_learned_path(source, fingerprint) == 125
-    saved = r2.printer.lookup_object('save_variables').allVariables['openace_state']['learned_paths']
-    assert saved['h0']['clearance_mm'] == 125
-
-
-def test_cache_save_failure_does_not_unload_or_unverify_successful_load(rig):
-    r = booted(rig)
-    pending_at_finish(r, fail=True)
-    rev = r.obj.store.config_revision
-    r.run('OPENACE_SELECT TOOL=0')
-    assert r.obj.store.loaded.get('h0').verified
-    assert r.obj.store.loaded.get('h0').state == 'loaded'
-    assert not r.obj.store.learned_paths
-    assert r.obj.store.config_revision == rev
-    assert 'load succeeded but learned clearance could not be saved' in r.obj.coordinator.last_note
-    assert 'disk full' in r.obj.coordinator.last_note
-
-
-def test_purge_load_distance_configuration_change_invalidates_persisted_cache(rig, monkeypatch):
-    from tests.klipper import test_full_extra
-    r = booted(rig)
-    source = Destination('h0', 'ace0', 1)
-    c = r.obj.coordinator
-    fingerprint = c._adaptive_fingerprint(source)
-    c.config.save_learned_path(source, 125, fingerprint)
-    r.close()
-    monkeypatch.setattr(test_full_extra, 'CFG', test_full_extra.CFG.replace(
-        'variable_load_mm: 100', 'variable_load_mm: 101'))
-    r2 = rig()
-    c2 = r2.obj.coordinator
-    assert c2._adaptive_fingerprint(source) != fingerprint
-    assert c2.config.read_learned_path(source, c2._adaptive_fingerprint(source)) is None
 
 
 def test_adaptive_status_is_top_level_live_and_retained_after_operation_end(rig):

@@ -49,7 +49,7 @@ OUTER_STATE = "_openace_outer"
 # The extrude helper is one capture half-step; `capture_step_mm` is bounded to 1..10 (D6).
 MAX_EXTRUDE_STEP_MM = 10
 
-# The retract helper is the qualification's cleanup retract: `extruder_mm + 5`, bounded to 1..40.
+# The retract helper (the extruder half of a paired reverse) is bounded to 1..40.
 MAX_RETRACT_MM = 40
 # C1 revalidation: the toolhead must be within this of the park macro's target (plan 2026-09-18). A
 # policy default of openACE's, overridable per target (class attribute), not a fact of any printer.
@@ -96,13 +96,12 @@ class KlipperPrinterBase:
       `_load_envelope_problems(head, load_mm, capture_mm, purge_mm3)` -> the target's extrude-only
           envelope check (filament geometry stays target-side until batch C).
       `_cancel_vendor_runout_pause(head)` -> `(ok, reason)` after a runout sensor was quieted.
-    Class attributes: `EXTRUDE_MACRO`, `RETRACT_MACRO`, `ASSIST_PULL_MACRO` (the helper entry points the
+    Class attributes: `EXTRUDE_MACRO`, `RETRACT_MACRO` (the helper entry points the
     base runs, None = the target has none), `OPENACE_MACROS` (names the target's cfg installs, for the
     install hint), `INSTALL_HINT` (how to install them), `PARK_TOLERANCE_MM`.
     """
     EXTRUDE_MACRO = None
     RETRACT_MACRO = None
-    ASSIST_PULL_MACRO = None
     RESUME_STATE_NAMES = ("PAUSE_STATE",)
     RETURN_STATE_NAMES = ("PAUSE_STATE",)
 
@@ -371,18 +370,6 @@ class KlipperPrinterBase:
         """Optional target metadata preparation. Shared Klipper has no vendor variables."""
         return None
 
-    def resume_continuation_plan(self, parameters, head):
-        """None means this target has not qualified staged vendor continuation."""
-        return None
-
-    def run_resume_stage(self, stage, gcmd, head, intent, states):
-        """A target without a qualified plan cannot dispatch an arbitrary stage command."""
-        from openace.interfaces.continuation import StageResult
-        return StageResult(False, "this target has no staged RESUME contract")
-
-    def verify_resume_repair(self, stage, head, intent, states):
-        from openace.interfaces.continuation import StageResult
-        return StageResult(False, 'this target has no manual continuation repair contract')
     OPENACE_MACROS = ()
     INSTALL_HINT = "install this printer target's openACE macro file"
     PARK_TOLERANCE_MM = PARK_TOLERANCE_MM
@@ -392,7 +379,7 @@ class KlipperPrinterBase:
 
     def __init__(self, host, macros=None, ready_band_c=2.0, fallback_poll_hz=0.0,
                  abort_check=None, capture_mm=None, capture_step_mm=None, heads=None,
-                 owned_action_fault=None, boundary_action_fault=None, command_checkpoint=None):
+                 owned_action_fault=None, boundary_action_fault=None):
         self.host = host
         self.ActionInterrupted = type("ActionInterrupted", (host.printer.command_error,), {})
         external_owned = owned_action_fault or (lambda exc: False)
@@ -407,7 +394,6 @@ class KlipperPrinterBase:
         # returns, which is the moment the machine has actually stopped moving and the moment openACE
         # would otherwise issue the next thing (R28, second detail).
         self.abort_check = abort_check or (lambda: "")
-        self.make_command_checkpoint = command_checkpoint
         # Sampling presence is opt-in and capped: it is a fallback for a sensor that could not be
         # hooked, never the normal path, and the device-side feed length stays the hard bound (R12).
         rate = min(float(fallback_poll_hz or 0.0), MAX_FALLBACK_HZ)
@@ -720,12 +706,8 @@ class KlipperPrinterBase:
         """Target-owned classification; core must not import Klipper exception classes."""
         return self._critical_exception(exc)
 
-    def _script_failure_errors(self, outcome, include_boundary=True):
-        """One priority rule for actions and staged continuation: native, internal, carrier.
-
-        A stage may return an owned interruption as completion facts to its journal;
-        independent native and internal errors must still reach containment unchanged.
-        """
+    def _script_failure_errors(self, outcome):
+        """One priority rule for actions: native, internal, carrier."""
         causes = (outcome.cause, outcome.barrier_error, outcome.restore_error)
         critical = next((exc for exc in causes
                          if self._critical_exception(exc)), None)
@@ -733,8 +715,7 @@ class KlipperPrinterBase:
         boundary = next((exc for exc in causes if exc is not None and self.boundary_action_fault(exc)), None)
         # A trusted START/RESUME carrier must still unwind its macro, but never outrank an
         # independent native safety error from the motion barrier or modal-state restoration.
-        original = critical if critical is not None else unknown if unknown is not None else (
-            boundary if include_boundary else None)
+        original = critical if critical is not None else unknown if unknown is not None else boundary
         return critical, original
 
     def _report_script_failure(self, outcome, op_id, action, head, extra=None):
@@ -838,18 +819,17 @@ class KlipperPrinterBase:
                 # state is unknown -- never DONE, and never a bare barrier error that would hide why
                 # the action failed in the first place.
                 reason = ("%s; %s, so whether the queued moves finished is UNKNOWN -- treat this head "
-                          "as uncertain and run OPENACE_RECOVER" % (reason, uncertain))
+                          "as uncertain: check it, then try again" % (reason, uncertain))
             return ScriptFailure(reason, motion, failure, barrier, submitted=True)
         if uncertain:
             return ScriptFailure("%s after %s, so whether the queued moves finished is UNKNOWN -- treat this "
-                    "head as uncertain and run OPENACE_RECOVER" % (uncertain, action), motion,
+                    "head as uncertain: check it, then try again" % (uncertain, action), motion,
                     barrier_error=barrier, submitted=True)
         aborting = during or self.abort_check()
         if aborting:
             when = "while %s was running" % action if during else "after the moves completed"
             # The body and its barrier completed independently of the abort.
-            # A continuation may retain that receipt without permitting a next
-            # stage. Stop evidence alone never supplies this completion fact.
+            # Stop evidence alone never supplies this completion fact.
             return ScriptFailure("aborted %s: %s" % (when, aborting), "stopped",
                                  submitted=True, completed=True)
         return None
@@ -1036,7 +1016,7 @@ class KlipperPrinterBase:
         checks and the shutdown rule every action has, and its state bracket makes the commanded
         length exactly `mm` whatever speed/flow override the caller had in force. Completion proves
         the motor ran its command, not that filament moved: whether the gears gripped, or the
-        filament advanced, is established only by the supervised capture qualification. Integer
+        filament advanced, is established by the head sensor and the load's own verification. Integer
         because `Ace2Driver._move()` sends `int(length_mm)`: both motors are commanded the SAME `d`.
         """
         if isinstance(mm, bool) or not isinstance(mm, int) or not 1 <= mm <= MAX_EXTRUDE_STEP_MM:
@@ -1056,22 +1036,8 @@ class KlipperPrinterBase:
         self._emit(EventKind.ACTION_DONE, op_id, {"op": "extrude", "head": head, "mm": mm})
         return OpResult(True, op_id)
 
-    def assist_pull(self, head, mm, op_id):
-        if type(mm) is not int or not 1 <= mm <= 100:
-            return OpResult(False, op_id, "assist_pull requires MM in 1..100")
-        if mm > self._extruder_settings(head)["max_extrude_only_distance"]:
-            return OpResult(False, op_id, "assist_pull exceeds max_extrude_only_distance")
-        if not self.ASSIST_PULL_MACRO:
-            return OpResult(False, op_id, "the %s printer target has no assist-pull helper macro" % type(self).__name__)
-        if self._read_active_head() != head or not self._macro_registered(self.ASSIST_PULL_MACRO):
-            return OpResult(False, op_id, "active head or %s macro unavailable" % self.ASSIST_PULL_MACRO)
-        if not self._run_bracketed("%s MM=%d" % (self.ASSIST_PULL_MACRO, mm), "assist_pull", head, op_id):
-            return OpResult(True, op_id)
-        self._emit(EventKind.ACTION_DONE, op_id, {"op": "assist_pull", "head": head, "mm": mm})
-        return OpResult(True, op_id)
-
     def retract(self, head, mm, op_id):
-        """The cleanup retract of a qualification trial: the extruder ALONE is COMMANDED `mm` whole
+        """The extruder ALONE is COMMANDED `mm` whole
         millimetres backwards, 1..40, through `RETRACT_MACRO MM=<d>` inside the bracket --
         the same contract as `extrude` with the sign reversed. Completion proves the motor ran its
         command, not that filament came back: cleanup's fresh inlet reading is what says anything
@@ -1159,36 +1125,9 @@ class KlipperPrinterBase:
     def settle_motion(self):
         """Run the motion barrier and say whether it RETURNED: the only evidence that
         queued toolhead motion -- a manual travel back to the park target included -- has finished
-        before a qualification stage reads position, mount and temperature. Same rule as
+        before an unload reads position, mount and temperature. Same rule as
         `verify_motion_stopped`: a barrier that raised or a shut-down printer is not evidence."""
         return self.verify_motion_stopped()
-
-    def preflight_qualify(self, head, target_c):
-        """Q-preflight, the adapter's half (plan 2026-09-18): only what a qualification trial performs.
-        The frozen target against `min_extrude_temp`; the extrude and retract macros registered; the
-        park macro's target declared (C1 needs it); the objects the target's mount evidence needs
-        present (`_mount_prerequisite_problems`). NOT purge, wipe, purge_units or the capture
-        token: no token is granted to get through preflight."""
-        problems = []
-        settings = self._extruder_settings(head)
-        section = self._extruder_name(head)
-        if not _finite(target_c):
-            problems.append("nozzle temperature %r for head %s is not a finite number" % (target_c, head))
-        elif float(target_c) < settings["min_extrude_temp"]:
-            problems.append("nozzle temperature %g C for head %s is below [%s] min_extrude_temp %g C"
-                            % (float(target_c), head, section, settings["min_extrude_temp"]))
-        for macro in (self.EXTRUDE_MACRO, self.RETRACT_MACRO):
-            if not macro:
-                problems.append("the %s printer target has no extrude/retract helper macros, so it cannot "
-                                "run a qualification trial" % type(self).__name__)
-            elif not self._macro_registered(macro):
-                problems.append("%s is not registered on this printer: %s "
-                                "(the openACE macros are not in the vendor's files)" % (macro, self.INSTALL_HINT))
-        _target, problem = self._park_target(head)
-        if problem:
-            problems.append(problem)
-        problems += list(self._mount_prerequisite_problems(head))
-        return problems
 
     def preflight_load(self, head, target_c, purge_mm3, capture_mm=None):
         """Every load number checked before anything moves (R-preflight). Returns problem strings.
@@ -1309,6 +1248,10 @@ class KlipperPrinterBase:
     # ------------------------------------------------------------------ internals
     def _extruder_name(self, head):
         return self.heads.get(head).extruder
+
+    def min_extrude_temp(self, head):
+        """This head's [extruder] min_extrude_temp (Klipper's default when unset)."""
+        return self._extruder_settings(head)["min_extrude_temp"]
 
     def _extruder_settings(self, head):
         """`min_extrude_temp` and `max_extrude_only_distance` of this head's [extruder] section, from

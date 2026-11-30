@@ -39,21 +39,6 @@
     "operation": null,
     "paused": null,
     "persistence": "ok",
-    "qualification": {
-      "ace_positioning_mm": 0,
-      "attempted": [],
-      "edge_feed_bound_mm": 1200,
-      "extruder_mm": 0,
-      "frozen": {},
-      "head": null,
-      "inlet_after_cleanup": null,
-      "note": "",
-      "open": false,
-      "slot": null,
-      "stage": "none",
-      "trial": null,
-      "unit": null
-    },
     "stop_pending": {}
   },
   "shape": {
@@ -288,21 +273,6 @@
     "path_clear_mm": {},
     "pending_temps": {},
     "persistence": "<str>",
-    "qualification": {
-      "ace_positioning_mm": "<int>",
-      "attempted": [],
-      "edge_feed_bound_mm": "<int>",
-      "extruder_mm": "<int>",
-      "frozen": {},
-      "head": null,
-      "inlet_after_cleanup": null,
-      "note": "<str>",
-      "open": "<bool>",
-      "slot": null,
-      "stage": "<str>",
-      "trial": null,
-      "unit": null
-    },
     "recovery": null,
     "session_id": "<int>",
     "software_version": "<str>",

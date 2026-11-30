@@ -37,7 +37,7 @@ def test_unload_head_to_unit_walks_back_in_bounded_steps_until_the_ace_endpoint(
     c = loaded(rig)
     c.config.path_clear_mm['ace0:0'] = 125
     u = rig['unit']
-    from tests.coordinator.test_measure_path import observed_unit
+    from tests.coordinator.rig_helpers import observed_unit
     observed_unit(u, rig['clock'])
     # two full steps, then the ACE takes nothing more: that is its parking point, not a stall
     u.observed_reverse = [dict(decoder_mm=-5, motor_length_mm=5, motor_steps=60),
@@ -100,7 +100,7 @@ def test_unload_head_to_unit_with_an_unresolved_stop_is_a_failure_that_keeps_res
     c, u = rig['coord'], rig['unit']
     assert c.select_tool(0).ok
     c.config.path_clear_mm['ace0:0'] = 125
-    from tests.coordinator.test_measure_path import observed_unit
+    from tests.coordinator.rig_helpers import observed_unit
     observed_unit(u, rig['clock'])
     u.observed_reverse = [dict(decoder_mm=-5, motor_length_mm=5, motor_steps=60),
                           dict(decoder_mm=-125, motor_length_mm=125, motor_steps=1543),

@@ -35,16 +35,16 @@ def test_assist_off_synchronously_refuses_active_and_unestablished_print(rig, es
 
 def test_assist_off_refuses_binding_operation_without_touching_it(rig):
     r = rig()
-    r.obj.operation = 'qualify #42'
-    with pytest.raises(FakeCommandError, match='qualify #42 is in progress'):
+    r.obj.operation = 'reconnecting ace0'
+    with pytest.raises(FakeCommandError, match='reconnecting ACE A is in progress'):
         r.run('OPENACE_ASSIST_OFF HEAD=h0')
-    assert r.obj.operation == 'qualify #42'
+    assert r.obj.operation == 'reconnecting ace0'
 
 
 def test_assist_off_coordinator_failure_clears_binding_operation(rig):
     r = rig()
     r.obj.coordinator._mark_stop_pending('ace0')
-    with pytest.raises(FakeCommandError, match='OPENACE_RECOVER'):
+    with pytest.raises(FakeCommandError, match='try again'):
         r.run('OPENACE_ASSIST_OFF HEAD=h0')
     assert r.obj.operation is None
     assert r.obj.coordinator.stop_pending['ace0']

@@ -109,7 +109,7 @@ def with_slot(rig, entry):
 
 
 @pytest.mark.parametrize('state,present,rfid,word', CASES)
-def test_codec_to_snapshot_to_qualification_guard(driver_rig, rig, state, present, rfid, word):
+def test_codec_to_snapshot_overlay(driver_rig, rig, state, present, rfid, word):
     from openace.binding.unit_identity import overlay_unit
     result = decoded(state)
     raw = result['slots'][0]
@@ -125,15 +125,6 @@ def test_codec_to_snapshot_to_qualification_guard(driver_rig, rig, state, presen
     assert entry.firmware_identified is rfid
     assert entry.has_identity and entry.identity == rig['identities']['ace0:0']
     assert driver.slot_report()[0]['filament_state'] == raw['filament_state']
-    with_slot(rig, entry)
-    outcome = rig['coord'].qualify('begin', unit='ace0', slot=0)
-    if present is True:
-        assert outcome.ok, outcome.reason
-    else:
-        assert not outcome.ok
-        assert ('is empty' if present is False else 'not available') in outcome.reason
-        assert rig['coord'].current_trial() is None
-        assert not rig['coord'].operation_manager.reservations.held_by('qualify#1')
 
 
 @pytest.mark.parametrize('state,present,rfid,word', CASES)
@@ -191,11 +182,9 @@ def test_rfid_does_not_supply_configured_material_or_temperature(driver_rig, rig
     driver._apply_status(decoded(2))
     entry = driver.snapshot().slots[0]
     assert entry.firmware_identified and not entry.has_identity and entry.identity is None
-    with_slot(rig, entry)
+    from openace.binding.unit_identity import overlay_unit
     rig['identities'].pop('ace0:0')
-    outcome = rig['coord'].qualify('begin', unit='ace0', slot=0)
-    assert not outcome.ok and 'temperature' in outcome.reason
-    assert rig['coord'].current_trial() is None
+    assert overlay_unit(driver, rig['identities']).snapshot().slots[0].identity is None
 
 
 @pytest.mark.parametrize('state', [0, 7, 'missing'])

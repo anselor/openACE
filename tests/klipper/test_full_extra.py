@@ -5,6 +5,7 @@ is on a printer, each unit gets the driver its configured generation calls for, 
 the real path -- `OPENACE_SELECT` resolves the destination once, hands it to the coordinator, and the
 coordinator never looks a tool up again.
 """
+import logging
 import time
 
 import pytest
@@ -41,9 +42,6 @@ gcode:
 variable_load_mm: 100
 gcode:
     RESPOND MSG="purge"
-[gcode_macro _OPENACE_ZRU_ASSIST_PULL]
-gcode: RESPOND MSG="assisted pull"
-
 [gcode_macro _OPENACE_ZRU_EXTRUDE]
 gcode:
     RESPOND MSG="extrude"
@@ -364,7 +362,7 @@ def _stall_the_feed(r):
     device._start_move = start
 
 
-def test_cancel_print_during_a_selection_aborts_it_through_the_real_command(rig):
+def test_cancel_print_during_a_selection_aborts_it_through_the_real_command(rig, caplog):
     """R3-amended: driven through CANCEL_PRINT, not by calling an internal.
 
     The coordinator waits by pausing the reactor, which is exactly when another command can run on a
@@ -382,13 +380,14 @@ def test_cancel_print_during_a_selection_aborts_it_through_the_real_command(rig)
         return reactor.NEVER
 
     reactor.register_timer(cancel, reactor.monotonic() + 0.2)
-    with pytest.raises(FakeCommandError) as excinfo:
+    with caplog.at_level(logging.INFO), pytest.raises(FakeCommandError) as excinfo:
         r.run("OPENACE_SELECT TOOL=0")
     assert fired, "the cancel never ran inside the selection"
     # The cancel reached the operation, not just the job bookkeeping: the feed ended CANCELLED rather
     # than running to its deadline, which is the difference between stopping a tool change and merely
-    # forgetting about one.
-    assert "(cancelled)" in str(excinfo.value)
+    # forgetting about one. Outside a print the person reads only that it stopped; the log says where.
+    assert str(excinfo.value) == "openace: Stopped. Head 1 was not loaded."
+    assert "(cancelled)" in caplog.text
     assert r.obj.store.loaded.get("h0").state == "unknown"      # never claimed loaded after a cancel
     assert r.obj.job_active is False
 
@@ -500,6 +499,8 @@ def test_accept_is_refused_while_a_job_or_an_operation_is_live(rig):
     assert "in progress" in str(excinfo.value)
     r.obj.operation = None
     r.obj.coordinator._mark_stop_pending("ace0")
+    # a stop the press cannot confirm (the next press tries to first; here it stays unconfirmed)
+    r.obj.coordinator.settle_stops = lambda *units: "unconfirmed"
     with pytest.raises(FakeCommandError) as excinfo:
         r.run("OPENACE_UNIT_ACCEPT UNIT=ace0")
     assert "unresolved stop" in str(excinfo.value)
@@ -515,6 +516,8 @@ def test_recover_reconciles_and_needs_a_destination_to_confirm(rig):
     r.setup_map()
     r.obj.store.loaded.set("h0", HeadLoad.unknown())
     r.obj.coordinator._mark_stop_pending("ace0")
+    # a stop the press cannot confirm (the next press tries to first; here it stays unconfirmed)
+    r.obj.coordinator.settle_stops = lambda *units: "unconfirmed"
     with pytest.raises(FakeCommandError) as excinfo:
         r.run("OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0")        # SLOT missing
     assert "SLOT" in str(excinfo.value)
@@ -562,7 +565,7 @@ def test_an_external_abort_reaches_a_change_that_holds_the_gcode_mutex(rig):
         r.run("OPENACE_SELECT TOOL=0")
     assert fired
     # The change ended where it was when the abort landed, and nothing downstream of it ran.
-    assert "failed at" in str(excinfo.value)
+    assert str(excinfo.value) == "openace: Stopped. Head 1 was not loaded."
     # The flag clears when the aborted operation reaches its terminal state (R37), so that the abort's
     # own stop confirmation -- and any later recovery -- can still wait for evidence.
     assert r.obj.coordinator.operation_manager.abort_reason() == ""
@@ -579,7 +582,7 @@ def test_a_shutdown_mid_change_stops_the_unit_and_requires_recovery(rig):
     r.printer.send_event("klippy:shutdown")
     r.wait(lambda: True, timeout=0.5)
     assert r.obj.coordinator.stop_pending.get("ace0") is True
-    assert "OPENACE_RECOVER" in (r.obj.coordinator.last_error or "")
+    assert "could not confirm them" in (r.obj.coordinator.last_error or "")
     assert r.obj.store.loaded.get("h0").state == "unknown"
 
 
@@ -652,7 +655,7 @@ def test_shutdown_reports_stop_delivery_in_three_states_and_never_calls_it_confi
     assert set(delivery.values()) <= {"written", "failed", "timed out"}
     status = r.obj.get_status(0.0)
     assert status["devices"]["stop_pending"]["ace0"]["reason"].startswith("openACE could not confirm")
-    assert "OPENACE_RECOVER" in status["devices"]["stop_pending"]["ace0"]["reason"]
+    assert "confirms the stop" in status["devices"]["stop_pending"]["ace0"]["reason"]
 
 
 def test_status_says_what_is_wrong_and_what_to_do_about_it(rig):

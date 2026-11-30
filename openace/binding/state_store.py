@@ -11,7 +11,8 @@ from ..model.loaded import FilamentIdentity, LoadedRegistry
 from ..model.maps import DefaultToolMap, MapError
 from ..model.persistence import (FEATURE_LEVEL, PersistenceError, RuntimeState, document_feature_level,
                                  from_document, to_document, unrecognized_document_paths,
-                                 validated_learned_path)
+                                 validated_slot_distance)
+from ..model.loaded import route_key
 from ..model.topology import DEFAULT_UNIT_SLOTS, Topology, TopologyError, Unit
 from ..model.unit_settings import (DEFAULT_FEEDER_HOLD_MM, validated_registrations,
                                   validated_sources)
@@ -36,7 +37,7 @@ class StateStore:
         # Display letter per registered unit, saved with the document and stable once given.
         self.unit_letters = assign_unit_letters({}, topology.units)  # type: Dict[str, str]
         self.unit_identities = {}  # type: Dict[str, Dict[str, Optional[str]]]
-        self.learned_paths = {}  # type: Dict[str, dict]
+        self.slot_distances = {}  # type: Dict[str, dict]
         self.loaded = LoadedRegistry(list(topology.heads))
         self.layout = "head_major"
         self.config_revision = 0
@@ -299,23 +300,21 @@ class StateStore:
                 self.loaded.hold_unknown(head)     # a SAVED unknown was deliberate; keep it that way
             else:
                 warnings.append("dropped loaded record for unknown head %s" % head)
-        self.learned_paths = {}
-        raw_cache = doc.get("learned_paths", {})
-        if not isinstance(raw_cache, dict):
-            warnings.append("dropped malformed learned_paths cache; learned clearance unavailable")
-        else:
-            # `st.learned_paths` is already validated and keyed by head; anything in the raw cache that
-            # did not survive is reported. Slot-keyed pre-release entries are deliberately not migrated.
-            for key, entry in st.learned_paths.items():
-                if self._learned_path_wired(key, entry):
-                    self.learned_paths[key] = dict(entry)
-                else:
-                    warnings.append("dropped learned path %r (head not configured)" % (key,))
-            kept = set(self.learned_paths)
-            for key in raw_cache:
-                head = raw_cache[key].get("head", key) if isinstance(raw_cache[key], dict) else None
-                if head not in kept:
-                    warnings.append("dropped learned path %r (invalid cache or head not configured)" % (key,))
+        self.slot_distances = {}
+        for key, entry in st.slot_distances.items():
+            if self._route_wired(entry, self.topology):
+                self.slot_distances[key] = dict(entry)
+            else:
+                warnings.append("dropped slot distances %s (that slot no longer feeds that head)" % key)
+        # Parked filament is kept for every route that still exists; a record for a route that is gone
+        # names filament nothing can move any more, and is reported.
+        parked = {}
+        for key, entry in st.parked.items():
+            if self._route_wired(entry, self.topology):
+                parked[key] = dict(entry)
+            else:
+                warnings.append("dropped parked record %s (that slot no longer feeds that head)" % key)
+        self.loaded.restore_parked(parked)
         self.loaded.demote_to_persisted()
         self.layout = st.layout
         self.document_status = "ok"
@@ -329,56 +328,58 @@ class StateStore:
     def snapshot(self) -> RuntimeState:
         return RuntimeState(dict(self.topology.wiring), self.default_map.assigned(), dict(self.identities),
                             self.loaded.persistable(), self.layout, dict(self.unit_names),
-                            dict(self.unit_identities), copy.deepcopy(self.learned_paths),
+                            dict(self.unit_identities),
                             copy.deepcopy(self.registrations), copy.deepcopy(self.source_settings),
-                            dict(self.unit_letters))
+                            dict(self.unit_letters), copy.deepcopy(self.slot_distances),
+                            self.loaded.parked_records())
 
-    # ----- learned clearance observations (persist first, then cache-only apply) -----
-    def _learned_path_wired(self, key, entry) -> bool:
-        return entry["head"] == key and key in self.topology.heads
+    # ----- learned slot distances (RB-25; persist first, then cache-only apply) -----
+    @staticmethod
+    def _route_wired(entry, topology) -> bool:
+        return (entry.get("head") in topology.heads
+                and topology.head_for_slot(entry.get("unit"), entry.get("slot")) == entry.get("head"))
 
-    def read_learned_path(self, head, fingerprint):
-        """The head's saved hub clearance when its geometry fingerprint still matches, else None.
-        Keyed by head: every source wired to the head shares its hub (operator, 2026-09-19), and a
-        spool change never touches it (operator, 2026-09-20)."""
-        if self.document_status in ("corrupt", "incompatible"):
-            return None
+    def read_slot_distances(self, destination, fingerprint):
+        """(hub_mm, head_mm) learned for this route when its fingerprint still matches, else (None, None)."""
+        if self.document_status in ("corrupt", "incompatible") or destination.is_direct:
+            return None, None
+        key = route_key(destination.head, destination.unit, destination.slot)
+        if key not in self.slot_distances:
+            return None, None
         try:
-            entry = validated_learned_path(head, self.learned_paths.get(head))
-        except (PersistenceError, ValueError, OverflowError):
-            return None
-        if not self._learned_path_wired(head, entry) or entry["fingerprint"] != fingerprint:
-            return None
-        return entry["clearance_mm"]
+            entry = validated_slot_distance(key, self.slot_distances.get(key))
+        except (PersistenceError, ValueError, OverflowError, TypeError):
+            return None, None
+        if not self._route_wired(entry, self.topology) or entry["fingerprint"] != fingerprint:
+            return None, None
+        return entry["hub_mm"], entry["head_mm"]
 
-    read_learned_path_for_head = read_learned_path
-
-    def learned_path_candidate(self, head, clearance, fingerprint) -> RuntimeState:
+    def slot_distance_candidate(self, destination, fingerprint, hub_mm=None, head_mm=None) -> RuntimeState:
         if self.document_status in ("corrupt", "incompatible"):
-            raise PersistenceError("cannot update learned paths while openace_state is %s" % self.document_status)
-        entry = validated_learned_path(head, {"head": head, "clearance_mm": clearance,
-                                            "fingerprint": fingerprint})
-        if not self._learned_path_wired(head, entry):
-            raise PersistenceError("learned path head %s is not configured" % head)
+            raise PersistenceError("cannot record slot distances while openace_state is %s" % self.document_status)
+        key = route_key(destination.head, destination.unit, destination.slot)
+        entry = validated_slot_distance(key, {"head": destination.head, "unit": destination.unit,
+                                              "slot": destination.slot, "hub_mm": hub_mm,
+                                              "head_mm": head_mm, "fingerprint": fingerprint})
+        if not self._route_wired(entry, self.topology):
+            raise PersistenceError("route %s is not configured" % key)
         candidate = self.snapshot()
-        candidate.learned_paths[head] = entry
-        # Internal transaction guard, intentionally absent from the serialized document. The caller
-        # passes this same candidate after persistence; a config edit must not resurrect an old cache.
-        candidate._learned_base_revision = self.config_revision
+        candidate.slot_distances[key] = entry
+        candidate._distance_base_revision = self.config_revision    # never serialized
         return candidate
 
-    def apply_learned_path(self, candidate: RuntimeState) -> None:
+    def apply_slot_distances(self, candidate: RuntimeState) -> None:
         """Apply only after successful persistence. Does not change configuration revision/state."""
         if (self.document_status in ("corrupt", "incompatible")
-                or getattr(candidate, "_learned_base_revision", None) != self.config_revision):
-            raise PersistenceError("learned path candidate is stale or state is not writable")
+                or getattr(candidate, "_distance_base_revision", None) != self.config_revision):
+            raise PersistenceError("slot distance candidate is stale or state is not writable")
         updated = {}
-        for key, value in candidate.learned_paths.items():
-            entry = validated_learned_path(key, value)
-            if not self._learned_path_wired(key, entry):
-                raise PersistenceError("learned path source/head changed before apply")
+        for key, value in candidate.slot_distances.items():
+            entry = validated_slot_distance(key, value)
+            if not self._route_wired(entry, self.topology):
+                raise PersistenceError("slot distances %s changed before apply" % key)
             updated[key] = entry
-        self.learned_paths = updated
+        self.slot_distances = updated
         self.document_status = "ok"
 
     # ----- observed unit identity (phase 3, R9) -----
@@ -401,13 +402,14 @@ class StateStore:
 
     def candidate_literal(self, topology, default_map, identities, unit_names, layout) -> str:
         topology.rebuild_routes(default_map.assigned().values())
-        # An edit's document keeps the learned clearances of heads that still exist (2026-09-20).
-        kept = {k: copy.deepcopy(v) for k, v in self.learned_paths.items() if k in topology.heads}
+        distances = {k: copy.deepcopy(v) for k, v in self.slot_distances.items() if self._route_wired(v, topology)}
+        parked = {k: v for k, v in self.loaded.parked_records().items() if self._route_wired(v, topology)}
         return repr(to_document(RuntimeState(dict(topology.wiring), default_map.assigned(), dict(identities),
                                              self.loaded.persistable(), layout, dict(unit_names),
-                                             dict(self.unit_identities), kept,
+                                             dict(self.unit_identities),
                                              copy.deepcopy(self.registrations), copy.deepcopy(self.source_settings),
-                                             assign_unit_letters(self.unit_letters, topology.units))))
+                                             assign_unit_letters(self.unit_letters, topology.units),
+                                             distances, parked)))
 
     def apply(self, topology, default_map, identities, unit_names, layout, revision: int) -> None:
         topology.rebuild_routes(default_map.assigned().values())
@@ -418,8 +420,9 @@ class StateStore:
         self.unit_letters = assign_unit_letters(self.unit_letters, topology.units)
         self.layout = layout
         self.config_revision = revision
-        # Operator (2026-09-20): an edit keeps the learned clearances. Geometry changes are caught by
-        # the route fingerprint (wiring, heads, units, paths); identity, map and name edits never
-        # move the hub. Only a head that no longer exists loses its entry.
-        self.learned_paths = {k: v for k, v in self.learned_paths.items() if k in topology.heads}
+        # RB-25: a slot's distances and parked record belong to its route; a route the edit removed
+        # loses them. Fingerprints catch a geometry change on a route that stays.
+        self.slot_distances = {k: v for k, v in self.slot_distances.items() if self._route_wired(v, topology)}
+        self.loaded.restore_parked({k: v for k, v in self.loaded.parked_records().items()
+                                    if self._route_wired(v, topology)})
         self.document_status = "ok"

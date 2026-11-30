@@ -39,25 +39,10 @@
     "operation": "select h0",
     "paused": null,
     "persistence": "ok",
-    "qualification": {
-      "ace_positioning_mm": 0,
-      "attempted": [],
-      "edge_feed_bound_mm": 1200,
-      "extruder_mm": 0,
-      "frozen": {},
-      "head": null,
-      "inlet_after_cleanup": null,
-      "note": "",
-      "open": false,
-      "slot": null,
-      "stage": "none",
-      "trial": null,
-      "unit": null
-    },
     "stop_pending": {
       "ace0": {
         "heads": [],
-        "reason": "openACE could not confirm that ace0 stopped; every head it feeds (none) is unknown until OPENACE_RECOVER says otherwise"
+        "reason": "openACE could not confirm that ace0 stopped; every head it feeds (none) is unknown until the next load or unload confirms the stop"
       }
     }
   },
@@ -298,21 +283,6 @@
     "path_clear_mm": {},
     "pending_temps": {},
     "persistence": "<str>",
-    "qualification": {
-      "ace_positioning_mm": "<int>",
-      "attempted": [],
-      "edge_feed_bound_mm": "<int>",
-      "extruder_mm": "<int>",
-      "frozen": {},
-      "head": null,
-      "inlet_after_cleanup": null,
-      "note": "<str>",
-      "open": "<bool>",
-      "slot": null,
-      "stage": "<str>",
-      "trial": null,
-      "unit": null
-    },
     "recovery": null,
     "session_id": "<int>",
     "software_version": "<str>",

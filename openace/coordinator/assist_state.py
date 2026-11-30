@@ -21,7 +21,6 @@ class AssistOwnerStatus:
     session: int
     state: str
     reason: str
-    qualification: bool
     mode: str
     direction: str
     regulation: str
@@ -31,7 +30,7 @@ class AssistOwnerStatus:
         result = {
             "id": self.owner_id, "head": self.head, "unit": self.unit,
             "slot": self.slot, "session": self.session, "state": self.state,
-            "reason": self.reason, "qualification": self.qualification,
+            "reason": self.reason,
             "mode": self.mode, "direction": self.direction,
             "regulation": self.regulation,
         }
@@ -51,7 +50,6 @@ class AssistOwner(MutableMapping):
     state: str
     reason: str
     destination: Destination
-    qualification: bool = False
     mode: str = "buffer"
     direction: str = "feed"
     regulation: str = "device buffer; no length bound or USB-loss guarantee"
@@ -84,16 +82,16 @@ class AssistOwner(MutableMapping):
 
     def __iter__(self) -> Iterator[str]:
         return iter(("id", "head", "unit", "slot", "session", "state", "reason",
-                     "destination", "qualification", "mode", "direction", "regulation",
+                     "destination", "mode", "direction", "regulation",
                      "edge_stop", "parent"))
 
     def __len__(self):
-        return 14
+        return 13
 
     def status(self) -> AssistOwnerStatus:
         return AssistOwnerStatus(
             self.owner_id, self.head, self.unit, self.slot, self.session, self.state,
-            self.reason, self.qualification, self.mode, self.direction, self.regulation,
+            self.reason, self.mode, self.direction, self.regulation,
             self.edge_stop_issued,
         )
 
@@ -103,7 +101,7 @@ class AssistOwner(MutableMapping):
             owner_id=value["id"], head=value["head"], unit=value["unit"],
             slot=value["slot"], session=value.get("session", 0),
             state=value.get("state", ASSIST_STARTING), reason=value.get("reason", ""),
-            destination=value.get("destination"), qualification=value.get("qualification", False),
+            destination=value.get("destination"),
             mode=value.get("mode", "buffer"), direction=value.get("direction", "feed"),
             regulation=value.get("regulation", "device buffer; no length bound or USB-loss guarantee"),
             edge_stop_issued=value.get("edge_stop", False), abort_scope=value.get("parent"),

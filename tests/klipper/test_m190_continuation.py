@@ -12,7 +12,7 @@ from tests.klipper.test_m109_continuation import setup, lose_driver_during_wait
 from tests.klipper.fake_klippy import FakeGCodeMacro
 from tests.klipper.macro_harness import load_macros
 
-WM = Path(__file__).parent / 'fixtures' / 'wm_resume_contract_20261012.cfg'
+WM = Path(__file__).parent / 'fixtures' / 'wm_resume_20261012.cfg'
 
 def setup_bed(rig, tmp_path):
     r, pr, gcode, native, events = setup(rig, tmp_path)

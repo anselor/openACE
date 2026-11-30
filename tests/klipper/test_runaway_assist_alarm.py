@@ -39,7 +39,7 @@ def alert_lines(r):
 def unconfirmed_assist_off(r):
     c = r.obj.coordinator
     c._confirmed_stop = lambda *a, **k: False                # the unit never confirms the assist off
-    with pytest.raises(FakeCommandError, match='OPENACE_RECOVER'):
+    with pytest.raises(FakeCommandError, match='try again'):
         r.run('OPENACE_ASSIST_OFF HEAD=h0')
     del c._confirmed_stop
     assert c.buffer_owners['h0']['state'] == 'uncertain'
@@ -89,8 +89,7 @@ def test_an_ownerless_driver_stop_obligation_is_a_warning_that_does_not_claim_as
     alert = status['alerts'][0]
     assert alert['severity'] == 'warning' and alert['kind'] == 'stop_unconfirmed'
     assert alert['unit'] == 'ace0' and alert['slot'] == 2
-    assert alert['message'] == ('openACE could not confirm A3 stopped; check it, then run '
-                                'OPENACE_RECOVER')
+    assert alert['message'] == 'openACE could not confirm A3 stopped; check it, then try again'
     assert 'assist' not in alert['message'].lower()
     lines = [m for m in r.printer.lookup_object('gcode').responses if 'could not confirm A3' in m]
     assert lines == ['openace: WARNING: ' + alert['message']]

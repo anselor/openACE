@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
+from .wording import retry_words
 from ..interfaces.types import (SENSOR_MOTION, SENSOR_NONE, Event, EventKind)
 from ..interfaces.types import slot_presence_refusal
 from ..model.lane_data import identity_key
@@ -59,6 +60,39 @@ class RecoveryMixin:
         if not existed:
             self.operation_manager.hold(key, (unit_id,))
 
+    def _retry_words(self) -> str:
+        return retry_words(self)
+
+    def settle_stops(self, *unit_ids) -> str:
+        """Public form of `_settle_stops` for the binding's own guards (unit edits)."""
+        return self._settle_stops(*unit_ids)
+
+    def _settle_stops(self, *unit_ids) -> str:
+        """The next press does the next sensible thing (owner): an unconfirmed stop is confirmed now,
+        as recovery would, before the action is refused for it. Returns the refusal that remains."""
+        refusal = self._unit_stop_refusal(*unit_ids)
+        busy = getattr(self, "has_active_operations", None)
+        if not refusal or (busy is not None and busy()) or self.operation_manager.blocks_submission():
+            return refusal                 # someone else's work owns these stops
+        report = RecoveryReport(True)
+        try:
+            self._recover_obligations(report)
+        except Exception:
+            logging.exception("openace: settling unconfirmed stops failed")
+        for line in report.applied:
+            if line.startswith("cleared the error on "):
+                describe = getattr(self.config, "source_label", None)
+                what = line[len("cleared the error on "):]
+                try:
+                    unit_id, slot = what.split(":")
+                    from ..model.topology import Destination
+                    head = self.topology.head_for_slot(unit_id, int(slot))
+                    what = describe(Destination(head, unit_id, int(slot))) if describe and head else what
+                except Exception:
+                    pass
+                logging.warning("openace: cleared an error on %s before going on", what)
+        return self._unit_stop_refusal(*unit_ids)
+
     def _unit_stop_refusal(self, *unit_ids) -> str:
         """Unify coordinator and driver's obligations BEFORE admitting any action.
 
@@ -77,8 +111,9 @@ class RecoveryMixin:
             if slots or unresolved:
                 self._mark_stop_pending(unit_id, slot=slots[0] if slots else None)
             if self.operation_manager.unit_pending(unit_id):
-                blocked.append("unit %s has an unresolved stop%s; run OPENACE_RECOVER" % (
-                    unit_id, " on slots %s" % (list(slots),) if slots else ""))
+                blocked.append("unit %s has an unresolved stop (it has not confirmed that it stopped%s); "
+                               "check its connection, then %s"
+                               % (unit_id, " on slots %s" % (list(slots),) if slots else "", self._retry_words()))
         return "; ".join(blocked)
 
     def abort_status(self) -> dict:
@@ -240,8 +275,8 @@ class RecoveryMixin:
             # Only waits that can depend on the lost unit end. An operation that neither moved a slot
             # on it nor reserved it carries on (hardware, 2026-11-29: a USB hub reset dropped ACE B
             # for a moment and ACE A's pull-back on another head's swap was cancelled with it). A wait
-            # survives only if some operation owns it and nothing on its operation chain (a trial and
-            # its stages, an operation and its sub-steps) uses the lost unit.
+            # survives only if some operation owns it and nothing on its operation chain (an
+            # operation and its sub-steps) uses the lost unit.
             lost = ev.source
             keep = lambda waiter: self.operation_manager.survives_unit_loss(waiter.operation_id, lost)
             self.scheduler.cancel_unless("unit %s disconnected" % lost, keep)
@@ -250,6 +285,11 @@ class RecoveryMixin:
             ident = snap.slots[ev.data["slot"]].identity
             if ident is not None and ident.source == "rfid":
                 self.identities["%s:%d" % (ev.source, ev.data["slot"])] = ident
+            # RB-25 (owner decision 2026-11-30 point 1): the ACE loaded a spool into the slot, so it is
+            # at a clean rest: any parked record goes, and its next load may correct its head distance.
+            noted = getattr(self, "note_slot_inserted", None)
+            if noted is not None:
+                noted(ev.source, ev.data["slot"])
         elif ev.kind == EventKind.SLOT_REMOVED:
             # Operator (2026-09-20, widened 2026-11-27): an emptied slot keeps its filament details,
             # in a print or out of one. A spool pulled and pushed back is almost always the same spool,
@@ -279,8 +319,7 @@ class RecoveryMixin:
 
     def _recover_obligations(self, report: RecoveryReport) -> None:
         """Steps 1, 1b and 2: pending stops, the motion barrier, and the releases they earn. Split from
-        the head assessment so a qualification trial (`QualifyMixin.recover`) can be closed between
-        the two with its obligations already resolved and its head not yet assessed."""
+        the head assessment."""
         self._unit_stop_refusal(*self.units)
         # 0. clear latched device errors first (live 2026-09-26). A slot the unit REPORTS in error cannot
         # have a stop confirmed -- a stop does not clear an ACE error -- so without this, recovery waits
@@ -336,7 +375,8 @@ class RecoveryMixin:
             unit = self.units[unit_id]
             if not unit.snapshot().connected:
                 report.ok = False
-                report.questions.append("unit %s disconnected; stop unconfirmed — reconnect and rerun OPENACE_RECOVER" % unit_id)
+                report.questions.append("unit %s is disconnected and has not confirmed that it stopped; "
+                                        "reconnect it, then %s" % (unit_id, self._retry_words()))
                 continue
             # Attempt every slot -- do not short-circuit on the first failure, since each slot needs its
             # own stop command issued regardless of whether an earlier slot's stop was confirmed.
@@ -407,15 +447,11 @@ class RecoveryMixin:
         if remaining and report.ok:
             report.ok = False
             report.questions.append(
-                "a new recovery obligation arrived while recovery was running; rerun OPENACE_RECOVER")
+                "something else needed checking while this ran; %s" % self._retry_words())
 
-    def _recover_heads(self, report: RecoveryReport, head: Optional[str], confirm: Optional[Destination],
-                       skip: Iterable[str] = ()) -> None:
-        """Step 3: reconcile heads with fresh evidence only. `skip` names heads that are NOT assessed --
-        the head of an open qualification trial, whose state is `unknown` by rule until the trial
-        resolves (a clear inlet read must not become a verified empty underneath it)."""
+    def _recover_heads(self, report: RecoveryReport, head: Optional[str], confirm: Optional[Destination]) -> None:
+        """Step 3: reconcile heads with fresh evidence only."""
         heads = [head] if head else list(self.topology.heads)
-        heads = [h for h in heads if h not in set(skip)]
         for h in self.settle_direct_heads():
             if h in heads:
                 report.applied.append("%s: hand-fed head, sensor reads filament -> loaded" % h)

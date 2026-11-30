@@ -60,6 +60,10 @@ class OpenACEConfig:
     hub_spring_mm: int = D.HUB_SPRING_MM            # the hub merger's spring travel a retreating filament must clear
     preclear_mm: int = D.PRECLEAR_MM              # unknown-position recovery: each source's identifying withdrawal (> hub_spring_mm)
     retract_mm: int = D.RETRACT_MM              # the normal full rollback of a departing filament
+    hub_margin_mm: int = D.HUB_MARGIN_MM        # RB-25: back-off from a hub stall / stop short of the hub
+    hub_backoff_step_mm: int = D.HUB_BACKOFF_STEP_MM  # RB-25: occupant step when the incoming one is still blocked
+    withdraw_step_mm: int = D.WITHDRAW_STEP_MM  # RB-25: longest single reverse command of a measured withdrawal
+    rest_withdraw_fraction: float = D.REST_WITHDRAW_FRACTION  # RB-25: share of a to-rest withdrawal commanded
     runout_purge_mm: int = 100                  # extruded at the purge position after a spool runs out, to clear the tail
     assisted_reverse_step_mm: int = D.ASSISTED_REVERSE_STEP_MM # one extruder reverse step with rollback assist (bounded by the target's retract contract)
     fast_load_speed: int = D.FAST_LOAD_SPEED         # mm/s for the first leg of a load over a remembered route (0 = off)
@@ -74,11 +78,6 @@ class OpenACEConfig:
     unload_prep_macro: Optional[str] = None
     purge_macro: Optional[str] = None
     wipe_macro: Optional[str] = None
-    # Another component that takes over power-loss recovery on this printer (for example a screen
-    # package's own "continue a saved print" flow): the gcode_macro whose `active` variable is not
-    # False while that recovery runs. While it does, openACE does not split the printer's resume
-    # into its own staged continuation. None = no such component.
-    external_recovery_macro: Optional[str] = None
     # Mount evidence: the object whose `Raw` says a tool is gripped and the
     # inclusive band accepted. None = unset, the target's default applies.
     mount_hall: Optional[str] = None
@@ -94,8 +93,7 @@ class HeadConfig:
     dock_sensor: Optional[str] = None      # ZR-Ultra `docked<n>`: selection evidence (R3)
     # Capture: inlet switch to gear nip plus margin, operator-measured, whole
     # millimetres; 0 = unset, and a sensor-guided load on this head is refused by name. The step is the
-    # largest COMMANDED relative displacement between the ACE and the extruder, 1..10, and is usable
-    # only once `capture:<head>:<step>` in `verified_actions` records its supervised qualification.
+    # largest COMMANDED relative displacement between the ACE and the extruder, 1..10.
     capture_mm: int = 0
     capture_step_mm: int = CAPTURE_STEP_DEFAULT_MM
     # Separation batch C: the physical extruder index the printer target names this head by; None =
@@ -244,14 +242,19 @@ def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: 
         unload_prep_macro=_optional_name("openace", "unload_prep_macro", main.get("unload_prep_macro")),
         purge_macro=_optional_name("openace", "purge_macro", main.get("purge_macro")),
         wipe_macro=_optional_name("openace", "wipe_macro", main.get("wipe_macro")),
-        external_recovery_macro=_optional_name("openace", "external_recovery_macro",
-                                               main.get("external_recovery_macro")),
         mount_hall=_optional_name("openace", "mount_hall", main.get("mount_hall")),
         mount_hall_band=(None if main.get("mount_hall_band") is None
                          else _band("openace", "mount_hall_band", main.get("mount_hall_band"))),
         hub_spring_mm=_whole_mm("openace", "hub_spring_mm", main.get("hub_spring_mm", D.HUB_SPRING_MM), 0, 200),
         preclear_mm=_whole_mm("openace", "preclear_mm", main.get("preclear_mm", D.PRECLEAR_MM), 10, 500),
         retract_mm=_whole_mm("openace", "retract_mm", main.get("retract_mm", D.RETRACT_MM), 50, 3000),
+        hub_margin_mm=_whole_mm("openace", "hub_margin_mm", main.get("hub_margin_mm", D.HUB_MARGIN_MM), 20, 300),
+        hub_backoff_step_mm=_whole_mm("openace", "hub_backoff_step_mm",
+                                      main.get("hub_backoff_step_mm", D.HUB_BACKOFF_STEP_MM), 5, 100),
+        withdraw_step_mm=_whole_mm("openace", "withdraw_step_mm",
+                                   main.get("withdraw_step_mm", D.WITHDRAW_STEP_MM), 50, 300),
+        rest_withdraw_fraction=_fraction("openace", "rest_withdraw_fraction",
+                                         main.get("rest_withdraw_fraction", D.REST_WITHDRAW_FRACTION), 0.8, 1.0),
         runout_purge_mm=_whole_mm("openace", "runout_purge_mm", main.get("runout_purge_mm", 100), 0, 300),
         assisted_reverse_step_mm=_whole_mm("openace", "assisted_reverse_step_mm",
                                            main.get("assisted_reverse_step_mm", D.ASSISTED_REVERSE_STEP_MM), 1, MAX_TARGET_RETRACT_MM),

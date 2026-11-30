@@ -184,3 +184,19 @@ def test_a_swap_that_failed_because_the_unit_dropped_says_the_unit_is_disconnect
     assert back["resume"] is True
     # a unit removed while paused is nothing to wait for
     assert scene(ui_rig, job_active=True, paused=paused, connected={})["attention"]["resume"] is True
+
+
+def test_a_slot_waiting_at_the_hub_says_so(ui_rig):
+    """RB-25 (owner decision 2026-11-30 point 4): openACE remembers whether each slot is at the hub or
+    at home; the screen shows "Waiting at hub" for `position` "hub"."""
+    loaded = ui_rig["store"].loaded
+    loaded.set("h1", HeadLoad.loaded(T, TEAL, Evidence.BOTH))
+    loaded.set_parked(G, 1150.0, exact=True)                  # Green pulled back to just behind the hub
+    doc = check("openace_ui.slot_at_hub.json", scene(ui_rig), 17)
+    slots = {s["label"]: s["position"] for s in doc["units"][0]["slots"]}
+    assert slots == {"A1": "hub", "A2": "rest", "A3": "rest", "A4": "rest"}
+    assert "slot_position" in doc["features"]
+    loaded.set_parked(G, None)
+    assert {s["label"]: s["position"] for s in scene(ui_rig)["units"][0]["slots"]}["A1"] == "unknown"
+    loaded.clear_parked(G)
+    assert all(s["position"] == "rest" for s in scene(ui_rig)["units"][0]["slots"])

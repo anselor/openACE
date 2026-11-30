@@ -96,8 +96,6 @@ class Operation:
         return self._manager.abort_reason(self.op_id)
     def finish(self, decision, after_release=None) -> str:
         return self._manager.finish(self.op_id, decision, after_release=after_release)
-    def finish_supervised(self, reason: str = "") -> str:
-        return self._manager.finish_supervised(self.op_id, reason)
     def run(self, body, on_exception: Callable[[Exception], object]):
         """Run a workflow body and guarantee one terminal decision if it raises."""
         try:
@@ -152,21 +150,6 @@ class OperationManager:
             record.reservation_keys.update(self.reservations.held_by(owner))
         return Operation(self, op_id)
 
-    def open_trial(self, op_id: str, head: str, kind: str,
-                   keys: Iterable[str]) -> Optional[Operation]:
-        # The trial owns a long-lived lease, not an in-flight workflow. Child stages carry the head
-        # while they execute; keeping it off the trial preserves the distinction in active status.
-        return self.open(op_id, None, kind, keys)
-
-    def open_stage(self, op_id: str, head: str, kind: str, trial_op: str,
-                   guard: Optional[Callable[[], str]] = None) -> Operation:
-        if self.records.get(trial_op) is None:
-            raise RuntimeError("trial operation %s is not active" % trial_op)
-        operation = self.open(op_id, head, kind, guard=guard, lease_owner_id=trial_op)
-        if operation is None:
-            raise AssertionError("a child stage does not acquire an independent lease")
-        return operation
-
     def ensure(self, op_id: str, head: Optional[str] = None,
                kind: Optional[str] = None) -> Operation:
         self.records.ensure(op_id, head, kind)
@@ -191,6 +174,15 @@ class OperationManager:
     def hold_motion(self, op_id: str, sub: str, reason: str) -> None:
         self.records.ensure(op_id).motion_hold = MotionHold(sub, reason)
 
+    def hold_extruder(self, op_id: str, sub: str, reason: str) -> None:
+        """Hold `printer:motion` for an extruder move that ended without ACTION_DONE: keyed by the live
+        operation `op_id` with the move as the outstanding submission, the shape `_note_motion_event`
+        and recovery already understand -- a late ACTION_DONE for that very submission clears it,
+        recovery's barrier re-run clears it, nothing else does. Never overwrites a hold the adapter's
+        own motion-unknown report already raised, and does nothing for an operation that has ended."""
+        if self.records.get(op_id) is not None and not self.motion_holds(op_id):
+            self.hold_motion(op_id, sub, reason)
+
     def add_unresolved(self, op_id: str, unit_id: str) -> None:
         record = self.records.ensure(op_id)
         record.unresolved_units.add(unit_id)
@@ -206,13 +198,12 @@ class OperationManager:
         """Workflow scopes reached by an external abort; persistent assist owners follow their
         creating workflow/head through BufferAssistMixin and are not independent abort roots."""
         return {record.op_id for record in self.records.values()
-                if record.kind != "assist" and not record.kind.endswith("-trial")
+                if record.kind != "assist"
                 and (record.head is not None or record.slots)}
 
     def has_workflows(self, excluding_scope: Optional[str] = None) -> bool:
         return any(not (record.state == OP_HELD and record.head is None)
                    and record.kind != "assist"
-                   and not record.kind.endswith("-trial")
                    and (record.head is not None or record.slots)
                    and not (excluding_scope is not None and
                             (record.op_id == excluding_scope
@@ -320,10 +311,6 @@ class OperationManager:
         return {record.op_id: set(record.unresolved_units) for record in self.records.values()
                 if record.unresolved_units}
 
-    def heads_status(self):
-        return {record.op_id: record.head for record in self.records.values()
-                if record.head is not None}
-
     def assist_tokens_status(self):
         return {token: record.op_id for record in self.records.values()
                 for token in record.assist_tokens}
@@ -331,14 +318,6 @@ class OperationManager:
     def submissions_status(self):
         return {sub.submission_id: (record.op_id, sub.session, sub.index)
                 for record in self.records.values() for sub in record.submissions.values()}
-
-    def motion_submission_status(self):
-        return {record.op_id: record.motion_hold.submission_id
-                for record in self.records.values() if record.motion_hold is not None}
-
-    def stopped_submissions(self):
-        return {sub.submission_id for record in self.records.values()
-                for sub in record.submissions.values() if sub.stopped}
 
     def quieted_status(self):
         return {record.op_id: record.quieted_head for record in self.records.values()
@@ -362,8 +341,7 @@ class OperationManager:
 
     def survives_unit_loss(self, operation_id: str, unit_id: str) -> bool:
         """A wait owned by `operation_id` survives `unit_id` dropping its link only if some operation
-        owns it and nothing on its operation chain (a trial and its stages, an operation and its
-        sub-steps) has moved a slot on the unit or reserved it."""
+        owns it and nothing on its operation chain (an operation and its sub-steps) has moved a slot on the unit or reserved it."""
         def uses(record):
             return (any(unit == unit_id for unit, _slot in record.slots)
                     or any(key == "unit:%s" % unit_id or key.startswith("unit:%s:" % unit_id)
@@ -660,33 +638,6 @@ class OperationManager:
             self.records.remove(op_id)
         reason = getattr(decision, "reason", "") or getattr(decision, "note", "")
         return reason + (("; " + restore_note) if restore_note else "")
-
-    def finish_supervised(self, op_id: str, reason: str = "") -> str:
-        """End one supervised stage while retaining its trial's lease.
-
-        Evidence obligations keep the stage for recovery.  A clean stage is removed; neither path
-        releases the parent trial lease.
-        """
-        record = self.records.get(op_id)
-        if record is None:
-            return reason
-        if record.unresolved_units or record.motion_hold is not None:
-            motion = record.motion_hold.reason if record.motion_hold is not None else ""
-            return self.finish(op_id, HoldForOperator(reason, tuple(record.unresolved_units), motion))
-        owner = record.lease_owner_id
-        if owner is not None and owner != op_id:
-            parent = self.records.get(owner)
-            if parent is not None:
-                # Correlated completion evidence outlives the active stage. Recovery and late printer
-                # events still need it while the supervised trial keeps its lease.
-                archived_latest = -1
-                for submission in sorted(record.submissions.values(), key=lambda item: item.index):
-                    submission.index = parent.next_submission_index
-                    parent.next_submission_index += 1
-                    parent.submissions[submission.submission_id] = submission
-                    archived_latest = submission.index
-                parent.latest_motion_index = max(parent.latest_motion_index, archived_latest)
-        return self.finish(op_id, Commit(reason))
 
     def resolve(self, op_id: str, note: str = "", after_release=None) -> str:
         """Resolve either a live operation or a previously held operation.

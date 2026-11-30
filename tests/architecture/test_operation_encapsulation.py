@@ -4,8 +4,8 @@ from .ast_helpers import ROOT, parse
 
 
 WORKFLOWS = tuple(ROOT / "openace" / "coordinator" / name for name in (
-    "adaptive.py", "adaptive_flow.py", "assist.py", "edge_feed.py", "measure.py",
-    "qualify.py", "recovery.py", "select.py", "unload.py", "unload_only.py"))
+    "adaptive.py", "adaptive_flow.py", "assist.py", "edge_feed.py",
+    "recovery.py", "select.py", "unload.py", "unload_only.py"))
 
 
 def _violations(path, source=None):

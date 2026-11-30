@@ -1,6 +1,6 @@
 """Adaptive clearance requires actual attributed reverse observations, never MOTION_DONE alone."""
 import pytest
-from tests.coordinator.test_measure_path import observed_unit
+from tests.coordinator.rig_helpers import observed_unit
 
 
 def recipe(rig, distance=0):

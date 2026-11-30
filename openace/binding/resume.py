@@ -12,7 +12,6 @@ from typing import Any, Dict, List, Optional
 
 from openace.model.maps import resolve
 from openace.interfaces.faults import OpenACEFault, ROUTING_UNKNOWN, INTERNAL_ERROR, RETRY_AFTER_RECOVERY
-from openace.binding.continuation import ContinuationJournal
 
 
 @dataclass
@@ -60,7 +59,6 @@ class PauseRecord:
     internal_error_id: Optional[str] = None
     internal_retry_used: bool = False
     internal_resolved: bool = False
-    continuation: Optional[ContinuationJournal] = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +87,11 @@ class ResumeTransaction:
         self.fault_receipts = weakref.WeakKeyDictionary()
         self._command_scope_owner = object()
         self._requesting = False
+
+    def _raw(self, gcmd, text):
+        """A console error as a person reads it: unit and head ids become their labels."""
+        words = getattr(self.host, "_resume_words", None)
+        gcmd.respond_raw(words(text) if words is not None else text)
 
     def checkpoint_command(self, gcmd):
         """Consume a retained filament fault at a synchronous command boundary."""
@@ -188,57 +191,6 @@ class ResumeTransaction:
         self.pending = None
         self.standalone_pause = None
 
-    def repair_revision(self, record):
-        """Bind a target-approved disposition to this job, fault and current source evidence."""
-        host = self.host
-        d = resolve(record.required_tool, host._job_map, host.store.default_map)
-        identity = (host.store.identities.get(d.head if d.is_direct else "%s:%d" % (d.unit, d.slot))
-                    if d is not None else None)
-        load = host.store.loaded.get(d.head) if d is not None else None
-        runtime = host.units.get(d.unit) if d is not None and not d.is_direct else None
-        snap = runtime.driver.snapshot() if runtime is not None and runtime.driver is not None else None
-        return (record.generation, id(record), host._fault_sequence, host.store.config_revision,
-                record.required_tool, repr(identity), repr(load.destination) if load is not None else None,
-                repr(load.identity) if load is not None else None, load.state if load is not None else None,
-                snap.session if snap is not None else None,
-                snap.device.key if snap is not None and snap.device is not None else None)
-
-    def confirm_repair(self, gcmd):
-        """Explicit manual disposition, scoped to a recovered paused job and its evidence."""
-        host, record = self.host, self.pending
-        if gcmd.get('CONFIRM', None) != '1':
-            raise gcmd.error('openace: continuation repair requires literal CONFIRM=1')
-        if (record is None or record.continuation is None or self.running
-                or not host.job_active or not host._resume_is_paused()
-                or record.generation != host._job_generation
-                or record.job_identity != host._job_identity()
-                or host.operation is not None or host._pending_fault is not None
-                or host.printer.is_shutdown()):
-            raise gcmd.error('openace: repair requires the current recovered paused continuation')
-        stage_name = gcmd.get('STAGE')
-        stage = next((s for s in record.continuation.plan.stages if s.name == stage_name), None)
-        if stage is None or not stage.repairable:
-            raise gcmd.error('openace: this continuation has no repairable stage ' + stage_name)
-        revision = self.repair_revision(record)
-        destination = resolve(record.required_tool, host._job_map, host.store.default_map)
-        if destination is None or host.coordinator is None:
-            raise gcmd.error('openace: the required tool has no usable destination')
-        problems = host.coordinator.resume_destination_problems(destination, require_assist=False)
-        if problems:
-            raise gcmd.error('openace: repair is blocked: ' + '; '.join(problems))
-        result = host.printer_actions.verify_resume_repair(
-            stage, destination.head, record.print_intent, record.resume_states)
-        if (self.pending is not record or self.running or host._pending_fault is not None
-                or revision != self.repair_revision(record) or not host._resume_is_paused()):
-            raise gcmd.error('openace: repair evidence changed; confirmation was not accepted')
-        if not result.ok:
-            raise gcmd.error('openace: ' + result.reason)
-        accepted = record.continuation.confirm_repair(stage_name, revision, result.evidence)
-        if not accepted.ok:
-            raise gcmd.error('openace: ' + accepted.reason)
-        gcmd.respond_info('openace: %s remainder accepted as manually repaired; motion remains unknown. '
-                          'RESUME will skip that remainder.' % stage_name)
-
     def pause_dispatch_current(self):
         """Authorize only the original PAUSE dispatch, or unwind its stale body.
 
@@ -261,7 +213,7 @@ class ResumeTransaction:
     def native_release_allowed(self, gcmd):
         """Only the verified handoff may release an active job's native reader.
 
-        A configured rename alias is not a second continuation protocol. During
+        A configured rename alias is not a second release protocol. During
         a handoff, scope loss must unwind the OLD macro without touching a new
         job; returning a refusal would let that macro's physical tail continue.
         """
@@ -272,12 +224,6 @@ class ResumeTransaction:
                        and not host.printer.is_shutdown() and record.generation == host._job_generation
                        and record.job_identity == host._job_identity())
             if current:
-                if record.continuation is not None and not record.continuation.release_authorized():
-                    fault = OpenACEFault(ROUTING_UNKNOWN,
-                        'native reader release requires this attempt\'s completed return and terminal release stage')
-                    exc = host.ResumeInterrupted(fault.describe())
-                    exc.fault, exc.attempt = fault, record
-                    raise exc
                 host._checkpoint(gcmd)
                 if host._fault_sequence == record.fault_sequence:
                     return True
@@ -297,7 +243,7 @@ class ResumeTransaction:
                     "native reader release requires the verified RESUME transaction",
                     recovery="Run RESUME after correcting the retained fault"))
             else:
-                gcmd.respond_raw("!! openace: %s cannot bypass recovery and replay; use RESUME" %
+                self._raw(gcmd, "!! openace: %s cannot bypass recovery and replay; use RESUME" %
                                  gcmd.get_command())
             return False
         return True
@@ -475,9 +421,10 @@ class ResumeTransaction:
         if record.resume_state_error is not None:
             status["resume_state_error"] = record.resume_state_error
         if record.handoff_interrupted:
-            status["handoff"] = (record.continuation.status() if record.continuation is not None else
-                                  {"completed": False, "restartable": False,
-                                   "reason": "vendor continuation has no declared partial-restart contract"})
+            # The printer's resume is run again as a whole on the next RESUME (it restores the saved
+            # state and does nothing when not paused); the cost is a second priming blob.
+            status["handoff"] = {"completed": False, "restartable": True,
+                                 "reason": "the printer's resume was interrupted; the next RESUME runs it again"}
         if record.handoff_cleanup_error is not None:
             status["handoff_cleanup_error"] = record.handoff_cleanup_error
         if record.internal_error_id is not None:
@@ -543,7 +490,8 @@ class ResumeTransaction:
                     secondary.append(evidence_error)
                     logging.exception("openace: recording RESUME cleanup failure failed")
                 try:
-                    gcmd.respond_raw("!! openace: %s; the print stays paused; run OPENACE_RECOVER" % message)
+                    self._raw(gcmd, "!! openace: the feed assist could not be stopped after the resume did not "
+                                    "go through (%s). The print stays paused. Press Resume to try again." % message)
                 except Exception as reporting_error:
                     secondary.append(reporting_error)
                     logging.exception("openace: reporting RESUME cleanup failure failed")
@@ -627,19 +575,8 @@ class ResumeTransaction:
                     and host._fault_sequence == attempt.fault_sequence)
 
         try:
-            destination = resolve(attempt.required_tool, host._job_map, host.store.default_map)
-            plan_query = getattr(host.printer_actions, "resume_continuation_plan", None)
-            plan = (plan_query(gcmd.get_command_parameters(), destination.head)
-                    if attempt.continuation is not None and plan_query is not None
-                    and destination is not None else None)
-            if not same_attempt():
-                return
-            if attempt.continuation is not None and (plan is None or not attempt.continuation.matches(plan)):
-                gcmd.respond_raw("!! openace: the qualified RESUME contract or action inputs changed; "
-                                 "the print stays paused; restore its original continuation contract")
-                return
             # Refusal audit 2026-11-28 (rule: nothing may kill a print). An interrupted vendor RESUME
-            # with no staged plan used to refuse every later RESUME with "restart the job": one
+            # used to refuse every later RESUME with "restart the job": one
             # failed handoff of any kind ended the print. The printer's RESUME is restartable (it
             # restores the saved state and does nothing when not paused), so it is simply run again;
             # the worst case is a second priming blob.
@@ -649,12 +586,12 @@ class ResumeTransaction:
             if not host._prepare_resume(gcmd):
                 return
             if not unchanged():
-                gcmd.respond_raw("!! openace: the job or fault changed during recovery; the print stays paused")
+                self._raw(gcmd, "!! openace: the job or fault changed during recovery; the print stays paused")
                 return
             if not host._resume_validate_tool(gcmd):
                 return
             if not unchanged():
-                gcmd.respond_raw("!! openace: the job or fault changed during final tool validation; the print stays paused")
+                self._raw(gcmd, "!! openace: the job or fault changed during final tool validation; the print stays paused")
                 return
             attempt.internal_resolved = True
             self.acknowledge(attempt.fault_sequence)
@@ -662,45 +599,13 @@ class ResumeTransaction:
             if not host._resume_prepare_handoff(gcmd):
                 return
             if not unchanged():
-                gcmd.respond_raw("!! openace: the job or fault changed during handoff preparation; the print stays paused")
+                self._raw(gcmd, "!! openace: the job or fault changed during handoff preparation; the print stays paused")
                 return
-            # Startup replay can establish the required tool during preparation. Qualify the
-            # actual destination only now, and requalify retained receipts after every yielding
-            # preparation port. Never attach a new cursor to an old opaque interruption.
-            destination = resolve(attempt.required_tool, host._job_map, host.store.default_map)
-            plan = (plan_query(gcmd.get_command_parameters(), destination.head)
-                    if plan_query is not None and destination is not None else None)
-            if not unchanged():
-                gcmd.respond_raw("!! openace: the job or fault changed during continuation qualification; the print stays paused")
-                return
-            if attempt.continuation is not None and (plan is None or not attempt.continuation.matches(plan)):
-                gcmd.respond_raw("!! openace: the qualified RESUME contract or action inputs changed; "
-                                 "the print stays paused; restore its original continuation contract")
-                return
-            if plan is not None and attempt.continuation is None:
-                attempt.continuation = ContinuationJournal(plan)
             try:
                 attempt.handoff_interrupted = True
                 self.handoff_boundary = attempt
                 self._stage("printer")
-                if attempt.continuation is None:
-                    vendor(gcmd)
-                else:
-                    def ready():
-                        if not unchanged() or not host._resume_validate_tool(gcmd) or not unchanged():
-                            return False
-                        current_plan = plan_query(gcmd.get_command_parameters(), destination.head)
-                        return unchanged() and attempt.continuation.matches(current_plan)
-                    result = attempt.continuation.run(
-                        lambda stage: host.printer_actions.run_resume_stage(
-                            stage, gcmd, destination.head, attempt.print_intent, attempt.resume_states),
-                        same_attempt, ready, revision_key=lambda: self.repair_revision(attempt))
-                    if not same_attempt():
-                        return
-                    if not result.ok:
-                        host._resume_hold_handoff(gcmd, result.reason)
-                        gcmd.respond_raw("!! openace: RESUME continuation is held: %s" % result.reason)
-                        return
+                vendor(gcmd)
                 # Native RESTORE queues its return MOVE. The command mutex keeps the reader from
                 # dispatching the next line until this barrier returns; macro return alone proves
                 # neither arrival nor a safe handoff. Keep the pause record through this yield.
@@ -710,7 +615,7 @@ class ResumeTransaction:
                         return  # the barrier yielded; never contain another job's pause
                     if not settled:
                         host._resume_hold_handoff(gcmd, "RESUME return motion unconfirmed: " + reason)
-                        gcmd.respond_raw("!! openace: RESUME return motion is unconfirmed; the print stays paused: "
+                        self._raw(gcmd, "!! openace: RESUME return motion is unconfirmed; the print stays paused: "
                                          + reason)
                         return
             except Exception as exc:
@@ -734,12 +639,12 @@ class ResumeTransaction:
                         if host.printer.is_shutdown() or isinstance(cleanup_error, host.printer.command_error):
                             raise cleanup_error from exc
                 if owned and not host.printer.is_shutdown():
-                    gcmd.respond_raw("!! openace: RESUME interrupted: %s; the print stays paused" % exc.fault.describe())
+                    self._raw(gcmd, "!! openace: RESUME interrupted: %s; the print stays paused" % exc.fault.describe())
                     return
                 # Unclassified Klipper command errors are not declared recoverable by message.
                 if host.printer.is_shutdown() or isinstance(exc, host.printer.command_error):
                     raise
-                gcmd.respond_raw("!! openace: vendor RESUME failed; the print stays paused: %s" % exc)
+                self._raw(gcmd, "!! openace: vendor RESUME failed; the print stays paused: %s" % exc)
                 return
             finally:
                 self.handoff_boundary = None
@@ -748,7 +653,7 @@ class ResumeTransaction:
             if not unchanged():
                 # Vendor RESUME can yield too. The latch's native suspension is retained; no
                 # unconditional final clear is permitted after this yield.
-                gcmd.respond_raw("!! openace: the job or fault changed during RESUME; continuation was not accepted")
+                self._raw(gcmd, "!! openace: the job or fault changed during RESUME; continuation was not accepted")
                 host._resume_hold_handoff(gcmd, "a new fault arrived during the vendor handoff")
                 return
             valid = host._resume_validate_tool(gcmd)
@@ -758,7 +663,7 @@ class ResumeTransaction:
                 host._resume_hold_handoff(gcmd, "required-tool evidence or fault changed during the vendor handoff")
                 return
             if host._resume_is_paused():
-                gcmd.respond_raw("!! openace: the vendor RESUME did not continue the print; the pause is retained")
+                self._raw(gcmd, "!! openace: the vendor RESUME did not continue the print; the pause is retained")
                 host._resume_hold_handoff(gcmd, "the vendor handoff returned without continuing the print")
                 return
             if (host.error_scope == "filament" and host.error_revision == attempt.error_revision

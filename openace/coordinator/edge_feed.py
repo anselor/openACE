@@ -307,8 +307,8 @@ def edge_feed(executor, operation, destination, unit, plan, ports,
                                      ([device_chunk] * (bound // device_chunk)
                                       + ([bound % device_chunk] if bound % device_chunk else [])))
             elif on_attempt is not None:
-                # Supervised qualification stages own explicit commanded budgets and debit
-                # callbacks. Do not silently add catch-up motion to those stage contracts.
+                # A caller that accounts each attempt owns explicit commanded budgets. Do not
+                # silently add catch-up motion to that contract.
                 step = min(50, int(device_chunk)) if device_chunk else 50
                 lengths = [part for bound in envelopes for part in
                            ([step] * (bound // step) + ([bound % step] if bound % step else []))]

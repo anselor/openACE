@@ -26,12 +26,6 @@ def assist_required_while_loading(unit) -> bool:
     return bool(unit.capabilities().assist.required_while_loading)
 
 
-def default_speed(unit):
-    """The unit's default move speed in mm/s, or None when it takes no per-move speed."""
-    speeds = unit.capabilities().speeds
-    return speeds.default_mm_s if speeds is not None else None
-
-
 def accepts_speed(unit) -> bool:
     return unit.capabilities().speeds is not None
 

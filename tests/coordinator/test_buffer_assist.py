@@ -19,13 +19,6 @@ def load(r):
     return result
 
 
-def paired(r):
-    c = r['coord']
-    assert c.qualify('begin', unit='ace0', slot=0).ok
-    assert c.qualify('advance', trial=1, mm=5).ok
-    assert c.qualify('pair', trial=1, mm=5).ok
-
-
 def test_ack_precedes_finish_and_owner_survives_time_and_selection(buffer):
     r = buffer
     original = r['printer'].finish_load
@@ -118,56 +111,10 @@ def test_disconnect_keeps_a_historical_load_until_recovery_without_auto_restart(
     assert starts == len([x for x in r['unit'].calls if x[0] == 'assist_on'])
 
 
-def test_assist_trial_needs_no_production_token_and_never_capture_cleanup(buffer):
-    r = buffer
-    paired(r)
-    assert r['coord'].qualify('assist_begin', trial=1).ok
-    r['clock'].advance(60)
-    assert r['coord'].qualify('assist_pull', trial=1, mm=100).ok
-    t = r['coord'].current_trial()
-    assert t.assist_pull_mm == 100 and t.extruder_mm == 5
-    assert r['coord'].qualify('assist_end', trial=1).ok
-    assert not r['coord'].qualify('cleanup', trial=1, confirm=True).ok
-    assert r['loaded'].get('h0').state == 'unknown'
-    assert r['coord'].qualify('abort', trial=1).ok
-    r['coord'].recover()
-    assert r['coord'].current_trial() is None
 
 
-def test_clear_unknown_present_uses_exact_retract_and_requires_assessment(buffer):
-    r = buffer
-    r['printer']._active = 'h0'
-    r['printer'].set_sensor('h0', True)
-    r['printer'].set_temp('h0', 210, 'heat')
-    r['clock'].advance(5)
-    r['loaded'].mark_unknown('h0')
-    c = r['coord']
-    assert not c.qualify('clear', unit='ace0', slot=0, mm=40).ok
-    result = c.qualify('clear', unit='ace0', slot=0, mm=40, confirm=True)
-    assert result.ok, result
-    assert c.current_trial().state == 'cleaned'
-    assert r['loaded'].get('h0').state == 'unknown'
-    attempts = c.current_trial().attempted
-    assert [(a['motor'], a['mm'], a['kind']) for a in attempts] == [('ext', 40, 'retract'), ('ace', 900, 'retract')]
-    r['printer'].set_sensor('h0', False)
-    assert c.qualify('resolve', trial=1, confirm=True, result='clear').ok
-    assert r['loaded'].get('h0').evidence == Evidence.USER_CONFIRMED
 
 
-@pytest.mark.parametrize('problem', ['cold', 'park', 'mount', 'barrier'])
-def test_clear_bad_prerequisite_never_retracts(buffer, problem):
-    r = buffer
-    r['printer']._active = 'h0'
-    r['printer'].set_sensor('h0', True)
-    r['loaded'].mark_unknown('h0')
-    if problem != 'cold':
-        r['printer'].set_temp('h0', 210, 'heat'); r['clock'].advance(5)
-    if problem == 'park': r['printer'].at_park_result = (False, 'not parked')
-    if problem == 'mount': r['printer'].mounted_override['h0'] = False
-    if problem == 'barrier': r['printer'].settle_motion = lambda: (False, 'moving')
-    r['printer'].retract = lambda *a: pytest.fail('retracted with invalid prerequisite')
-    assert not r['coord'].qualify('clear', unit='ace0', slot=0, mm=40, confirm=True).ok
-    assert r['coord'].current_trial().state == 'stopped'
 
 
 def test_a_disconnected_unit_or_empty_slot_refuses_before_any_printer_motion(buffer):
@@ -182,25 +129,8 @@ def test_a_disconnected_unit_or_empty_slot_refuses_before_any_printer_motion(buf
     assert 'no filament' in r['coord'].select_tool(0).reason
     assert r['printer'].calls == []
     r['unit'].declare(assist=AssistCaps(required_while_loading=True))
-def test_assist_pull_rejection_drops_account_but_failure_holds_motion(buffer):
-    r = buffer; c = r['coord']
-    paired(r)
-    assert c.qualify('assist_begin', trial=1).ok
-    r['printer'].assist_pull = lambda h, mm, op: OpResult(False, op, 'unregistered')
-    assert not c.qualify('assist_pull', trial=1, mm=100).ok
-    assert c.current_trial().assist_pull_mm == 0
-    assert not c.operation_manager.motion_hold_reasons()
 
 
-def test_assist_pull_timeout_holds_printer_and_counts_attempt(buffer):
-    r = buffer; c = r['coord']
-    paired(r)
-    assert c.qualify('assist_begin', trial=1).ok
-    r['printer'].assist_pull = lambda h, mm, op: OpResult(True, op)
-    assert not c.qualify('assist_pull', trial=1, mm=100).ok
-    assert c.current_trial().assist_pull_mm == 100
-    assert c.operation_manager.motion_hold_reasons() and c.operation_manager.reservations.holder('printer:motion')
-    assert not c.buffer_owners
 
 
 def test_fault_during_finish_never_records_a_loaded_head(buffer):
@@ -225,28 +155,8 @@ def test_stale_start_fault_does_not_demote_a_new_owner(buffer):
     assert r['loaded'].get('h0').state == 'loaded'
 
 
-def test_clear_rejects_wrong_state_and_unavailable_presence_without_motion(buffer):
-    r = buffer; c = r['coord']
-    r['printer'].set_sensor('h0', True)
-    assert not c.qualify('clear', unit='ace0', slot=0, mm=40, confirm=True).ok
-    r['loaded'].mark_unknown('h0')
-    r['printer'].set_sensor('h0', None)
-    assert not c.qualify('clear', unit='ace0', slot=0, mm=40, confirm=True).ok
-    assert not r['unit'].calls and not r['printer'].retracts
 
 
-def test_clear_extruder_failure_holds_trial_and_printer_until_recovery(buffer):
-    r = buffer; c = r['coord']
-    r['printer']._active = 'h0'
-    r['printer'].set_sensor('h0', True)
-    r['printer'].set_temp('h0', 210, 'heat'); r['clock'].advance(5)
-    r['loaded'].mark_unknown('h0')
-    r['printer'].retract = lambda h, mm, op: OpResult(True, op)
-    assert not c.qualify('clear', unit='ace0', slot=0, mm=40, confirm=True).ok
-    assert c.current_trial().state == 'stopped'
-    assert c.operation_manager.motion_hold_reasons() and c.operation_manager.reservations.holder('printer:motion')
-    assert c.current_trial().attempted[0]['outcome'] == 'uncertain'
-    assert not any(call[0] == 'retract' for call in r['unit'].calls)
 
 
 def test_forget_success_does_not_erase_an_unrelated_motion_obligation(buffer):
@@ -338,7 +248,7 @@ def test_run_with_assist_validates_the_owner_and_settles_motion(buffer):
     r = buffer; c = r['coord']; load(r)
     d = Destination('h0', 'ace0', 0)
     c.buffer_owners['h0']['state'] = 'uncertain'
-    assert 'run OPENACE_RECOVER' in c.run_with_assist(d, lambda: None)
+    assert 'try again' in c.run_with_assist(d, lambda: None)
     c.buffer_owners['h0']['state'] = 'enabled'
     ran = []
     assert c.run_with_assist(d, lambda: ran.append(True)) == ''
@@ -386,10 +296,10 @@ def test_run_with_assist_rejects_a_rollback_or_stale_session_owner(buffer):
     r = buffer; c = r['coord']; load(r)
     d = Destination('h0', 'ace0', 0)
     c.buffer_owners['h0']['direction'] = 'rollback'
-    assert 'rollback' in c.run_with_assist(d, lambda: None)
+    assert 'still busy' in c.run_with_assist(d, lambda: None)
     c.buffer_owners['h0']['direction'] = 'feed'
     c.buffer_owners['h0']['session'] -= 1
-    assert 'run OPENACE_RECOVER' in c.run_with_assist(d, lambda: None)
+    assert 'try again' in c.run_with_assist(d, lambda: None)
 
 
 def test_unknown_slot_presence_refuses_the_assist_preflight(buffer):

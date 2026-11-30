@@ -41,7 +41,7 @@ def test_ack_timeout_after_write_leaves_an_obligation_and_refuses_the_next_feed(
     assert r.driver.stop_obligations() == (0,)
     before = len(r.device.moves)
     second = r.driver.feed(0, 5, 2.0, "op-2")
-    assert not second.ok and "unresolved stop obligations" in second.reason
+    assert not second.ok and "has not confirmed" in second.reason
     assert not r.driver.retract(0, 5, 2.0, "op-3").ok
     assert len(r.device.moves) == before          # nothing further reached the wire
 

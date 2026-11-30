@@ -19,7 +19,7 @@ def test_unload_prep_needs_no_token_and_unknown_material_covers_every_class(make
     assert not problems and set(recipe["classes"]) == {"pla", "abs", "soft", "petg"}
 
 
-@pytest.mark.parametrize("material,cls,net,target", [("PLA", "pla", 57, 250), ("PETG", "petg", 27, 235)])
+@pytest.mark.parametrize("material,cls,net,target", [("PLA", "pla", 110, 250), ("PETG", "petg", 27, 235)])
 def test_rendered_full_vendor_tip_only_preserves_target_and_no_long_clear(make, material, cls, net, target):
     r = make()
     qualify(r, cls)

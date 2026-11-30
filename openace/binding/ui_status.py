@@ -34,7 +34,23 @@ ATTENTION_CODES = {
 }
 
 
-FEATURES = ("jog", "unit_remove_unmap", "feed_unit", "job_resuming", "labels", "adopt_unit")
+FEATURES = ("jog", "unit_remove_unmap", "feed_unit", "job_resuming", "labels", "adopt_unit",
+            "slot_position")
+
+
+def slot_position(parked, unit_id, slot) -> str:
+    """Where openACE left a slot's filament (RB-25): "rest" (no record: where the ACE leaves it),
+    "hub" (pulled back only to just behind the shared hub, measured) or "unknown" (moved by openACE,
+    end not measured). JSON text only."""
+    records = [r for r in (parked or {}).values()
+               if isinstance(r, dict) and r.get("unit") == unit_id and r.get("slot") == slot]
+    if not records:
+        return "rest"
+    if any(r.get("out_mm") is None and r.get("clear") for r in records):
+        return "hub"                    # localized: waiting behind the hub, distance unknown
+    if any(r.get("out_mm") is None or not r.get("exact") for r in records):
+        return "unknown"
+    return "hub" if any(float(r.get("out_mm") or 0.0) > 10.0 for r in records) else "rest"
 
 def user_text(text, unit_ids, head_ids, unit_letters=None) -> str:
     """Internal ids in a message a person will read, reworded with the labels and numbers they use
@@ -174,6 +190,8 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
     hand = {h for h, l in loads.items()
             if l.state == "loaded" and l.destination is not None and l.destination.is_direct}
     dryers = set(dryer_units)
+    parked_records = getattr(store.loaded, "parked_records", None)
+    parked = parked_records() if parked_records is not None else {}
 
     units = []
     for unit in sorted(topo.units.values(), key=lambda u: u.id):
@@ -183,7 +201,8 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
             key = "%s:%d" % (unit.id, index)
             row = {"index": index, "label": slot_label(letters, unit.id, index),
                    "present": presence.get(key) if up else None,
-                   "head": topo.wiring.get((unit.id, index))}
+                   "head": topo.wiring.get((unit.id, index)),
+                   "position": slot_position(parked, unit.id, index)}
             # A slot that reads empty holds nothing, so it shows nothing: the last filament's details
             # stay on record only as the default when editing (owner, 2026-11-27: showing them "would
             # be kind of a lie"). They are shown again when the slot has filament.

@@ -15,7 +15,6 @@ def flow(rig, known=True):
     a, b = Destination('h0', 'ace0', 0), Destination('h0', 'ace0', 1)
     rig['printer'].set_sensor('h0', False)
     calls = []
-    c._adaptive_pending = None
     c._adaptive_freeze = lambda d: dict(session=rig['unit'].snapshot().session,
                                        unit_identity=c._unit_identity(rig['unit']))
     probes = []
@@ -49,7 +48,6 @@ def test_known_source_short_target_backoff_then_two_source_clearance_steps(rig):
     probes[:] = [short(), arrived()]
     assert not c._adaptive_arrive(b, a, recipe, [a,b], 'swap')
     assert calls == [('back',0,900)] + [('probe',1),('back',1,80), ('back',0,100), ('probe',1)]
-    assert c._adaptive_pending == (a,1000)
     assert c.adaptive_status['state'] == 'arrived'
     assert c.adaptive_status['learned'] is None  # save only after load succeeds
 
@@ -60,7 +58,6 @@ def test_unknown_sources_alternate_and_establish_other_at_inlet_before_clearing(
     assert not c._adaptive_arrive(b, None, recipe, [a,b], 'swap')
     assert calls == [('back',0,50),('back',1,50)] + [('probe',1),('back',1,80), ('probe',0)] + [('back',0,900)] + [
                      ('probe',1),('back',1,80), ('back',0,100), ('probe',1)]
-    assert c._adaptive_pending == (a,1000)
 
 
 def test_short_reverse_observation_stops_without_probe_or_credit(rig):
@@ -77,7 +74,6 @@ def test_short_reverse_observation_stops_without_probe_or_credit(rig):
         'observed -41 for commanded 900; reverse slip')
     assert calls[-1] == ('back',0,900)
     assert recipe['clearance_observed_mm'] == 41
-    assert c._adaptive_pending is None
 
 
 def test_zero_clearance_motion_names_source_command_and_observation(rig):
@@ -100,7 +96,6 @@ def test_correction_limit_does_not_issue_another_source_clearance(rig):
     probes[:] = [short(),short()]
     assert 'retry limit' in c._adaptive_arrive(b,a,recipe,[a,b],'swap')
     assert [x for x in calls if x[:2] == ('back',0)] == [('back',0,900)] + [('back',0,100)]
-    assert c._adaptive_pending is None
 
 
 @pytest.mark.parametrize('kind', ['abort','session'])
@@ -122,7 +117,6 @@ def test_changed_operation_state_after_target_probe_blocks_source_motion(rig,kin
     why = c._adaptive_arrive(b,a,recipe,[a,b],'swap')
     assert why
     assert calls == [('back',0,900)] + [('probe',1)]
-    assert c._adaptive_pending is None
 
 
 def test_attempt_budget_applies_to_each_primitive_not_only_probe(rig):
@@ -132,7 +126,6 @@ def test_attempt_budget_applies_to_each_primitive_not_only_probe(rig):
     why = c._adaptive_arrive(b,a,recipe,[a,b],'swap')
     assert why
     assert len(calls) <= 2
-    assert c._adaptive_pending is None
 
 
 def test_known_source_missing_from_candidates_refuses_before_probe(rig):
@@ -174,7 +167,6 @@ def test_live_long_route_fits_default_discovery_and_clearance_budgets(rig):
         return original(*args, **kwargs)
     c._adaptive_probe = timed_probe
     assert not c._adaptive_arrive(b, None, recipe, [a, b], 'swap')
-    assert c._adaptive_pending == (a, 2100)
     assert len(calls) < c.config.adaptive_attempts
 
 
@@ -199,7 +191,7 @@ def test_partial_progress_then_failure_does_not_probe_target(rig):
     why=c._adaptive_arrive(b,a,recipe,[a,b],'swap')
     assert 'consecutive no-progress' in why
     assert recipe['clearance_observed_mm']==425
-    assert not calls and c._adaptive_pending is None
+    assert not calls
 
 
 def test_terminal_partial_followed_by_arrival_credits_actual_not_command(rig):
@@ -213,7 +205,6 @@ def test_terminal_partial_followed_by_arrival_credits_actual_not_command(rig):
         return dict(reason='',actual_mm=actual,endpoint=actual==10)
     c._adaptive_backoff=rollback
     assert not c._adaptive_arrive(b,a,recipe,[a,b],'swap')
-    assert c._adaptive_pending==(a,887)
 
 
 def test_learned_clearance_already_executed_is_not_rolled_back_twice(rig):
@@ -222,7 +213,6 @@ def test_learned_clearance_already_executed_is_not_rolled_back_twice(rig):
     probes[:]=[arrived()]
     assert not c._adaptive_arrive(b,a,recipe,[a,b],'swap')
     assert calls==[('probe',1)]
-    assert c._adaptive_pending is None  # do not shrink/rewrite saved clearance on every swap
     assert c.adaptive_status['path']=='saved_clearance'
 
 
@@ -236,7 +226,6 @@ def test_unknown_preclear_without_measured_travel_refuses_before_any_feed(rig, a
     why=c._adaptive_arrive(b,None,recipe,[a,b],'swap')
     assert 'no measured reverse travel' in why
     assert calls==[('back',0,50)]
-    assert c._adaptive_pending is None
 
 
 def test_unknown_preclear_source_that_does_not_move_pauses_naming_the_slot(rig):
@@ -279,7 +268,6 @@ def test_known_saved_clearance_stall_pulls_the_occupant_further_before_each_retr
     why=c._adaptive_arrive(b,a,recipe,[a,b],'swap')
     assert 'saved hub clearance and 4 longer retracts' in why
     assert calls==[('probe',1),('back',1,80),('back',0,100)]*4 + [('probe',1),('back',1,80)]
-    assert c._adaptive_pending is None
 
 
 def test_a_longer_retract_that_lets_the_target_through_is_recorded(rig):
@@ -288,7 +276,6 @@ def test_a_longer_retract_that_lets_the_target_through_is_recorded(rig):
     probes[:]=[short(), arrived()]
     assert not c._adaptive_arrive(b,a,recipe,[a,b],'swap')
     assert calls==[('probe',1),('back',1,80),('back',0,100),('probe',1)]
-    assert c._adaptive_pending==(a,989)          # the saved 889 was short; 989 got the target through
 
 
 def test_an_overfeed_past_the_saved_clearance_pulls_the_occupant_further_and_retries(rig):
@@ -305,7 +292,6 @@ def test_an_overfeed_past_the_saved_clearance_pulls_the_occupant_further_and_ret
     assert not c._adaptive_arrive(b,a,recipe,[a,b],'swap')
     assert overfeeds==[(1,1500)]                  # the incoming filament comes back first
     assert calls==[('probe',1),('back',0,100),('probe',1)]
-    assert c._adaptive_pending==(a,989)
 
 
 def test_an_incoming_filament_not_proven_out_of_the_hub_stops_before_the_occupant_moves(rig):
@@ -339,27 +325,11 @@ def test_a_short_contact_retreat_is_finished_before_the_occupant_moves(rig):
     assert calls[i+2]==('back',0,100)                    # only then the occupant
 
 
-def test_a_saved_clearance_is_never_lowered(rig):
-    """One clearance per head serves every branch into its hub, so it must cover the longest."""
-    c,a,b,calls,probes,recipe=flow(rig)
-    saved=[]
-    c.config.read_learned_path=lambda *args: 1130
-    c.config.save_learned_path=lambda src,mm,fp: saved.append(mm)
-    c.adaptive_status={'learned':None}
-    c._adaptive_pending=(a,1094)
-    c._adaptive_save_success()
-    assert saved==[]
-    c._adaptive_pending=(a,1190)
-    c._adaptive_save_success()
-    assert saved==[1190]
-
-
 def test_unknown_requested_source_arrival_skips_peer_discovery_and_rollback(rig):
     c,a,b,calls,probes,recipe=flow(rig,known=False)
     probes[:]=[arrived()]
     assert not c._adaptive_arrive(b,None,recipe,[a,b],'swap')
     assert calls==[('back',0,50),('back',1,50),('probe',1)]
-    assert c._adaptive_pending is None  # no inlet-referenced A distance measured
 
 
 def test_abort_during_preclear_prevents_remaining_sources_and_all_feeds(rig):

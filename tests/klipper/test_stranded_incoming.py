@@ -5,7 +5,7 @@ from openace.model.loaded import FilamentIdentity
 from openace.model.topology import Destination
 from openace.protocol.v2 import FEED_MODE_FEED, FEED_MODE_ROLLBACK
 from tests.klipper.test_full_extra import Rig, rig  # noqa: F401
-from tests.klipper.test_qualify import booted
+from tests.klipper.klipper_helpers import booted
 
 
 def test_another_slots_stranded_feed_is_withdrawn_before_the_requested_slot_feeds(rig):

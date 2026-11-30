@@ -2,7 +2,7 @@ from openace.interfaces.types import ASSIST_BUFFER, AssistCaps
 """Adaptive decisions are integrated into real select/capture/load, not a separate trial."""
 from types import SimpleNamespace
 from openace.model.loaded import HeadLoad, Evidence
-from tests.coordinator.test_measure_path import observed_unit
+from tests.coordinator.rig_helpers import observed_unit
 
 
 def setup(rig):
@@ -73,23 +73,33 @@ def test_unknown_clear_discovers_then_real_capture_and_finish_load(rig):
 
 
 def test_known_swap_without_clearance_learns_only_after_real_finish(rig):
+    """RB-25: with no distances known for the departing slot, its normal rollback (retract_mm) runs
+    INSIDE the unload, in measured steps, before the incoming one is probed; the learning path's
+    corrections are unchanged. Only the slot's own distances are learned, after the commit; the old
+    per-head clearance is no longer written."""
     c,u,p,calls,probes=setup(rig)
     probes[:]=[(True,10)]
     assert c.select_tool(0).ok
     c.config.path_clear_mm.pop('ace0:0')
+    u.observed_reverse=None                     # each reverse measures what was commanded
     probes[:]=[(False,0),(True,10)]
     calls.clear()
-    saves=[]
-    def save(source,mm,fingerprint):
+    saves,learned=[],[]
+    c.config.save_learned_path=lambda *args: saves.append(args)
+    def save(d,fingerprint,hub,head):
         assert c.loaded.get('h0').state=='loaded'
         assert c.loaded.get('h0').destination.slot==1
-        saves.append((source.slot,mm,fingerprint))
-    c.config.save_learned_path=save
+        learned.append((d.slot,hub,head))
+    c.config.read_slot_distances=lambda d,fingerprint:(None,None)
+    c.config.save_slot_distances=save
     out=c.select_tool(1)
     assert out.ok,out
-    assert calls==[('back',0,900)] + [('probe',1),('back',1,80),
-                   ('back',0,100),('probe',1)]
-    assert len(saves)==1 and saves[0][:2]==(0,1000)
+    recipe=c._selection_unload_recipe
+    assert recipe['rb25']['plan']=='fallback' and recipe['path_clear_mm']==900
+    assert [m[2] for m in u.moves if m[0]=='retract' and m[1]==0 and ':path:' in m[3]]==[300,300,300]
+    assert calls==[('probe',1),('back',1,80),('back',0,100),('probe',1)]
+    assert saves==[]
+    assert learned==[]                          # B fed from rest 10 mm: below any plausible route
 
 
 def test_arrival_does_not_persist_if_finish_load_fails(rig):
@@ -97,43 +107,17 @@ def test_arrival_does_not_persist_if_finish_load_fails(rig):
     probes[:]=[(True,10)]
     assert c.select_tool(0).ok
     c.config.path_clear_mm.pop('ace0:0')
+    u.observed_reverse=None
     probes[:]=[(False,0),(True,10)]
     saves=[]
     c.config.save_learned_path=lambda *args:saves.append(args)
+    c.config.read_slot_distances=lambda d,fingerprint:(None,None)
+    c.config.save_slot_distances=lambda *args:saves.append(args)
     p.fail_next('finish_load')
     out=c.select_tool(1)
     assert not out.ok and out.stage=='finish_load'
     assert not saves
     assert c.loaded.get('h0').state=='unknown'
-
-
-def test_saved_distance_swap_unloads_only_a_then_feeds_b_without_discovery(rig):
-    c,u,p,calls,probes=setup(rig)
-    probes[:]=[(True,10)]
-    assert c.select_tool(0).ok
-    saved_path_observations(u)
-    calls.clear()
-    probes[:]=[(True,10)]
-    saves=[]
-    c.config.read_learned_path=lambda source,fingerprint: 175
-    c.config.save_learned_path=lambda *args:saves.append(args)
-    tip=p.unload_prep
-    def unload(*args):
-        calls.append(('unload',0))
-        return tip(*args)
-    p.unload_prep=unload
-    path=c._adaptive_retract_source
-    def retract(recipe,op,sub,mm,deadline=None):
-        assert recipe['clearance_known']
-        calls.append(('saved_clearance',recipe['source'].slot,mm))
-        return path(recipe,op,sub,mm,deadline)
-    c._adaptive_retract_source=retract
-    out=c.select_tool(1)
-    assert out.ok,out
-    assert calls==[('unload',0),('saved_clearance',0,175),('probe',1)]   # one clearance command, not 50 mm slices
-    assert not saves
-    assert c.adaptive_status['path']=='saved_clearance'
-    assert c.loaded.get('h0').destination.slot==1
 
 
 def test_configured_distance_swap_uses_recipe_without_normal_long_rollback(rig):

@@ -35,6 +35,15 @@ class Evidence(enum.Enum):
     STRANDED_WARNED = "stranded_warned"
 
 
+def route_key(head, unit, slot):
+    """The one spelling of a slot's route to its head: `h3<-ace1:0`."""
+    return "%s<-%s:%d" % (head, unit, int(slot))
+
+
+def destination_key(d: Destination) -> str:
+    return route_key(d.head, d.unit, d.slot)
+
+
 VERIFIED = (Evidence.ACE_ONLY, Evidence.TOOLHEAD_SENSOR, Evidence.BOTH, Evidence.LENGTH_ONLY, Evidence.USER_CONFIRMED)
 
 
@@ -93,6 +102,61 @@ class LoadedRegistry:
         # The last record worth keeping on disk, per head. A plain unknown (a disconnect, a shutdown) is
         # about the SESSION, so an unrelated write keeps saving this instead (Codex review 2026-09-24).
         self._durable = {}  # type: Dict[str, HeadLoad]
+        # RB-25: where openACE left a slot's filament out of rest, per route (`route_key`):
+        # {"head", "unit", "slot", "out_mm" (None = unknown), "exact"}. No entry = at rest.
+        self._parked = {}  # type: Dict[str, dict]
+
+    # ----- parked filament (RB-25) -----
+    def parked(self, d: Destination) -> Optional[dict]:
+        entry = self._parked.get(destination_key(d))
+        return dict(entry) if entry is not None else None
+
+    def parked_records(self) -> Dict[str, dict]:
+        return {k: dict(v) for k, v in self._parked.items()}
+
+    def restore_parked(self, records: Dict[str, dict]) -> None:
+        """Loaded from disk: no persistence call."""
+        self._parked = {k: dict(v) for k, v in (records or {}).items()}
+
+    def set_parked(self, d: Destination, out_mm: Optional[float], exact: bool = False,
+                   low_mm: Optional[float] = None, approx: bool = False, clean: bool = False,
+                   back_mm: Optional[float] = None, from_mm: Optional[float] = None, clear: bool = False,
+                   cmd_mm: Optional[float] = None):
+        """Persisted at once (before the next motion). Returns the owner's answer, as `mark_unknown`:
+        True saved, False refused, None when nothing could save it. See persistence.validated_parked."""
+        if out_mm is not None:
+            out_mm = max(0.0, float(out_mm))
+        exact = bool(exact and out_mm is not None)
+        entry = {"head": d.head, "unit": d.unit, "slot": int(d.slot), "out_mm": out_mm, "exact": exact}
+        if out_mm is not None and low_mm is not None and (not exact or (approx and out_mm)):
+            entry["low_mm"] = min(out_mm, max(0.0, float(low_mm)))
+        if exact and approx and out_mm:
+            entry["approx"] = True
+        if exact and clean and out_mm == 0.0:
+            entry["clean"] = True
+        if out_mm is None and clear:
+            entry["clear"] = True
+        elif out_mm is None and back_mm is not None:
+            entry["back_mm"] = max(0.0, float(back_mm))
+        if exact and out_mm == 0.0 and back_mm is not None and from_mm is not None:
+            entry["back_mm"], entry["from_mm"] = max(0.0, float(back_mm)), max(0.0, float(from_mm))
+            if cmd_mm is not None:
+                entry["cmd_mm"] = max(0.0, float(cmd_mm))
+        key = destination_key(d)
+        if self._parked.get(key) == entry:
+            return None
+        self._parked[key] = entry
+        return self._notify_parked(d.head)
+
+    def clear_parked(self, d: Destination):
+        if self._parked.pop(destination_key(d), None) is None:
+            return None
+        return self._notify_parked(d.head)
+
+    def _notify_parked(self, head):
+        if self.on_change is None or head not in self._loads:
+            return None
+        return self.on_change(head, self._loads[head], True)
 
     def get(self, head: str) -> HeadLoad:
         return self._loads[head]

@@ -255,7 +255,7 @@ def test_a_park_that_unlocks_the_tool_stops_the_change_before_unload_prep_and_fe
     r.obj.printer_actions.subscribe(events.append)
     with pytest.raises(FakeCommandError) as excinfo:
         r.run("OPENACE_SELECT TOOL=0")
-    assert "failed at park" in str(excinfo.value)
+    assert "failed (at park)" in str(excinfo.value) and "OPENACE_RECOVER" not in str(excinfo.value)
     failed = [e for e in events if e.kind == EventKind.ACTION_FAILED]
     assert len(failed) == 1 and failed[0].data["op"] == "park"
     assert "no longer mounted after park" in failed[0].data["reason"]
@@ -628,7 +628,7 @@ def test_the_shutdown_note_reaches_status_and_the_original_error_stays_in_front(
     r.printer.invoke_shutdown("heater fault")
     r.wait(lambda: r.obj.coordinator.last_error, timeout=0.5)
     original = r.obj.coordinator.last_error
-    assert "OPENACE_RECOVER" in original
+    assert "could not confirm them" in original and "OPENACE_RECOVER" not in original
     assert adapter.restore_sensor("h0") == (True, "")                   # already handled by stop()
     sensor0 = r.printer.lookup_object("filament_switch_sensor filament0")
     assert sensor0.runout_helper.sensor_enabled is False and sensor0.enable_calls == [0]
@@ -659,7 +659,7 @@ def test_an_empty_material_is_refused_and_emits_no_script(make):
 
 
 def test_the_remainder_is_load_mm_plus_capture_mm_plus_margin_minus_the_class_net(make):
-    """PLA nets 57, PETG 27: 100 + 23 + 10 - net."""
+    """PLA nets 110 (WM+ 53d7bbe, recipe v1), PETG 27: 100 + 23 + 10 - net."""
     r = make()
     assert r["adapter"].unload_prep("h0", "PLA", "op:1").ok
     assert r["adapter"].unload_prep("h0", "PETG", "op:2").ok
@@ -715,7 +715,7 @@ def test_the_configured_purge_macros_load_mm_drives_preflight_and_the_unload_rem
     prep = r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_PREP").calls
     assert prep == [{"MATERIAL": "PLA"}]
     assert not r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_CLEAR").calls
-    assert kinds(r["events"], EventKind.ACTION_DONE)[-1].data["remainder"] == 126
+    assert kinds(r["events"], EventKind.ACTION_DONE)[-1].data["remainder"] == 73
     assert r["adapter"].finish_load("h0", 5.0, "op:finish_load").ok
     assert r["printer"].lookup_object("gcode_macro MY_PURGE").calls == [{"PURGE": "5.0"}]
 
@@ -800,7 +800,7 @@ def test_the_template_names_match_what_the_adapter_calls(make):
     assert set(module.OPENACE_MACROS) <= set(template_macros())
     assert {module.MACRO_PARK, module.MACRO_PURGE, module.MACRO_UNLOAD_PREP} == \
         {module.DEFAULT_MACROS[a] for a in ("park", "purge", "unload_prep")}
-    assert module.NET_RETRACT_MM == {"pla": 57, "abs": 57, "soft": 57, "petg": 27}
+    assert module.NET_RETRACT_MM == {"pla": 110, "abs": 57, "soft": 57, "petg": 27}
     assert math.isclose(module.MM3_PER_MM, 2.405)
 
 
@@ -892,7 +892,7 @@ def test_unload_vendor_wait_uses_physical_head_and_restores_handlers(make, outco
     if outcome == "ok":
         assert clear.calls == []
         done = kinds(r["events"], EventKind.ACTION_DONE)[-1].data
-        assert done["class"] == "pla" and done["remainder"] == 76 and done["target"] == 250
+        assert done["class"] == "pla" and done["remainder"] == 23 and done["target"] == 250
         assert kinds(r["events"], EventKind.ACTION_DONE)
     else:
         assert clear.calls == []

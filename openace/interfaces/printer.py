@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Tuple
 
 from .types import Event, OpResult, PrinterCapabilities, PrinterSnapshot
-from .continuation import ContinuationPlan, ContinuationStage, StageResult
 
 
 @dataclass(frozen=True)
@@ -45,12 +44,12 @@ REQUIRED_PRINTER_METHODS = (
 )
 OPTIONAL_PRINTER_METHODS = (
     "unload_prep", "finish_load", "auto_unload_recipe", "preflight_auto_unload", "preflight_load",
-    "preflight_qualify", "preflight_reverse", "extrude", "retract", "assist_pull", "at_park",
+    "extrude", "retract", "at_park",
     "quiet_sensor", "restore_sensor", "mount_evidence", "sensor_modes", "sensor_notes",
     "capture_resume_state", "restore_resume_state", "verify_print_ready", "prepare_resume_handoff",
     "is_safety_exception", "prepare_return_state", "capture_interrupt_state", "capture_print_intent",
-    "bind_interrupt_state", "resume_continuation_plan", "run_resume_stage", "verify_resume_repair", "restore_wait_target",
-    "run_checked_temperature_wait", "wait_for_physical_heater",
+    "bind_interrupt_state", "restore_wait_target",
+    "run_checked_temperature_wait", "wait_for_physical_heater", "min_extrude_temp",
 )
 
 
@@ -70,33 +69,6 @@ class Printer(Protocol):
 
         Never infer a target from the command's temperature bounds; non-heater
         sensors have no target. Missing original heater intent refuses replay.
-        """
-        ...
-
-    def resume_continuation_plan(self, parameters: Dict, head: str) -> Optional[ContinuationPlan]:
-        """Optional target/source-qualified plan; None retains opaque vendor dispatch.
-
-        The fingerprint covers the contract and action inputs. An interrupted opaque dispatch
-        cannot acquire a retrospective cursor. Querying this port performs no physical motion.
-        """
-        ...
-
-    def run_resume_stage(self, stage: ContinuationStage, gcmd, head: str,
-                         intent: Optional[Dict], states: Optional[Dict]) -> StageResult:
-        """Optional target-owned stage, with completion proven by its motion barrier.
-
-        A submitted but incomplete physical action has unknown progress. Ordinary recovery
-        does not prove its completion or authorize its repetition.
-        """
-        ...
-
-    def verify_resume_repair(self, stage: ContinuationStage, head: str,
-                             intent: Optional[Dict], states: Optional[Dict]) -> StageResult:
-        """Non-moving entry proof for an explicit operator disposition; never completion.
-
-        The binding owns stop/source/thermal checks and revision correlation.
-        The target owns safe frame/mount/path entry to the subsequent stage.
-        Unsupported targets refuse; an accepted result does not authorize release.
         """
         ...
 
@@ -222,8 +194,8 @@ class Printer(Protocol):
     # ------------------------------------------------------------------ capability-gated
     # The coordinator looks each of these up with `getattr(..., None)`. Absence means one of two
     # things, stated per method below: the OPERATION that needs it refuses by name (unload_prep,
-    # finish_load, extrude, retract, assist_pull, auto_unload_recipe, at_park, preflight_qualify,
-    # preflight_reverse), or the CHECK it would add is simply not made (preflight_load, quiet_sensor /
+    # finish_load, extrude, retract, auto_unload_recipe, at_park,
+    # ...), or the CHECK it would add is simply not made (preflight_load, quiet_sensor /
     # restore_sensor, mount_evidence, sensor_modes / sensor_notes). A target without a runout sensor
     # to quiet is therefore fine; a target that has one but omits quiet_sensor will have it fire
     # mid-change.
@@ -254,31 +226,14 @@ class Printer(Protocol):
         ...
 
     def retract(self, head: str, mm: int, op_id: str) -> OpResult:
-        """The cleanup retract of a capture qualification trial (plan 2026-09-18): the extruder ALONE
-        pulls back `mm` whole millimetres, 1..40, at 100% speed and flow, completing after the motion
-        barrier. Same contract as `extrude` otherwise. A target without it cannot begin a
-        qualification trial."""
-        ...
-
-    def assist_pull(self, head: str, mm: int, op_id: str) -> OpResult:
-        """FORWARD: the extruder pulls `mm` whole millimetres (1..100) of filament IN from the ACE
-        while the ACE's feed assist is on (the assisted capture step). Not a retract. Same
-        completion contract as `extrude`; without it an assisted capture refuses by name."""
+        """The extruder ALONE pulls back `mm` whole millimetres, 1..40, at 100% speed and flow, completing
+        after the motion barrier (the paired reverse of an automatic unload). Same contract as `extrude`
+        otherwise."""
         ...
 
     def at_park(self, head: str) -> Tuple[bool, str]:
         """C1 revalidation: is the toolhead within the target's tolerance of its park position, in the
         same offset frame the park commands in? `(ok, reason)`, read fresh; observation only."""
-        ...
-
-    def preflight_qualify(self, head: str, target_c: float) -> List[str]:
-        """Q-preflight, the target's half: the frozen target against `min_extrude_temp`, the
-        extrude/retract entry points present, the park target declared, the mount evidence objects
-        present. Nothing about purge or wipe. Empty = nothing wrong."""
-        ...
-
-    def preflight_reverse(self, head: str, target_c: float) -> List[str]:
-        """Every reason a reverse (unload-side) qualification could not run."""
         ...
 
     def preflight_load(self, head: str, target_c: float, purge_mm3: float,

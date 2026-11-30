@@ -3,8 +3,6 @@ from pathlib import Path
 
 import pytest
 
-from openace.coordinator.measure import MeasureTrial
-from openace.coordinator.qualify import Trial
 from openace.interfaces.faults import OpenACEFault, UNIT_COMMUNICATION, RETRY_AFTER_FIX
 from openace.model.loaded import Evidence, FilamentIdentity, HeadLoad
 from openace.model.topology import Destination
@@ -35,7 +33,6 @@ def _contract(status):
             "loaded": status["loaded"],
             "assist": status["assist"],
             "adaptive_swap": status["adaptive_swap"],
-            "qualification": status["qualification"],
             "stop_pending": status["devices"]["stop_pending"],
             "paused": status["devices"]["paused"],
         },
@@ -54,7 +51,7 @@ def _loaded_and_assisting(r):
     r.obj.coordinator.buffer_owners["h0"] = {
         "id": "buffer-1", "parent": "print", "head": "h0", "unit": "ace0", "slot": 0,
         "session": r.obj.coordinator.units["ace0"].snapshot().session, "state": "enabled",
-        "reason": "", "destination": d, "qualification": False, "mode": "buffer",
+        "reason": "", "destination": d, "mode": "buffer",
         "direction": "feed", "regulation": "device buffer",
     }
 
@@ -78,21 +75,6 @@ def _job_fault(r):
                             "session": r.obj.session_id}
 
 
-def _qualification_trial(r):
-    c, d = r.obj.coordinator, Destination("h0", "ace0", 0)
-    c._trial = Trial(7, "qualify#7", d, c.units["ace0"].snapshot().session,
-                     "device", "PLA", 210, 10, 5, 1200, state="stopped",
-                     note="stopped for operator")
-
-
-def _measurement_trial(r):
-    c, d = r.obj.coordinator, Destination("h0", "ace0", 0)
-    c._trial = MeasureTrial(8, "measure#8", d, c.units["ace0"].snapshot().session,
-                            "device", "PLA", 210, 10, 5, 1200, state="measure_probed",
-                            sources=[d, Destination("h0", "ace0", 1)], coordinate=100,
-                            candidate=120, probe_credit_initial=97, probe_credit_remaining=97)
-
-
 def _disconnected_unit(r):
     runtime = r.obj.units["ace0"]
     runtime.driver._connected = False
@@ -113,8 +95,6 @@ CASES = {
     "loaded_and_assisting": _loaded_and_assisting,
     "held_for_recovery": _held_for_recovery,
     "job_fault": _job_fault,
-    "qualification_trial": _qualification_trial,
-    "measurement_trial": _measurement_trial,
     "disconnected_unit": _disconnected_unit,
     "adaptive_observation": _adaptive_observation,
 }

@@ -17,7 +17,8 @@
     "feed_unit",
     "job_resuming",
     "labels",
-    "adopt_unit"
+    "adopt_unit",
+    "slot_position"
   ],
   "heads": [
     {
@@ -89,6 +90,7 @@
           "label": "A1",
           "material": "PLA",
           "name": "eSUN PLA Green",
+          "position": "rest",
           "present": true,
           "temp": 220,
           "vendor": "eSUN"
@@ -100,6 +102,7 @@
           "label": "A2",
           "material": "PLA",
           "name": "ELEGOO PLA Teal",
+          "position": "rest",
           "present": true,
           "temp": 220,
           "vendor": "ELEGOO"
@@ -111,6 +114,7 @@
           "label": "A3",
           "material": "",
           "name": "",
+          "position": "rest",
           "present": false,
           "temp": 0,
           "vendor": ""
@@ -122,6 +126,7 @@
           "label": "A4",
           "material": "",
           "name": "",
+          "position": "rest",
           "present": null,
           "temp": 0,
           "vendor": ""

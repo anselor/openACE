@@ -313,15 +313,10 @@ def test_a_possibly_executed_fault_refuses_selection_until_recovery_confirms_a_s
     rig["printer"].set_sensor("h0", False)         # the rig trips the sensor on any feed; undo it
     assert driver.stop_obligations() == (0,)
     assert "unresolved stop" in coordinator._unit_stop_refusal("ace0")
-    moves = len(device.moves)
-    outcome = coordinator.select_tool(0)
-    assert not outcome.ok and outcome.stage == "preflight", outcome
-    assert len(device.moves) == moves              # no motion was admitted
-    report = coordinator.recover()
-    assert "confirmed all slots stopped on ace0" in report.applied, report
+    # The next press confirms the stop itself (as OPENACE_RECOVER would) before admitting motion.
+    assert coordinator.select_tool(0).ok
     assert driver.stop_obligations() == ()
     assert coordinator._unit_stop_refusal("ace0") == ""
-    assert coordinator.select_tool(0).ok
 
 
 def test_an_explicit_unit_rejection_does_not_block_selection(runtime_rig):

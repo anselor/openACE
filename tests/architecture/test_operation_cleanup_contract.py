@@ -117,35 +117,8 @@ def test_late_matching_printer_evidence_clears_motion_hold_and_operation(rig):
     assert operation_footprint(c, op) == EMPTY_FOOTPRINT
 
 
-def test_supervised_qualification_stop_retains_trial_lease_but_ends_stage_op(rig, monkeypatch):
-    from tests.coordinator.test_qualify import begin, stage
-    counts = _count_printer_operations(rig["printer"], monkeypatch)
-    assert begin(rig).ok
-    out = stage(rig, "stop")
-    assert out.ok, out.reason
-    trial = rig["coord"].current_trial()
-    assert trial is not None and trial.state == "stopped"
-    assert rig["coord"].operation_manager.reservations.held_by(trial.op) == TRIAL_KEYS
-    assert out.op_id not in rig["coord"].operation_manager.heads_status()
-    assert operation_footprint(rig["coord"], out.op_id) == EMPTY_FOOTPRINT
-    _assert_balanced(counts)
 
 
-def test_measure_stop_clears_credit_and_candidate_and_retains_supervised_hold(rig, monkeypatch):
-    from tests.coordinator.test_measure_path import begin, setup
-    c, _printer, _unit = setup(rig)
-    counts = _count_printer_operations(rig["printer"], monkeypatch)
-    begin(rig)
-    trial = c.current_trial()
-    held = c.operation_manager.reservations.held_by(trial.op)
-    trial.probe_credit_remaining = 17
-    trial.candidate = {"path_clear_mm": 42}
-    out = c.qualify("stop", trial=1)
-    assert out.ok, out.reason
-    assert trial.probe_credit_remaining == 0 and trial.candidate is None
-    assert c.operation_manager.reservations.held_by(trial.op) == held
-    assert out.op_id not in c.operation_manager.heads_status()
-    _assert_balanced(counts)
 
 
 def test_failed_recovery_keeps_original_hold_and_question_without_partial_release(rig, monkeypatch):
@@ -163,7 +136,7 @@ def test_failed_persistent_assist_stop_keeps_uncertain_owner_lease_and_obligatio
     assert c.select_tool(0).ok
     owner = c.buffer_owners["h0"]["id"]
     monkeypatch.setattr(unit, "assist", lambda slot, enabled, op: OpResult(False, op, "refused"))
-    assert "OPENACE_RECOVER" in c.assist_off("h0")
+    assert "try again" in c.assist_off("h0")
     assert c.buffer_owners["h0"]["state"] == "uncertain"
     assert c.operation_manager.reservations.holder("unit:ace0") == owner
     assert c.operation_manager.unresolved_status()[owner] == {"ace0"}

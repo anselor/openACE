@@ -10,6 +10,7 @@ import jinja2
 import pytest
 import time
 from tests.klipper.test_full_extra import rig
+from tests.klipper.ace_reconnect import recover_after_reconnect
 from tests.klipper.test_start_boundary import vendor_printer, START_LINE
 from tests.klipper.fake_klippy import FakeGCodeMacro
 from tests.klipper.macro_harness import load_macros, Status
@@ -106,7 +107,7 @@ def test_addressed_native_m109_stops_waiting_promptly_on_communication_fault(rig
     elapsed=r.printer.get_reactor().monotonic()-start
     assert pr.is_paused and r.obj.resume_transaction.pending is not None
     assert elapsed<=2., ('old native loop completed thermal wait before consuming communication fault',elapsed,native.heaters['extruder'].polls)
-    r.run('OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0')
+    recover_after_reconnect(r)
     r.run('RESUME')
     assert not pr.is_paused and r.obj.resume_transaction.pending is None
     assert native.heaters['extruder'].base.target==230.
@@ -121,7 +122,7 @@ def test_plain_wm_m109_fault_remains_resumable_file_command(rig,tmp_path):
     assert pr.is_paused and r.obj.resume_transaction.pending is not None
     assert r.obj.resume_transaction.pending.replay['macro']=='M109'
     assert r.obj.resume_transaction.pending.replay['raw']=='S230'
-    r.run('OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0')
+    recover_after_reconnect(r)
     r.run('RESUME')
     assert not pr.is_paused and r.obj.resume_transaction.pending is None
     assert native.heaters['extruder'].base.target==230.
@@ -136,7 +137,7 @@ def test_wm_m109_inside_start_unwinds_then_corrected_resume_continues_file(rig,t
     lose_driver_during_wait(r)
     r.printer.lookup_object('virtual_sdcard').run_sd_line(gcode,START_LINE)
     assert pr.is_paused and 'G1 E20' not in r.printer.lookup_object('gcode_move').log
-    r.run('OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0')
+    recover_after_reconnect(r)
     r.run('RESUME')
     assert not pr.is_paused and r.obj.resume_transaction.pending is None
     assert native.heaters['extruder'].base.target==230.
@@ -149,7 +150,7 @@ def test_second_disconnect_during_heat_replay_stays_paused_then_continues(rig, t
     lose_driver_during_wait(r)
     sd = r.printer.lookup_object('virtual_sdcard')
     sd.run_sd_line(gcode, 'M109 S230')
-    r.run('OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0')
+    recover_after_reconnect(r)
     reactor = r.printer.get_reactor()
     old = r.obj.units['ace0'].driver
     losses = []
@@ -165,7 +166,7 @@ def test_second_disconnect_during_heat_replay_stays_paused_then_continues(rig, t
     assert pr.is_paused and r.obj.resume_transaction.pending is not None
     assert r.obj.resume_transaction.pending.replay['macro'] == 'M109'
     assert 'vendor_resume' not in events
-    r.run('OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0')
+    recover_after_reconnect(r)
     r.run('RESUME')
     assert not pr.is_paused and r.obj.resume_transaction.pending is None
     assert native.heaters['extruder'].base.target == 230.
@@ -197,7 +198,7 @@ def test_completed_heat_is_reestablished_after_later_filament_correction(rig, tm
     lose_driver_during_wait(r)
     sd = r.printer.lookup_object('virtual_sdcard')
     sd.run_sd_line(gcode, 'M109 T0 S230')
-    r.run('OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0')
+    recover_after_reconnect(r)
     # Complete actual heat replay, but interrupt preparation before vendor release.
     r.obj._resuming = True
     try:
@@ -221,7 +222,7 @@ def test_wm_wait_window_does_not_trigger_loading_heat_after_file_heat(rig, tmp_p
     lose_driver_during_wait(r)
     sd = r.printer.lookup_object('virtual_sdcard')
     sd.run_sd_line(gcode, 'M109 S230')
-    r.run('OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0')
+    recover_after_reconnect(r)
     macro = r.printer.lookup_object('gcode_macro M109')
     original = macro.on_call
     def heater_at_wm_window_edge(gcmd):
@@ -248,7 +249,7 @@ def test_final_readiness_wait_handles_fault_without_releasing_file(native_error,
     lose_driver_during_wait(r)
     sd = r.printer.lookup_object('virtual_sdcard')
     sd.run_sd_line(gcode, 'M109 S230')
-    r.run('OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0')
+    recover_after_reconnect(r)
     macro = r.printer.lookup_object('gcode_macro M109')
     original = macro.on_call
     def window_edge(gcmd):
@@ -284,7 +285,7 @@ def test_final_readiness_wait_handles_fault_without_releasing_file(native_error,
     assert r.obj.resume_transaction.pending.internal_error_id is None
     assert 'vendor_resume' not in events
     if not native_error:
-        r.run('OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0')
+        recover_after_reconnect(r)
         r.run('RESUME')
         assert not pr.is_paused and r.obj.resume_transaction.pending is None
         assert heater.base.target == 230.

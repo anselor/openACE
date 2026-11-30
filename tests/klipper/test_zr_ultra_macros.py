@@ -239,8 +239,8 @@ def test_the_vendor_petg_branch_cycles_its_cooling_speed_list_and_stamps():
 
 
 def test_the_vendor_default_branch_is_pla_and_an_unknown_class_falls_into_it():
-    assert vendor_net("pla")[0] == 57
-    assert vendor_net("nylon")[0] == 57                          # the vendor's `{% else %}`
+    assert vendor_net("pla")[0] == 110
+    assert vendor_net("nylon")[0] == 110                         # the vendor's `{% else %}`
     assert vendor_net("PETG")[0] == 27                           # `|lower`
 
 
@@ -249,7 +249,7 @@ def test_the_vendor_default_branch_is_pla_and_an_unknown_class_falls_into_it():
 
 def test_consecutive_material_unloads_use_fresh_vendor_class_and_restore_state(harness):
     before = caller_state(harness)
-    for material, cls, net in [("PLA", "pla", 57), ("PETG", "petg", 27)]:
+    for material, cls, net in [("PLA", "pla", 110), ("PETG", "petg", 27)]:
         harness.moves.clear()
         harness.run("_OPENACE_ZRU_UNLOAD_PREP MATERIAL=" + material)
         assert harness.macros["_TIP_SHAPE_RETRACT"]["variables"]["result"] == cls
@@ -308,24 +308,10 @@ def test_vendor_heater_error_cannot_reach_tip_motion(harness):
     assert not harness.moves
 
 
-def test_assisted_pull_renders_100_mm_and_restores_all_modal_state(harness):
-    before = caller_state(harness)
-    harness.run('_OPENACE_ZRU_ASSIST_PULL MM=100')
-    assert harness.e_moves() == [100.0]
-    assert harness.state() == before
-    assert harness.lines == ['_OPENACE_ZRU_ASSIST_PULL MM=100'] + bracket('assist_pull', 'G1 E100.0 F400')
 
 
-@pytest.mark.parametrize('mm', ['0', '-1', '101', 'nan', 'inf', 'missing'])
-def test_assisted_pull_rejects_invalid_lengths_before_motion(harness, mm):
-    refuses(harness, '_OPENACE_ZRU_ASSIST_PULL MM=' + mm, '1..100')
 
 
-def test_assisted_pull_respects_the_active_extruder_limit_and_temperature(harness):
-    harness.printer['configfile']['settings']['extruder']['max_extrude_only_distance'] = 50
-    refuses(harness, '_OPENACE_ZRU_ASSIST_PULL MM=100', 'max_extrude_only_distance')
-    harness.printer['extruder']['temperature'] = 20
-    refuses(harness, '_OPENACE_ZRU_ASSIST_PULL MM=5', 'min_extrude_temp')
 
 
 # Verbatim section from 3a00d12:config/openace-zr_ultra.cfg. No git/network needed by tests.

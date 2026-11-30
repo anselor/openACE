@@ -34,8 +34,8 @@ class PrinterSim:
         self.sensor_calls = []  # type: List[Tuple[str, str]]   # ("quiet"|"restore", head)
         self.quieted = {}  # type: Dict[str, bool]   # head -> currently quieted
         self.restore_result = (True, "")           # what `restore_sensor` reports
-        # Capture qualification (plan 2026-09-18): the cleanup retract, the park-position check and
-        # a mount override, each a test control the C1 revalidation tests drive.
+        # The extruder-alone retract, the park-position check and the motion barrier, each a test
+        # control.
         self.retracts = []  # type: List[Tuple[str, int, str]]   # (head, mm, op_id)
         self.at_park_result = (True, "")           # what `at_park` reports
         self.settle_result = (True, "")            # what `settle_motion` (the motion barrier) reports
@@ -168,13 +168,8 @@ class PrinterSim:
         self.extrudes.append((head, mm, op_id))
         return self._action("extrude", head, op_id, {"mm": mm}, self.extrude_s)
 
-    def assist_pull(self, head: str, mm: int, op_id: str) -> OpResult:
-        if isinstance(mm, bool) or not isinstance(mm, int) or not 1 <= mm <= 100:
-            return OpResult(False, op_id, "assisted pull must be integer 1..100")
-        return self._action("assist_pull", head, op_id, {"mm": mm}, self.extrude_s)
-
     def retract(self, head: str, mm: int, op_id: str) -> OpResult:
-        """The cleanup retract of a qualification trial: the extruder alone, `mm` whole millimetres
+        """The extruder alone pulls back `mm` whole millimetres
         backwards in 1..40 (the `_OPENACE_ZRU_RETRACT` bound)."""
         if isinstance(mm, bool) or not isinstance(mm, int) or not 1 <= mm <= 40:
             return OpResult(False, op_id, "retract must be a whole number of millimetres in 1..40, not %r" % (mm,))
@@ -190,16 +185,6 @@ class PrinterSim:
         """The motion barrier, as a test control: counted, and answering what the test says."""
         self.settle_calls += 1
         return self.settle_result
-
-    def preflight_reverse(self, head, target_c):
-        problems = self.preflight_qualify(head, target_c)
-        if not 0 <= target_c <= 300:
-            problems.append("reverse TEMP exceeds heater range")
-        return min(200, 100 + self.capabilities().heads[head].capture_mm + 10), problems
-
-    def preflight_qualify(self, head: str, target_c: float) -> List[str]:
-        """The adapter half of Q-preflight, reduced to the target temperature."""
-        return self.preflight_load(head, target_c, 0.0)
 
     def preflight_load(self, head: str, target_c: float, purge_mm3: float, capture_mm=None) -> List[str]:
         """The adapter half of R-preflight, reduced to what the coordinator tests need: the TARGET

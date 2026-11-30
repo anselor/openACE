@@ -1,5 +1,6 @@
 """Qualified automatic reverse recipe. Commanded distances never establish slot arrival."""
 import math
+from .wording import retry_words
 from .edge_feed import MotionProgress, UNREADABLE_SETTLE_S
 from ..interfaces.types import EventKind, FailureClass
 from .typed_failure import (OutcomeClass, TypedFailure, telemetry_values, slot_reading, SLOT_EMPTY_CAUSES,
@@ -35,6 +36,23 @@ C = UnloadClass
 
 
 class AutoUnloadMixin:
+    @staticmethod
+    def _nothing_submitted(issued) -> bool:
+        """DEFINITE evidence that no command reached the unit or the printer, the only case in which a
+        provisional attempt may be dropped: the primitive was never called (an abort was pending, so
+        `_motion`/`_action` refused before issuing), or it RETURNED an `OpResult` with `ok` False. By
+        the driver and adapter contracts an `ok` False result is a refusal made before anything was
+        written to the port or dispatched as G-code (`Ace2Driver` rejects on the request path, the
+        adapter before `run_script_from_command`). A primitive that raised after being called proves
+        nothing either way and its entry stays uncertain."""
+        return not issued.get("called") or ("ok" in issued and not issued["ok"])
+
+    def _measure_telemetry(self, entry, unit, slot):
+        """Attach the unit's observation of move `entry['id']` (plain data, for status)."""
+        entry['telemetry_slot'] = slot
+        entry['telemetry'] = self._observation_record(
+            self._observation(unit.unit_id, unit.snapshot().session, entry['id']))
+
     def _unload_recipe(self, old, load, adaptive=False, path_clear=None):
         """`path_clear`: a route length the caller already has (the learned one), used when nothing
         is configured for this source."""
@@ -133,8 +151,9 @@ class AutoUnloadMixin:
             if self._source_slot_unreadable(snap, old):
                 return UnloadFailure({C.SENSOR_UNREADABLE},
                                      "unload source %s:%d filament flag is unreadable; nothing further moves: "
-                                     "check the unit, then OPENACE_RECOVER (after %s; possible causes: %s)"
-                                     % (old.unit, old.slot, self._unload_travel(), SLOT_UNREADABLE_CAUSES))
+                                     "check the unit, then %s (after %s; possible causes: %s)"
+                                     % (old.unit, old.slot, retry_words(self), self._unload_travel(),
+                                        SLOT_UNREADABLE_CAUSES))
         why = self._source_slot_empty(snap, old)
         if why:
             return UnloadFailure({C.INSPECT}, "%s (reads empty mid-retract after %s; %s; possible causes: %s)" % (
@@ -326,7 +345,9 @@ class AutoUnloadMixin:
         record.update(detail, outcome="stopped" if stopped else "uncertain", failure_classes=sorted(classes))
         reason = "ACE reverse failed: %s; %s" % (
             motion.reason, "stop confirmed" if stopped else
-            "aborted" if C.OPERATOR_ABORT in classes else "stop unconfirmed; run OPENACE_RECOVER")
+            "aborted" if C.OPERATOR_ABORT in classes else
+            "the unit did not confirm that it stopped; %s" % (
+                retry_words(self)))
         return UnloadFailure(classes, reason, detail)
 
     def _auto_extruder_retract(self, old, op, sub, mm):
@@ -341,13 +362,13 @@ class AutoUnloadMixin:
             action = self._action("retract", old.head, op, issue, sub=sub)
         except Exception:
             if issued.get("called"):
-                self._hold_extruder(op, sub, "automatic retract raised after submission")
+                self.operation_manager.hold_extruder(op, sub, "automatic retract raised after submission")
             raise
         if not action.ok:
             if self._nothing_submitted(issued):
                 self.unload_status["attempts"].remove(record)
             elif not self.operation_manager.submission_stopped(sub):
-                self._hold_extruder(op, sub, "automatic retract lacks completed barrier")
+                self.operation_manager.hold_extruder(op, sub, "automatic retract lacks completed barrier")
             # Track 1 adds no retries: the target contract (track 5) decides when this is recoverable.
             return UnloadFailure({C.TARGET_ACTION_FAILED}, "extruder reverse failed: " + action.reason,
                                  {"before_motion": self._nothing_submitted(issued)})
@@ -411,10 +432,10 @@ class AutoUnloadMixin:
         if old.head in self.buffer_owners:
             if not self._stop_buffer(old.head):
                 return UnloadFailure({C.STOP_UNCONFIRMED},
-                                     "feed assist could not be confirmed off before unload; run OPENACE_RECOVER")
+                                     "feed assist could not be confirmed off before unload; %s" % retry_words(self))
         elif not self._confirmed_stop(self.units[old.unit], old.slot, op + ":assist_off_before_unload", assist=True):
             return UnloadFailure({C.STOP_UNCONFIRMED},
-                                 "feed assist could not be confirmed off before unload; run OPENACE_RECOVER")
+                                 "feed assist could not be confirmed off before unload; %s" % retry_words(self))
         self.unload_status["assist_off_before_unload"] = True
         self._unload_in_progress = (old, op)   # for _OPENACE_ROLLBACK_ASSIST_ON from inside the tip macro
         ps = self.printer.snapshot()
@@ -478,7 +499,7 @@ class AutoUnloadMixin:
                                         timeout_s=self.config.action_timeout_s + self.config.heat_timeout_s)
                 except Exception:
                     if issued.get("called"):
-                        self._hold_extruder(op, sub, "tip shaping raised after submission")
+                        self.operation_manager.hold_extruder(op, sub, "tip shaping raised after submission")
                     raise
                 finally:
                     # The hooks belong to THIS macro run only; a later vendor-only tip shape must find
@@ -488,7 +509,7 @@ class AutoUnloadMixin:
                 if not done.ok:
                     if (not self._nothing_submitted(issued)
                             and not self.operation_manager.submission_stopped(sub)):
-                        self._hold_extruder(op, sub, "tip shaping has no completed motion barrier")
+                        self.operation_manager.hold_extruder(op, sub, "tip shaping has no completed motion barrier")
                     return UnloadFailure({C.TARGET_ACTION_FAILED}, "tip shaping failed: " + done.reason)
                 data = done.data
                 target, remainder, cls = data.get("target"), data.get("remainder"), data.get("class")
@@ -501,6 +522,10 @@ class AutoUnloadMixin:
                 # Floor conservatively: never command more than the frozen maximum recipe.
                 bound = int(remainder)
                 recipe["reverse_target"] = target
+                net = data.get("net")
+                if isinstance(net, (int, float)) and not isinstance(net, bool) and math.isfinite(net) \
+                        and 0 < net <= 200:
+                    recipe["tip_net_mm"] = float(net)     # the tip shaping's own net pull (RB-25)
                 # Remembered until this filament is out of the head, so a later attempt does not
                 # shape it a second time. In memory only: after a restart the tip is shaped again.
                 self.__dict__.setdefault("_tip_shaped", {})[old.head] = (old, target)
@@ -573,6 +598,10 @@ class AutoUnloadMixin:
             if old.head in self.buffer_owners and not self._stop_buffer(old.head):
                 return UnloadFailure({C.STOP_UNCONFIRMED},
                                      "rollback assist stop unconfirmed after the reverse; recovery required")
+            if recipe.get("defer_clearance"):
+                # RB-25 S2: the incoming filament is staged at the hub before this one is withdrawn.
+                self.unload_status["state"] = "inlet_clear"
+                return ""
             return self._clearance_retract(recipe, op)
         finally:
             edge.cancel()
@@ -588,7 +617,7 @@ class AutoUnloadMixin:
             return ""
         if slot.present is False:
             return ("unload source %s:%d reports no filament: the filament has left the ACE; reload the "
-                    "spool, then run OPENACE_RECOVER" % (old.unit, old.slot))
+                    "spool, then try again" % (old.unit, old.slot))
         return ""
 
     def _unload_source_admission(self, recipe, op, unit, snap):
@@ -610,8 +639,8 @@ class AutoUnloadMixin:
         if foreign:
             self._mark_stop_pending(old.unit, slot=foreign[0])
             return UnloadFailure({C.STOP_UNCONFIRMED},
-                                 "unit %s has an unresolved stop on slots %s that this unload did not "
-                                 "issue; nothing further moves: run OPENACE_RECOVER" % (old.unit, foreign))
+                                 "unit %s has a stop on slots %s that is not confirmed; nothing further "
+                                 "moves; %s" % (old.unit, foreign, retry_words(self)))
         return ""
 
     @staticmethod
@@ -641,8 +670,9 @@ class AutoUnloadMixin:
             return UnloadFailure(
                 {C.SENSOR_UNREADABLE},
                 "unload source %s:%d filament flag is unreadable (re-read after %.1f s); nothing further "
-                "moves: check the unit, then OPENACE_RECOVER (after %s; possible causes: %s)"
-                % (old.unit, old.slot, settle_s, self._unload_travel(), SLOT_UNREADABLE_CAUSES)), snap
+                "moves: check the unit, then %s (after %s; possible causes: %s)"
+                % (old.unit, old.slot, settle_s, retry_words(self), self._unload_travel(),
+                   SLOT_UNREADABLE_CAUSES)), snap
         return "", snap
 
     def _clearance_retract(self, recipe, op):
@@ -657,11 +687,28 @@ class AutoUnloadMixin:
         if recipe.get("adaptive") and getattr(self, "_selection_adaptive_deadline", None) is not None:
             deadline = min(deadline, self._selection_adaptive_deadline)
         done = float(recipe.get("clearance_observed_mm", 0.0) or 0.0)
+        if recipe.get("to_rest") and "reverse_before_mm" not in recipe:
+            # RB-25 (spec section 3): a withdrawal home counts what the tip shaping and the reverse to
+            # the inlet clear already took back; it still always withdraws something.
+            before = self._reverse_before_clearance(recipe)
+            recipe["reverse_before_mm"] = before
+            head = (recipe.get("rb25") or {}).get("head_mm")
+            if head:
+                # From where it actually starts (the capture fed it past the sensor) back to rest, as
+                # a command (the ACE under-reads reverse travel).
+                recipe["path_clear_mm"] = self._to_rest_mm(self._withdrawal_origin(old, head, recipe))
+            else:
+                recipe["path_clear_mm"] = max(1, int(math.ceil(recipe["path_clear_mm"] - before)))
         remaining = int(math.ceil(max(0.0, recipe["path_clear_mm"] - done)))
         if remaining <= 0:
             remaining = 0
         maximum = int(self.units[old.unit].capabilities().max_feed_mm or 0) or max(remaining, 1)
-        for i, mm in enumerate(self.capture_steps(remaining, max(50, maximum)) if remaining else []):
+        step = max(50, maximum)
+        if recipe.get("stepped"):
+            # RB-25: a long withdrawal goes in measured steps (never one 1500 mm command), the slot flag
+            # and the inlet read between them.
+            step = min(step, int(getattr(self.config, "withdraw_step_mm", 300) or 300))
+        for i, mm in enumerate(self.capture_steps(remaining, step) if remaining else []):
             why = self._auto_guard(recipe, op, require_clear=True)
             if why:
                 return why

@@ -151,20 +151,6 @@ def test_a_load_lost_at_the_head_is_pulled_back_before_the_retry_even_with_a_cle
     assert calls == [0, 1]                                    # and the retry used the first alternate position
 
 
-def test_the_retry_pull_back_uses_the_learned_route_when_the_head_was_empty(rig):
-    """Live 2026-11-27: a load into an empty head carries no hub candidates, and the pull-back before
-    the retry then had no distance: "path_clear_mm must be measured"."""
-    coord, printer = rig["coord"], rig["printer"]
-    coord.config.load_attempts = 3
-    key = "ace0:0"
-    coord.config.path_clear_mm.pop(key, None)                 # nothing configured ...
-    coord.config.read_learned_path = lambda d, fingerprint: 125.0   # ... but the route was learned
-    printer.fail_next("finish_load", reason="purge failed")
-    out = coord.select_tool(0)
-    assert out.ok, out
-    assert "attempt 2 of 3" in coord.last_note
-
-
 def test_a_pull_back_two_millimetres_short_is_complete(rig):
     """Live 2026-11-27: "could not be pulled all the way back (1517 of 1519 mm)" ended a load."""
     coord = rig["coord"]

@@ -128,8 +128,6 @@ class AdaptiveFlowMixin:
         values = [0.0]
         if key in self.config.path_clear_mm:
             values.append(self.config.path_clear_mm.get(key, 0))
-        if self.config.read_learned_path:
-            values.append(self.config.read_learned_path(d, self._adaptive_fingerprint(d)))
         record = getattr(self, "_adaptive_forward_references", {}).get(d)
         if record and record[0] == self._adaptive_reference_key(d, frozen):
             values.append(record[1])
@@ -138,7 +136,6 @@ class AdaptiveFlowMixin:
 
     def _adaptive_arrive(self, target, old, recipe, sources, op):
         """Return reason; arrival is established by the qualified inlet, never travel alone."""
-        self._adaptive_pending = None
         if old is not None and old not in sources:
             return "previous source is unavailable for adaptive clearance; inspect its presence and connection"
         deadline = (getattr(self, "_selection_adaptive_deadline", None)
@@ -154,9 +151,14 @@ class AdaptiveFlowMixin:
         status["path"] = ("unknown_positions" if old is None else
                           "saved_clearance" if saved_clearance else "learn_clearance")
         occupied = old
+        # RB-25: the departing slot's withdrawal was planned from its own distances (spec S0, S4).
+        rb = recipe.get("rb25") if (recipe is not None and old is not None) else None
         discovery = old is None and len(sources) > 1
         total_forward = 0.0
         source_forward = {d: 0.0 for d in sources}
+        # How far each retreat took a source back beyond its own approach (the hub spring): the next
+        # approach starts that much further back (RB-25: where a contact is, measured from rest).
+        drift = {d: 0.0 for d in sources}
         clear_commanded = 0
         serial = 0
         corrections = 0
@@ -259,17 +261,8 @@ class AdaptiveFlowMixin:
         # Reuse a measured path if that recipe executed it; otherwise do its normal long rollback
         # BEFORE the first probe of B.
         def initial_rollback_mm(source):
-            """The head's saved hub clearance when it has one (live 2026-09-20: a discovered occupant
-            rolled back the 900 mm default while the head's clearance was 1195, and the incoming
-            filament hit it), else the configured normal rollback."""
-            learned = None
-            if self.config.read_learned_path is not None:
-                try:
-                    learned = self.config.read_learned_path(source, self._adaptive_fingerprint(source))
-                except Exception:
-                    learned = None
-            base = int(self.config.retract_mm)
-            return max(base, int(math.ceil(learned))) if learned else base
+            """The normal rollback, or what the head's other slots measured (RB-27 review X2)."""
+            return self._fallback_floor(source) if self._rb25(source) else int(self.config.retract_mm)
 
         if occupied is not None and not recipe.get("clearance_observed_mm", 0):
             why = rollback_source(initial_rollback_mm(occupied), initial=True)
@@ -293,8 +286,8 @@ class AdaptiveFlowMixin:
                 if arrived:
                     self._adaptive_remember_forward(source, frozen[(source.unit, source.slot)], source_forward[source])
                     status["state"] = "arrived"
-                    if occupied is not None and recipe is not None and (not saved_clearance or extended_clearance):
-                        self._adaptive_pending = (occupied, recipe.get("clearance_observed_mm", 0.0))
+                    self._adaptive_arrived(source, occupied, recipe, rb, source_forward[source] - drift[source],
+                                           saved_clearance, extended_clearance)
                     return ""
                 fast_contact = contact
             serial += 1
@@ -325,17 +318,18 @@ class AdaptiveFlowMixin:
             # Once the route length is known -- the occupant's measured clearance or a saved one --
             # the incoming filament must arrive within that plus a margin, or something is wrong.
             known = 0.0
-            if recipe is not None:
+            if self._rb25(source) and (rb is not None or recipe is None or recipe.get("rb25")):
+                # RB-25: the slot's OWN route bounds its arrival (from where it starts), never the
+                # occupant's withdrawal, which is only the stretch behind the hub.
+                known = float(self._arrival_length(source) or 0.0)
+                if not known and self._longest_other_route(source):
+                    # Its own route unknown: the head's longest known route bounds nothing tighter than
+                    # the general cap (review: a longer slot must not fail as an overfeed).
+                    known = max(float(self._longest_other_route(source)),
+                                float(self.config.adaptive_arrival_cap_mm) - self.config.adaptive_arrival_margin_mm)
+            elif recipe is not None:
                 known = max(float(recipe.get("clearance_observed_mm", 0.0) or 0.0),
                             float(recipe.get("path_clear_mm", 0.0) or 0.0))
-            if not known and self.config.read_learned_path is not None:
-                # Discovery too: the head's saved hub clearance bounds every source wired to it
-                # (live 2026-09-20: 2.7 m fed into a head whose route is 1195 mm).
-                try:
-                    learned = self.config.read_learned_path(source, self._adaptive_fingerprint(source))
-                    known = float(learned) if learned else 0.0
-                except Exception:
-                    known = 0.0
             expected = (known + self.config.adaptive_arrival_margin_mm) if known else self.config.adaptive_arrival_cap_mm
             if not observation["arrived"] and source_forward[source] > expected:
                 serial += 1
@@ -376,8 +370,8 @@ class AdaptiveFlowMixin:
                 self._adaptive_remember_forward(source, frozen[(source.unit, source.slot)], source_forward[source])
                 if source == target:
                     status["state"] = "arrived"
-                    if occupied is not None and recipe is not None and (not saved_clearance or extended_clearance):
-                        self._adaptive_pending = (occupied, recipe.get("clearance_observed_mm", 0.0))
+                    self._adaptive_arrived(source, occupied, recipe, rb, source_forward[source] - drift[source],
+                                           saved_clearance, extended_clearance)
                     return ""
                 # Discovery has identified A at the inlet, ahead of the gears. Immediately
                 # run its normal long rollback; no small-step walk from the toolhead.
@@ -400,8 +394,31 @@ class AdaptiveFlowMixin:
             # OPERATOR RULE: the filament that just made contact is retracted clear of the hub
             # BEFORE anything else moves -- by everything it advanced in this approach plus the
             # hub's spring travel (never less than the pre-clear distance), not a token back-off.
+            approach = source_forward[source]
+            approach_from_start = approach - drift[source]
             retreat = int(math.ceil(max(float(self.config.preclear_mm), source_forward[source])
                                     + float(self.config.hub_spring_mm)))
+            rb_target = rb is not None and source == target and not discovery and self._rb25(target)
+            if rb_target and retreat >= 200:
+                # RB-25: the ACE under-reads reverse travel, so a long retreat asks for the share of it
+                # that brings the filament back to where it started, not ~5 % past it (review
+                # 2026-11-30: a full retreat plus its top-up pulled the slot out of its unit).
+                retreat = self._rest_command_mm(retreat)
+            hub_point = None
+            if (rb is not None and saved_clearance and source == target and not discovery
+                    and rb.get("plan") == "hub"):
+                hub_point = self._hub_point(target)
+                if hub_point is not None and self._blocked_at_hub(target, approach_from_start):
+                    # RB-25: blocked AT the hub, the incoming filament only has to go back clear of it
+                    # (to its hub distance, plus the spring), not all the way to where it started:
+                    # each 25 mm correction of the occupant is then a short push, not a whole route.
+                    contact = self._start_out(target) + approach_from_start
+                    short = contact - (hub_point - float(self.config.hub_margin_mm))
+                    retreat = int(math.ceil(min(max(float(self.config.preclear_mm), short),
+                                                max(float(self.config.preclear_mm), approach))
+                                            + float(self.config.hub_spring_mm)))
+                else:
+                    hub_point = None
             # A retreat undoes this source's own approach; it is not clearance of the occupant and
             # does not count against adaptive_clearance_mm (the cap on the departing filament).
             back = self._adaptive_backoff(source, op, serial, retreat,
@@ -417,6 +434,8 @@ class AdaptiveFlowMixin:
                 return ("%s:%d retreat of %d mm has no measured reverse travel; inspect the path"
                         % (source.unit, source.slot, retreat))
             required = source_forward[source] + float(self.config.hub_spring_mm)
+            if hub_point is not None or rb_target:
+                required = min(required, retreat - 10.0)     # its own measured retreat (RB-25)
             if occupied is not None and not discovery and actual < required:
                 # The retreat may credit up to its motion tolerance short. Before the occupant is pulled
                 # further, the incoming filament must be measured back past its approach AND the hub's
@@ -435,6 +454,9 @@ class AdaptiveFlowMixin:
                             "inspect the hub before anything else moves"
                             % (source.unit, source.slot, actual + (extra or 0.0), required))
                 actual += extra
+            if source == target:
+                self._note_target_retreat(target, actual)
+            drift[source] += max(0.0, actual - source_forward[source])
             source_forward[source] = max(0.0, source_forward[source] - actual)
             if discovery:
                 contacted.add(source)
@@ -446,6 +468,28 @@ class AdaptiveFlowMixin:
                 continue
             if occupied is None:
                 return "source is not advancing to the inlet; inspect spool and filament path"
+            if saved_clearance and rb is not None and rb.get("plan") == "hub" and rb.get("head_mm"):
+                # RB-25 S4: the target has retreated (hub-jam rule). Blocked AT the hub means the
+                # occupant is not clear of it: its hub distance is short. Pull it back a little further
+                # (`hub_backoff_step_mm`) and retry, never past its own head distance (all the way
+                # home); success saves the corrected, smaller hub distance.
+                if not self._blocked_at_hub(target, approach_from_start):
+                    return ("%s:%d stalled %.0f mm out, before reaching the %s inlet and away from the hub; "
+                            "target pulled back; inspect its spool and tube, then RESUME"
+                            % (target.unit, target.slot, approach, target.head))
+                step = int(self.config.hub_backoff_step_mm)
+                withdrawn = float(recipe.get("clearance_observed_mm", 0.0) or 0.0)
+                if withdrawn + step <= float(rb["head_mm"]) and serial < self.config.adaptive_attempts:
+                    corrections += 1
+                    status.setdefault("extensions", []).append({"source": str(occupied), "mm": step})
+                    why = rollback_source(step)
+                    if why:
+                        return why
+                    extended_clearance = True
+                    continue
+                return ("%s:%d stalled after %s:%d was pulled back all the way to its unit (%.0f mm); target "
+                        "pulled back; inspect the hub and paths, then RESUME"
+                        % (target.unit, target.slot, occupied.unit, occupied.slot, withdrawn))
             if saved_clearance:
                 # Operator (2026-09-26): the target has already retreated to where it started. The saved
                 # clearance may be short for THIS branch into the hub, so pull the occupant back further
@@ -476,30 +520,50 @@ class AdaptiveFlowMixin:
         filament that could not get past it in the hub can try again. The actual travel adds to the
         recipe's observed clearance, which is what a success then saves."""
         mm = int(getattr(self.config, "clearance_extension_mm", 100))
+        if (getattr(self, "_selection_unload_recipe", None) or {}).get("rb25"):
+            mm = int(self.config.hub_backoff_step_mm)     # RB-25: retired for measuring units
         status.setdefault("extensions", []).append({"source": str(occupied), "mm": mm})
         return rollback_source(mm)
 
-    def _adaptive_save_success(self):
-        pending = getattr(self, "_adaptive_pending", None)
-        self._adaptive_pending = None
-        if pending is None:
+    def _adaptive_arrived(self, target, occupied, recipe, rb, forward, saved_clearance, extended):
+        """The target reached the head's sensor: what the commit will learn."""
+        self._note_head_arrival(target, forward)
+        if occupied is None or recipe is None:
             return
-        source, measured = pending
-        # One clearance serves every branch into the head's hub, so it has to cover the LONGEST one
-        # (live 2026-09-26: 1094 mm was measured on slot 0; slot 3 needs ~1118). Never lower it.
-        if self.config.read_learned_path is not None:
-            try:
-                saved = self.config.read_learned_path(source, self._adaptive_fingerprint(source))
-            except Exception:
-                saved = None
-            if saved is not None and float(saved) >= float(measured):
-                return
-        callback = self.config.save_learned_path
-        if callback is None:
-            self.last_note += "; learned clearance not saved: persistence unavailable"
+        if rb is not None:
+            # RB-25: no per-head clearance is written any more. An occupant pulled back further than its
+            # hub distance said corrects that distance (the smaller one is kept).
+            head = rb.get("head_mm")
+            if extended and head:
+                withdrawn = float(recipe.get("clearance_observed_mm", 0.0) or 0.0)
+                out = max(0.0, float(head) - withdrawn)
+                self._rb25_pending_hub = (occupied, out + float(self.config.hub_margin_mm),
+                                          self._withdrawal_origin(occupied, head, recipe), withdrawn)
             return
-        try:
-            callback(source, measured, self._adaptive_fingerprint(source))
-            self.adaptive_status["learned"] = {"source": str(source), "clearance_mm": measured}
-        except Exception as exc:
-            self.last_note += "; load succeeded but learned clearance could not be saved: %s" % exc
+
+    def _start_out(self, target) -> float:
+        start = getattr(self, "_rb25_start", None)
+        if start is not None and start[0] == target and start[1] in ("exact", "staged"):
+            return float(start[2] or 0.0)
+        return 0.0
+
+    def _hub_point(self, target):
+        """Where `target` meets the shared hub, measured from rest, when known: its hub distance plus the
+        margin, or where this swap's staging left it plus the margin."""
+        margin = float(self.config.hub_margin_mm)
+        hub, _head = self._distances(target)
+        if hub is not None:
+            return hub + margin
+        start = getattr(self, "_rb25_start", None)
+        if start is not None and start[0] == target and start[1] == "staged":
+            return float(start[2] or 0.0) + margin
+        return None
+
+    def _blocked_at_hub(self, target, approach) -> bool:
+        """Whether a contact `approach` mm into this feed (from where it started) is at the shared hub
+        (spec S4: within the margin, the hub spring and 25 mm of the hub point)."""
+        margin, spring = float(self.config.hub_margin_mm), float(self.config.hub_spring_mm)
+        point = self._hub_point(target)
+        if point is None:
+            return approach <= margin + spring + 25.0
+        return self._start_out(target) + approach <= point + spring + 25.0

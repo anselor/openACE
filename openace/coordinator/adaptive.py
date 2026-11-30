@@ -7,6 +7,7 @@ import copy
 import logging
 import math
 
+from .wording import retry_words
 from ..interfaces.types import AssistUse, EventKind, FailureClass, slot_presence_refusal
 from ..model.lane_data import identity_key
 from .edge_feed import MotionProgress, UNREADABLE_SETTLE_S
@@ -171,7 +172,7 @@ class AdaptiveSwapMixin:
         started=self.clock.now()
         owner=self.buffer_owners.create(
             owner_id=self._op('buffer'),abort_scope=op,head=d.head,unit=d.unit,slot=d.slot,
-            session=us.session,state='starting',reason='',destination=d,qualification=False,
+            session=us.session,state='starting',reason='',destination=d,
             mode='buffer',direction='feed',regulation='buffer regulated; no distance bound')
         owner_operation=self.operation_manager.ensure(owner.owner_id,None,'assist')
         owner_operation.track_slot(d.unit,d.slot)
@@ -376,8 +377,8 @@ class AdaptiveSwapMixin:
         cap = int(unit.capabilities().max_feed_mm or 0) or 1500
         if not self._whole(mm) or not 1 <= mm <= cap:
             return refuse("MM must be an integer in 1..%d" % cap)
-        if self.operation_manager.has_workflows() or self.current_trial() is not None:
-            return refuse("an operation or qualification trial is in progress")
+        if self.operation_manager.has_workflows():
+            return refuse("an operation is in progress")
         snap = unit.snapshot()
         why = self._unit_stop_refusal(unit_id)
         if why or self._aborting():
@@ -441,7 +442,7 @@ class AdaptiveSwapMixin:
                     stopped = self._adaptive_stop_completed(
                         unit, slot, sub + ":stop", op, snap.session, completed, result)
                 if not stopped:
-                    result["reason"] = result["reason"] or "ACE retract stop unconfirmed; run OPENACE_RECOVER"
+                    result["reason"] = result["reason"] or ("the unit did not confirm the pull-back stopped; %s" % retry_words(self))
                 after = unit.snapshot()
                 if (not after.connected or after.session != snap.session or after.fault
                         or self._unit_identity(unit) != frozen["unit_identity"] or self._aborting(op)):

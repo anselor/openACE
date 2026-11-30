@@ -45,8 +45,7 @@ starting point for a new printer, and `protocol-comparison.md` for the wire form
 
 **[reference/](reference/)**: ACE hardware notes, documented and observed.
 
-**[testing/](testing/)**: acceptance runs against real hardware, including what failed and why, and the
-supervised measurement procedures that use `OPENACE_QUALIFY`.
+**[testing/](testing/)**: acceptance runs against real hardware, including what failed and why.
 
 ## Archive
 

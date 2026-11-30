@@ -54,7 +54,7 @@ def test_unconfirmed_assist_off_retains_owner_obligations_and_reservation(assist
                 raise RuntimeError('write uncertain')
             return OpResult(kind == 'silent', op, 'refused')
         assisted['unit'].assist = stop
-    assert 'OPENACE_RECOVER' in c.assist_off('h0')
+    assert 'try again' in c.assist_off('h0')
     assert c.buffer_owners['h0']['state'] == 'uncertain'
     assert c.stop_pending['ace0']
     obligation = next(x for x in c.operation_manager.recovery_obligations()
@@ -74,18 +74,16 @@ def test_success_does_not_release_unrelated_reservation_or_stop(assisted):
                       if x.op_id == 'other')
     assert set(obligation.unresolved_units) == {'ace0'}
     assert c.stop_pending['ace0']
-    assert 'OPENACE_RECOVER' in c.assist_off('h0')
+    assert 'try again' in c.assist_off('h0')
 
 
-@pytest.mark.parametrize('busy', ['operation', 'preparing', 'trial'])
-def test_no_interruption_of_another_operation_or_qualification(assisted, busy):
+@pytest.mark.parametrize('busy', ['operation', 'preparing'])
+def test_no_interruption_of_another_operation(assisted, busy):
     c = assisted['coord']
     if busy == 'operation':
         c.operation_manager.ensure('other', 'h2')
-    elif busy == 'preparing':
-        c._preparing_select = 'other'
     else:
-        c.current_trial = lambda: object()
+        c._preparing_select = 'other'
     before = list(assisted['unit'].calls)
     assert 'in progress' in c.assist_off('h0')
     assert assisted['unit'].calls == before

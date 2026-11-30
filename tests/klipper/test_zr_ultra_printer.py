@@ -50,9 +50,6 @@ variable_park_x: -13
 variable_park_y: 80
 gcode: RESPOND MSG="parked"
 
-[gcode_macro _OPENACE_ZRU_ASSIST_PULL]
-gcode: RESPOND MSG="assisted pull"
-
 [gcode_macro _OPENACE_ZRU_EXTRUDE]
 gcode: RESPOND MSG="extruded"
 
@@ -410,7 +407,7 @@ def test_park_unload_prep_and_finish_load_call_the_configured_macros(rig):
     assert printer.lookup_object("gcode_macro _TIP_SHAPE_RETRACT").calls == [{"MATERIAL": "PLA"}]
     assert not printer.lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_CLEAR").calls
     tip = kinds(rig["events"], EventKind.ACTION_DONE)[-2].data
-    assert tip["remainder"] == 76 and tip["net"] == 57 and tip["target"] == 210
+    assert tip["remainder"] == 23 and tip["net"] == 110 and tip["target"] == 210
     purge = printer.lookup_object("gcode_macro _OPENACE_ZRU_PURGE").calls[0]
     assert purge.get("PURGE") == "42.0"
     assert printer.lookup_object("gcode_macro WIPE_NOZZLE").calls

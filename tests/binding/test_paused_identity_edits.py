@@ -22,7 +22,7 @@ def test_paused_identity_permission_preserves_job_and_source_guards(patch, pause
     revision = store.config_revision
     job[0] = True
     if busy:
-        heads.append(('h0', 'reserved for a qualification trial'))
+        heads.append(('h0', 'reserved by select-7, an operation in progress'))
     if patch:
         result = editor.patch_filament('h0', 'ace0', 0, 'PLA', None, False, False)
     else:
@@ -33,7 +33,7 @@ def test_paused_identity_permission_preserves_job_and_source_guards(patch, pause
     assert store.default_map.assigned() == before_map
     assert dict(store.topology.wiring) == before_routes
     if busy:
-        assert 'qualification trial' in result.message
+        assert 'an operation in progress' in result.message
     # Paused metadata permission never permits a map edit during this job.
     result = editor.map_tool(1, 'h1', None, None)
     assert not result.ok and 'job map is active' in result.message

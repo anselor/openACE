@@ -716,7 +716,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
             return ("unit %s has an unresolved stop on slot %d (%s); no slot may move until it is "
                     "confirmed" % (self.unit_id, other, self._stops[other].stop_op))
         if self._stop_obligations:
-            return "unit %s has unresolved stop obligations on slots %s; run OPENACE_RECOVER" % (
+            return "unit %s has not confirmed that slots %s stopped; nothing may move until it does" % (
                 self.unit_id, sorted(self._stop_obligations))
         if not self.config.concurrent_slots and self._moves:
             other = sorted(self._moves)[0]
@@ -885,7 +885,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         self._seq += 1
         self._dryer.observe(status)
         self._observe_tail(status)
-        self._fault = ("unexpected motion after stop; run OPENACE_RECOVER"
+        self._fault = ("the unit moved after it was told to stop; check it, then try again"
                        if self._unexpected_motion else None)
         self._status = self._normalize(status, self.config.slots)
         for entry in self._status.slots:

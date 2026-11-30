@@ -32,6 +32,48 @@ class HeaterRouting:
         self.refuse = refuse
         self._replay_targets = None
         self._wait_replay_intent = None
+        self._job_heat = {}                # head -> last positive nozzle target the print set
+        self._job_heat_generation = None
+
+    def note_print_target(self, head, target, wait):
+        """Remember the last PRINTING temperature this print asked of `head`: an M109 (the print waits
+        for it), or an M104 at or above the head's min_extrude_temp. A slicer's idle/standby preheat
+        ("M104 T1 S150") is not one. A resume that finds a head off heats it back to this."""
+        host = self.host
+        if head is None or not host.job_active:
+            return
+        try:
+            value = float(target)
+        except (TypeError, ValueError):
+            return
+        if not (value > 0 and math.isfinite(value)):
+            return
+        if not wait and value < self.min_extrude_temp(head):
+            return
+        job = self._job_key()
+        if self._job_heat_generation != job:
+            self._job_heat, self._job_heat_generation = {}, job
+        self._job_heat[head] = value
+
+    def last_print_target(self, head):
+        """The last positive target this print set for `head`, or None."""
+        if self._job_heat_generation != self._job_key():
+            return None
+        return self._job_heat.get(head)
+
+    def min_extrude_temp(self, head):
+        """The head's min_extrude_temp, or 0 when the printer target cannot say."""
+        read = getattr(self.host.printer_actions, "min_extrude_temp", None)
+        try:
+            value = float(read(head)) if read is not None else 0.0
+        except Exception:
+            return 0.0
+        return value if math.isfinite(value) else 0.0
+
+    def _job_key(self):
+        """This print, as the resume transaction's command scope identifies it."""
+        scope = self.host.resume_transaction.capture_command_scope()
+        return (scope.generation, scope.job_identity)
 
     @contextmanager
     def collect_replay_targets(self, wait_intent=None):
@@ -254,6 +296,7 @@ class HeaterRouting:
                     return transaction.retire_command(scope)
                 if not host._checkpoint(gcmd):
                     self._completed_replay_target(replay_targets, head)
+                    self.note_print_target(head, params.get("S"), wait)
                 return result
             # A T-addressed M104/M109 is a routed operation, so the order matters and is: reconcile the
             # print state, apply the guard, and only THEN resolve the destination. Resolving first would
@@ -340,5 +383,6 @@ class HeaterRouting:
             # next statement after M109 is the purge. Nothing can interleave between here and it.
             if not host._checkpoint(gcmd):
                 self._completed_replay_target(replay_targets, action.head)
+                self.note_print_target(action.head, action.target, action.wait)
             return None
         return handler

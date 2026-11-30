@@ -22,6 +22,22 @@ PRECLEAR_MM = 50
 #: The normal full rollback of a departing filament.
 RETRACT_MM = 900
 
+#: RB-25: a staged incoming filament is backed off this far from where it stalled at the hub; a slot
+#: withdrawn behind the hub stops this far short of it.
+HUB_MARGIN_MM = 50
+
+#: RB-25: when an incoming filament is still blocked at the hub, the occupant is pulled back this much
+#: further before each retry (a short learned hub distance correcting itself).
+HUB_BACKOFF_STEP_MM = 25
+
+#: RB-25: a withdrawal to rest commands this share of the distance. The ACE under-reads reverse travel
+#: (a few %, not exactly known), and a measured withdrawal runs until its reading reaches the target; a
+#: share at or below the worst under-read ends at or slightly short of rest, never past it.
+REST_WITHDRAW_FRACTION = 0.90
+
+#: RB-25: the longest single ACE reverse command of a measured withdrawal; longer ones go in steps.
+WITHDRAW_STEP_MM = 300
+
 #: One extruder reverse step with rollback assist, bounded by the target's retract contract (1..40).
 ASSISTED_REVERSE_STEP_MM = 25
 
