@@ -3,7 +3,8 @@
 Live 2026-11-27: Green's unload was interrupted after tip shaping, the clear sensor recorded the head
 empty, and Teal was then fed into the tube Green still occupied. The record now says which way the
 filament was moving: an OUTGOING one with a clear sensor is brought back to the sensor and unloaded
-properly; an INCOMING one with a clear sensor never reached the head and the head is empty."""
+properly. Since 2026-11-29 an INCOMING one is treated the same way (it may sit past the hub, in the
+way of every other slot of the head); only selecting that same source simply feeds it on."""
 from openace.model.loaded import Evidence, FilamentIdentity
 from openace.model.topology import Destination
 from tests.coordinator.test_next_unload import loaded
@@ -40,19 +41,36 @@ def test_unload_brings_stranded_filament_back_to_the_sensor_first(rig):
     assert rig['loaded'].get('h0').verified_empty
 
 
-def test_incoming_filament_with_a_clear_sensor_leaves_the_head_empty(rig):
+def test_incoming_filament_with_a_clear_sensor_is_withdrawn_not_recorded_empty(rig):
+    """Changed 2026-11-29 (owner and coordinator: never lose track of filament in a shared path).
+    This used to say an INCOMING filament with a clear sensor never reached the head, so the head was
+    empty and OPENACE_UNLOAD did nothing. On hardware that left A2 past the hub, and the next load
+    jammed against it. The clear sensor speaks for the head, not the tube: the incoming filament is
+    brought to the sensor and unloaded, exactly as an outgoing one is."""
     c = _strand(rig, outgoing=False)
     before = len(rig['unit'].moves)
     out = c.unload_head('h0')
-    assert out.ok and 'already empty' in out.reason, out
-    assert len(rig['unit'].moves) == before
+    assert out.ok and 'already empty' not in out.reason, out
+    kinds = [m[0] for m in rig['unit'].moves[before:]]
+    assert 'retract' in kinds and kinds.index('retract') > 0, kinds   # fed forward first
+    assert rig['loaded'].get('h0').verified_empty
 
 
-def test_stranded_filament_whose_slot_lost_it_is_recorded_empty(rig):
+def test_stranded_filament_whose_slot_lost_it_is_refused_and_kept(rig):
+    """Changed 2026-11-29 (owner: never lose track of filament in a shared path). This used to record
+    the head empty. Nothing can pull the strand back, so nothing moves, the record stays, and the
+    person is told to clear it by hand; RECOVER (or the next press, 2026-11-29 "no recovery
+    ceremony") then records empty, since the slot no longer grips."""
     c = _strand(rig, outgoing=True)
     rig['unit']._present[0] = None
+    before = len(rig['unit'].moves)
     out = c.unload_head('h0')
-    assert out.ok and 'already empty' in out.reason, out
+    assert not out.ok and "ace0:0's filament may still be in head h0's path" in out.reason, out
+    assert len(rig['unit'].moves) == before
+    load = rig['loaded'].get('h0')
+    assert load.moving and load.destination == D0
+    c.recover('h0')
+    assert rig['loaded'].get('h0').verified_empty
 
 
 def test_selecting_the_stranded_source_feeds_it_on_without_an_unload(rig):

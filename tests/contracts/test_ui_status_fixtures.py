@@ -7,7 +7,7 @@ from openace.binding.ui_status import UiPublication, build_ui
 from openace.model.loaded import Evidence, FilamentIdentity, HeadLoad
 from openace.model.topology import Destination
 
-FIXTURES = Path(__file__).resolve().parents[2] / "docs" / "contracts" / "wmplus-status-v1"
+FIXTURES = Path(__file__).resolve().parents[2] / "docs" / "contracts" / "openace-status-v1"
 GREEN = FilamentIdentity("PLA", "#008060", 220, 0, "", None, None, "user", "eSUN", "", "Green")
 TEAL = FilamentIdentity("PLA", "#00CCCC", 220, 0, "", None, None, "user", "ELEGOO", "", "Teal")
 RED = FilamentIdentity("PLA", "#CD001A", 220, 0, "", None, None, "user", "IC3D", "", "Red")

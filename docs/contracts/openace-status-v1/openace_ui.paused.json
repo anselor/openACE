@@ -1,9 +1,9 @@
 {
   "attention": {
-    "code": "unload_stuck",
-    "detail": "inlet did not provide a fresh clear edge within reverse envelope (118 mm; head sensor on Head 2 reads present after extruder 118 mm, ACE 0 mm commanded)",
+    "code": "feed_failed",
+    "detail": "A2 met resistance before reaching the Head 2 inlet on 5 attempts; filament pulled back; inspect the spool and path, then RESUME",
     "head": "h1",
-    "message": "Head 2 could not unload the filament from A1: it is still at the head. Check that its spool can turn and take the filament back, pull it back by hand if needed, then press Resume.",
+    "message": "Slot A2 is not feeding. Check that the filament end is pushed fully into the slot and the spool turns freely, then press Resume.",
     "resume": true,
     "source": "ace0:1",
     "tool": 2
@@ -22,47 +22,42 @@
   "heads": [
     {
       "can": [],
-      "color": "",
+      "color": "#CD001A",
       "feed": "direct",
       "id": "h0",
-      "material": "",
-      "name": "",
+      "material": "PLA",
+      "name": "IC3D PLA Red",
       "sensor": true,
-      "source": null,
+      "source": "external:h0",
       "source_label": null,
-      "state": "unknown",
-      "temp": 0,
-      "vendor": ""
+      "state": "loaded",
+      "temp": 220,
+      "vendor": "IC3D"
     },
     {
       "can": [
+        "load",
         "unload"
       ],
-      "color": "#008060",
+      "color": "#00CCCC",
       "feed": "unit",
       "id": "h1",
       "material": "PLA",
-      "name": "eSUN PLA Green",
-      "sensor": true,
-      "source": "ace0:0",
-      "source_label": "A1",
+      "name": "ELEGOO PLA Teal",
+      "sensor": false,
+      "source": "ace0:1",
+      "source_label": "A2",
       "state": "in_transit",
       "temp": 220,
-      "vendor": "eSUN"
+      "vendor": "ELEGOO"
     }
   ],
   "job": {
     "active": true,
     "paused_tool": 2,
-    "resuming": null,
-    "tools": {
-      "2": {
-        "head": "h1",
-        "source": "ace0:1"
-      }
-    }
+    "resuming": null
   },
-  "revision": 19,
+  "revision": 12,
   "schema": 1,
   "session": "268000",
   "tools": {

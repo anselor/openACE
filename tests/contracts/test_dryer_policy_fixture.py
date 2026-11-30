@@ -5,7 +5,7 @@ from pathlib import Path
 
 from openace.model.drying import policy
 
-FIXTURES = Path(__file__).resolve().parents[2] / "docs" / "contracts" / "wmplus-status-v1"
+FIXTURES = Path(__file__).resolve().parents[2] / "docs" / "contracts" / "openace-status-v1"
 
 
 def test_mixed_unit_fixture():

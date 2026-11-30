@@ -64,6 +64,13 @@ class Scheduler:
             w.cancel()
         self._waiters.clear()
 
+    def cancel_unless(self, reason: str, keep) -> None:
+        """Cancel every wait except those `keep(waiter)` says survive."""
+        for w in list(self._waiters):
+            if keep(w):
+                continue
+            w.cancel()
+
     def cancel_operation(self, operation_id: str) -> None:
         """Cancel ordinary waits owned by one workflow, never safety/recovery waits."""
         for waiter in list(self._waiters):

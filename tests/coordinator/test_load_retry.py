@@ -116,13 +116,17 @@ def test_no_alternate_positions_means_retries_stay_at_the_purge_position(rig):
     assert "feed_position" not in [m for m, _h, _o in printer.calls]
 
 
-def test_a_stall_far_from_the_head_does_not_move_the_head(rig):
+def test_every_failed_feed_moves_on_round_the_alternate_positions(rig):
+    """Owner, 2026-11-29: B1 into Head 4 (no learned route) stalled with the filament in the head and
+    the tube at an angle; no attempt moved the head. Every feeding error takes the next position."""
     coord, printer = rig["coord"], rig["printer"]
     coord.config.load_attempts = 3
     printer.feed_position_count = 2
     _stalling(coord, [70.0, 70.0, 70.0])
+    alts, stub = [], coord._load_attempt
+    coord._load_attempt = lambda *a, alt=0: (alts.append(alt), stub(*a, alt=alt))[1]
     assert not coord.select_tool(0).ok
-    assert coord._alternate_feed_position.__name__ and "feed_position" not in [m for m, _h, _o in printer.calls]
+    assert alts == [0, 1, 2], alts           # purge position, then each alternate in turn
 
 
 def test_a_load_lost_at_the_head_is_pulled_back_before_the_retry_even_with_a_clear_sensor(rig):

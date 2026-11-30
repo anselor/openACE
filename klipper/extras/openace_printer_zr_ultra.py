@@ -424,8 +424,8 @@ class ZrUltraPrinter(KlipperPrinterBase):
         return value if isinstance(value, dict) else {}
 
     def pause_macro_owns_native(self):
-        """WM+'s PAUSE saves the print position and calls its renamed native handler (BASE_PAUSE)
-        itself, and is a no-op when the print is already paused."""
+        """A PAUSE macro that renames the native handler to BASE_PAUSE saves the print position and
+        calls BASE_PAUSE itself, and is a no-op when the print is already paused."""
         row = self._resume_status('configfile').get('settings', {}).get('gcode_macro pause', {})
         source = row.get('gcode')
         return (str(row.get('rename_existing', '')).upper() == 'BASE_PAUSE' and isinstance(source, str)
@@ -452,8 +452,10 @@ class ZrUltraPrinter(KlipperPrinterBase):
             self._wm_resume_source_known = known
         if not self._wm_resume_source_known:
             return None
-        # Power-loss recovery has a different entry contract, owned by WM.
-        if self._resume_status('gcode_macro _WMP_RECOVERY_BEGIN').get('active') is not False:
+        # Another component that owns power-loss recovery on this printer has a different entry
+        # contract while its recovery runs ([openace] external_recovery_macro).
+        owner = getattr(getattr(self.host, 'config', None), 'external_recovery_macro', None)
+        if owner and self._resume_status('gcode_macro ' + str(owner).lower()).get('active') is not False:
             return None
         variables = self._resume_status('save_variables').get('variables', {})
         count = variables.get('thr_number')

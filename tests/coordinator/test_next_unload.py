@@ -142,9 +142,12 @@ def test_stuck_inlet_sensor_stops_paired_reverse_before_rollback_or_feed(rig):
     assert not any(x[0] == 'feed' and x[1] == 1 for x in u.moves)     # the new source never fed
     assert not any(x[0] == 'retract' and x[2] >= 100 for x in u.moves)  # no hub clearance retract
     assert rig['loaded'].get('h0').state == 'unknown'
-    # and the pause refuses further selections until RESUME (or OPENACE_RECOVER CLEAR_PAUSE=1)
+    # The record of that failure is not a gate: a further selection is attempted, and with the
+    # switch still stuck it is refused again for the same physical reason (never for "paused").
     again = c.select_tool(1)
-    assert not again.ok and again.stage == 'paused'
+    assert not again.ok and again.stage != 'paused'
+    assert 'paused after a failed' not in again.reason
+    assert not any(x[0] == 'feed' and x[1] == 1 for x in u.moves)     # still nothing fed past the jam
     assert c.resume() == 1 and c.paused is None
 
 

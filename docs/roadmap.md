@@ -169,7 +169,7 @@ openACE now publishes status objects for a touchscreen client and accepts the ed
 client sends, including `OPENACE_ASSIGN_SLOT`, which assigns a slot to a head without the client
 handling tool numbers, and the `OPENACE_UNIT_*` commands, which register and remove units without a
 config edit. The surface is specified in
-[contracts/wmplus-status-v1/README.md](contracts/wmplus-status-v1/README.md). The screen itself is a
+[contracts/openace-status-v1/README.md](contracts/openace-status-v1/README.md). The screen itself is a
 separate project and is not in this repository. In Fluidd and Mainsail the buttons are still macro
 facades that run the same commands.
 

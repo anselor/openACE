@@ -1,14 +1,11 @@
 {
-  "attention": {
-    "code": "feed_failed",
-    "detail": "A2 met resistance before reaching the Head 2 inlet on 5 attempts; filament pulled back; inspect the spool and path, then RESUME",
+  "attention": null,
+  "busy": {
     "head": "h1",
-    "message": "Slot A2 is not feeding. Check that the filament end is pushed fully into the slot and the spool turns freely, then press Resume.",
-    "resume": true,
+    "kind": "select",
     "source": "ace0:1",
     "tool": 2
   },
-  "busy": null,
   "config_revision": 3,
   "editor_revision": 4,
   "features": [
@@ -36,6 +33,7 @@
     },
     {
       "can": [
+        "load",
         "unload"
       ],
       "color": "#00CCCC",
@@ -53,10 +51,20 @@
   ],
   "job": {
     "active": true,
-    "paused_tool": 2,
-    "resuming": null
+    "paused_tool": null,
+    "resuming": null,
+    "tools": {
+      "1": {
+        "head": "h1",
+        "source": "ace0:0"
+      },
+      "2": {
+        "head": "h1",
+        "source": "ace0:1"
+      }
+    }
   },
-  "revision": 12,
+  "revision": 9,
   "schema": 1,
   "session": "268000",
   "tools": {

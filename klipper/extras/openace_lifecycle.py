@@ -96,8 +96,12 @@ class Lifecycle:
         text = str(filename).replace("\\", "/")
         vsd = self.host.printer.lookup_object("virtual_sdcard", None)
         root = getattr(vsd, "sdcard_dirname", None) if vsd is not None else None
+        # Case-insensitive: Klipper opens a print file whatever the case it was asked for in, so the
+        # name it then reports can differ in case from the one the job was established with. Treating
+        # that as another print dropped the print's tool (review 2026-11-29).
+        text = text.lower()
         if root:
-            root = str(root).replace("\\", "/").rstrip("/") + "/"
+            root = str(root).replace("\\", "/").rstrip("/").lower() + "/"
             if text.startswith(root):
                 text = text[len(root):]
         text = text.lstrip("/")
@@ -190,6 +194,8 @@ class Lifecycle:
 
     def _mark_unestablished(self, print_state, detail=None):
         self.host.resume_transaction.begin_unestablished_job()
+        if self.host.job_active:
+            self.host.forget_print_tool()              # a different print took over: not its tool
         self.host._job_map = None
         self.host._staged = None
         self.host.job_active = True
@@ -282,6 +288,10 @@ class Lifecycle:
     def _clear_job_state(self, reason):
         """The destructive half of `_clear_job`, run only once the teardown is known to still be ours.
         Nothing here yields, so it cannot be interleaved with an activation."""
+        if self.host.job_active:
+            # What the print that is ending selected says nothing about the next print. A tool a
+            # person loads between prints is kept: it is the latest selection, not another job's.
+            self.host.forget_print_tool()
         self.host._job_map = None
         self.host.job_active = False
         self.host._job_established = True
@@ -594,6 +604,7 @@ class Lifecycle:
         if prev_m24 is not None:
             self.host.gcode.register_command("M24", self._make_m24_wrapper(prev_m24), desc="openACE-wrapped M24")
         prev_resume = self.host.gcode.register_command("RESUME", None)
+        self._resume_registered = prev_resume is not None
         if prev_resume is not None:
             def resume(gcmd, _prev=prev_resume):
                 # Operator (2026-09-20): the touchscreen's resume must work after ANY openACE pause.
@@ -615,6 +626,9 @@ class Lifecycle:
                             return _prev(gcmd)
                         return None
                     self._reconcile_print_state()
+                    if self.host.job_active:
+                        # Sent by a person or a front end: the same transaction RESUME runs.
+                        return self.host.resume_transaction.request(gcmd, _prev)
                     if self.host.resume_transaction.native_release_allowed(gcmd):
                         return _prev(gcmd)
                 self.host.gcode.register_command(name, release, desc="openACE-guarded native resume")
@@ -739,9 +753,10 @@ class Lifecycle:
                     and self.host.resume_transaction.pending is None):
                 return prev(gcmd)                        # deliberate new-start dispatch
             if self.host.job_active or self.host.resume_transaction.running:
-                if self.host.resume_transaction.native_release_allowed(gcmd):
-                    return prev(gcmd)
-                return None
+                # Not the transaction's own release (handled above): a person or a front end sent
+                # M24 on an active job. It runs the same transaction RESUME runs.
+                return self.host.resume_transaction.request(
+                    gcmd, prev, getattr(self, "_resume_registered", True))
             selected = self._selected_file()
             if selected is None:
                 return prev(gcmd)

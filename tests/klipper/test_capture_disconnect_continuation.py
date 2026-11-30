@@ -1,4 +1,7 @@
-"""Mid-capture lost connection also leaves stops unresolved until rebind."""
+"""Mid-capture lost connection also leaves stops unresolved until rebind.
+
+Rule for the hand correction afterwards (owner, 2026-11-29, "Auto-check"): a stranded incoming source
+whose slot still reads present stays on record through RECOVER; the next load carries on from it."""
 from tests.klipper.test_full_extra import rig
 from tests.klipper.test_start_boundary import vendor_printer
 from openace.transport.discovery import BindingNotFound
@@ -38,11 +41,14 @@ def test_capture_disconnect_no_stop_confirmation_then_rebind_correct_and_continu
         assert len(r.device.moves) == before, 'RESUME moved with unresolved lost-unit stops'
         assert 'vendor_resume' not in events
     # Reconnect is now possible; explicit manual correction removes the partial
-    # strand from the head and leaves the original spool in its feeder.
+    # strand from the head and leaves the original spool in its feeder. Its slot still reads
+    # present, so RECOVER keeps the incoming source on record (owner 2026-11-29, "Auto-check": it
+    # may still be in the shared path); RESUME's load of that same slot simply feeds it on.
     r.printer.lookup_object('filament_switch_sensor filament0').set(False)
     r.run('OPENACE_RECOVER HEAD=h0')
     assert runtime.driver is not old and runtime.driver.snapshot().connected
-    assert r.obj.store.loaded.get('h0').verified_empty
+    load = r.obj.store.loaded.get('h0')
+    assert load.moving and load.destination.unit == 'ace0' and load.destination.slot == 0, load
     assert not r.obj.coordinator.stop_pending.get('ace0')
     before = len(r.device.moves)
     r.run('RESUME')

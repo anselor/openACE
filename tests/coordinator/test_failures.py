@@ -543,3 +543,14 @@ def test_a_change_the_person_stopped_is_recorded_as_stopped_not_as_what_it_was_d
     coord.operator_stop = False
     coord._pause(1, Destination("h0", "ace0", 1), "unload", "inlet did not provide a fresh clear edge")
     assert coord.paused["stage"] == "unload"
+
+
+def test_a_pause_pressed_during_a_change_is_worded_as_a_pause(rig):
+    """Owner, 2026-11-28: "pause during filament change should pause as soon as reasonably possible as
+    long as it doesn't leave things in a broken state." It is the same stop as PAUSE during a redo; the
+    record says paused, not stopped."""
+    coord = rig["coord"]
+    coord.operator_stop = "pause"
+    coord._pause(1, Destination("h0", "ace0", 1), "unload", "inlet did not provide a fresh clear edge")
+    assert coord.paused["stage"] == "stopped"
+    assert coord.paused["reason"].startswith("Paused during a filament change.")

@@ -12,7 +12,8 @@ def test_cleanup_reporting_does_not_mask_original_native_safety():
     def fail(exc):
         raise exc
     host = S(_fault_sequence=0, _job_generation=1, job_active=True,
-             last_error=None, error_revision=0, _current_tool=0)
+             last_error=None, error_revision=0, _current_tool=0, _print_tool=0,
+             _resume_tool=lambda: 0)
     host._job_identity = lambda: ('file', 1, 'frozen')
     host._resume_is_paused = lambda: True
     host.printer = S(is_shutdown=lambda: False)

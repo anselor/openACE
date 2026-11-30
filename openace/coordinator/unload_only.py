@@ -19,14 +19,15 @@ class UnloadOnlyMixin:
     TO_UNIT_STEP_MM = 300
     TO_UNIT_MAX_STEPS = 12
 
-    def unload_head(self, head: str, to_unit: bool = False):
+    def unload_head(self, head: str, to_unit: bool = False, cool: bool = True):
+        """`cool=False`: part of a selection (a strand withdrawn before a hand-fed tool), which keeps
+        the heater for what follows instead of turning it off."""
         from .select import Outcome
         op = self._op("unload")
         self.operation_manager.request_abort("", ())
-        paused = getattr(self, "paused", None)
-        if paused:
-            return Outcome(False, "paused", "openACE is paused after a failed %s (%s); run OPENACE_RECOVER CLEAR_PAUSE=1 "
-                           "to clear first" % (paused["stage"], paused["reason"]), op)
+        self._stop_window = self._deferred_stop = None   # a stop here is never held (owner: unchanged)
+        # An earlier failed change is a record, not a gate (see `select_destination`).
+        self._supersede_pause("unloading %s" % head)
         stop_refusal = self._unit_stop_refusal(*self.units)
         if stop_refusal:
             return Outcome(False, "preflight", stop_refusal, op)
@@ -34,7 +35,11 @@ class UnloadOnlyMixin:
             return Outcome(False, "preflight", "unknown head %s" % head, op)
         self._in_transit_recycle = None
         self._in_transit_reseat = None
+        self._in_transit_blocked = None
         load = self._corroborate_persisted(head, self.printer.capabilities().heads[head])
+        blocked, self._in_transit_blocked = self._in_transit_blocked, None
+        if blocked is not None and blocked[0] == head:
+            return Outcome(False, "preflight", blocked[1], op)
         if load.state == "empty" and load.verified_empty:
             return Outcome(True, "done", "head %s is already empty" % head, op)
         if load.state == "loaded" and load.destination is not None and load.destination.is_direct:
@@ -152,7 +157,8 @@ class UnloadOnlyMixin:
             restore = self.operation_manager.restore_quieted(op)
             if restore:
                 note = (note + "; " + restore) if note else restore
-            self.printer.set_temp(head, 0.0, op + ":cool")
+            if cool:
+                self.printer.set_temp(head, 0.0, op + ":cool")
             operation.finish(Commit(note))
             return Outcome(True, "done", note, op)
         except Exception as original:

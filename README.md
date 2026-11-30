@@ -58,7 +58,7 @@ have to be decided before it could be in.
 - RFID filament identity. Identity is what you tell openACE it is.
 - Per-material tip shaping.
 - A panel of its own. openACE is driven by G-code commands. It publishes status objects for a
-  touchscreen client ([the contract](docs/contracts/wmplus-status-v1/README.md)), but the screen
+  touchscreen client ([the contract](docs/contracts/openace-status-v1/README.md)), but the screen
   itself is not part of this repository.
 - Unloading hand-fed filament. A person pulls it out and reports it with `OPENACE_UNLOADED_DIRECT`.
 - Snapmaker U1. It is recognised but not drivable; openACE refuses the target at startup.
@@ -131,7 +131,7 @@ openACE believes about every head, slot and unit, and why.
 - [Documentation index](docs/README.md): what is here, and who each part is for.
 - [Command reference](docs/commands.md): every command, and the status object a macro can read.
 - [Roadmap and known limitations](docs/roadmap.md): what is not built, and what has been built since.
-- [Screen status contract](docs/contracts/wmplus-status-v1/README.md): the status objects a touchscreen client reads.
+- [Screen status contract](docs/contracts/openace-status-v1/README.md): the status objects a touchscreen client reads.
 - [Adding a printer](docs/adding-a-printer.md): how to write a target for another machine.
 - [docs/research/](docs/research/): hardware and protocol investigation notes.
 - [docs/testing/](docs/testing/): acceptance runs on real hardware.

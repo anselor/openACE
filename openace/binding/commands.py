@@ -356,9 +356,16 @@ class Editor:
         if unit not in self.store.topology.units:
             return EditResult(False, "unknown unit %s" % unit)
         topo, dm, ids, names, layout = self._copies()
-        names[unit] = name
-        return self._commit(topo, dm, ids, names, layout, "%s named %r"
-                            % (unit_title(getattr(self.store, "unit_letters", None), unit), name))
+        name = str(name or "").strip()
+        title = unit_title(getattr(self.store, "unit_letters", None), unit)
+        if name:
+            names[unit] = name
+            message = "%s named %r" % (title, name)
+        else:
+            # An empty name removes the description: nothing is stored (owner, 2026-11-29).
+            names.pop(unit, None)
+            message = "%s: description removed" % title
+        return self._commit(topo, dm, ids, names, layout, message)
 
 
 def resolve_lane_key(text: str, default: DefaultToolMap):

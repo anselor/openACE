@@ -149,7 +149,15 @@ def test_attention_texts_name_units_and_slots_by_label():
     feed = ui(store, job_active=True, paused={"tool": 1, "stage": "feed", "head": "h1",
                                                "reason": "ace0:1 met resistance"})["attention"]
     assert feed["message"].startswith("Slot B2 is not feeding.") and feed["detail"] == "B2 met resistance"
-    for text in (down, both, lost, back, feed):
+    far = ui(store, job_active=True, paused={"tool": 1, "stage": "feed", "head": "h1",
+                                              "reason": "selecting T1 failed at feed: the filament stopped about 1530 mm "
+                                                        "from the unit; ace0:1 met resistance"})["attention"]
+    # Owner, 2026-11-29: it reached the head, so "push the filament into the slot" was wrong; and no
+    # tool numbers or console wording on the screen.
+    assert far["message"] == ("B2 could not be loaded into Head 2: it stopped about 1530 mm out. Check B2's "
+                              "tube and spool, then press Resume.")
+    assert "T1" not in far["message"] and "openace" not in far["message"]
+    for text in (down, both, lost, back, feed, far):
         assert "ace0" not in text["message"] and "ace0" not in text["detail"]
 
 
@@ -162,3 +170,14 @@ def test_user_text_uses_labels_when_given_the_letters():
         "ACE A has an unresolved stop on slot 2; run OPENACE_RECOVER"
     assert t("run OPENACE_RECOVER HEAD=h1 UNIT=ace0 SLOT=1") == "run OPENACE_RECOVER HEAD=h1 UNIT=ace0 SLOT=1"
     assert t("openACE could not confirm ace0:0 stopped") == "openACE could not confirm A1 stopped"
+
+
+def test_an_empty_name_removes_the_description():
+    """Owner, 2026-11-29: the name is an optional description after the letter ("ACE A - left")."""
+    store, units, editor, writes = rig()
+    units.add("ace0", {"usb_serial": "S0"})
+    assert editor.rename_unit("ace0", "left").message == "ACE A named 'left'"
+    assert store.unit_names == {"ace0": "left"}
+    out = editor.rename_unit("ace0", "  ")
+    assert out.ok and out.message == "ACE A: description removed"
+    assert "ace0" not in store.unit_names and "ace0" not in writes[-1].get("unit_names", {})

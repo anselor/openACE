@@ -1,6 +1,6 @@
 """`openace_progress`: the running operation's phases and its result, for a screen.
 
-Contract: docs/contracts/wmplus-status-v1/README.md. Changes only while an operation runs and once
+Contract: docs/contracts/openace-status-v1/README.md. Changes only while an operation runs and once
 when it ends; the finished row stays until the next operation starts, so a late subscriber still sees
 the outcome. Match a result by `session` + `operation.id`.
 """
@@ -55,11 +55,30 @@ class Progress:
             elif row["state"] == "active":
                 row["state"] = "done"
 
+    def phase_done(self, key):
+        """`key` finished although the operation then stops (a stop that waited for the pull-back):
+        `finish` would otherwise mark the active phase failed."""
+        if not self.running():
+            return
+        for row in self.operation["phases"]:
+            if row["key"] == key and row["state"] == "active":
+                row["state"] = "done"
+
     def detail(self, key):
         """What the active phase is doing right now, when that is more than its name says (contract v1,
         optional): a retry's pull-back, a short re-push, a move to another feed position or back."""
         if self.running() and key in DETAILS:
             self.operation["detail"] = key
+
+    def stopping(self, held):
+        """A requested stop is waiting for the pull-back to finish (contract v1, optional): the key
+        is present, and true, only while that is so."""
+        if not self.running():
+            return
+        if held:
+            self.operation["stopping"] = True
+        else:
+            self.operation.pop("stopping", None)
 
     def attempt(self, number, of):
         """A load attempt starts: its phases go back to pending for a retry."""
@@ -80,6 +99,7 @@ class Progress:
             elif row["state"] == "active":
                 row["state"] = "failed"
         self.operation.pop("detail", None)
+        self.operation.pop("stopping", None)
         self.operation["result"] = result
         self.operation["message"] = "" if result == "complete" else str(message or "")[:400]
 

@@ -31,7 +31,7 @@ def test_stop_by_id_ends_the_running_select_as_stopped(rig):
     with pytest.raises(FakeCommandError):
         r.run("OPENACE_SELECT TOOL=0 ID=my-load-1")
     assert answers[0]["accepted"] is False and "not the one running" in answers[0]["reason"]
-    assert answers[1] == {"accepted": True, "reason": ""}
+    assert answers[1] == {"accepted": True, "reason": "", "deferred": False}
     row = r.obj.progress.content()["operation"]
     assert row["id"] == "my-load-1" and row["result"] == "stopped"
     assert r.obj.get_status(0)["operation"] is None

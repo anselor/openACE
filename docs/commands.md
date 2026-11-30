@@ -12,7 +12,7 @@ Numbering: command arguments are the real 0-based values (`SLOT=0` is the first 
 
 A screen client reads four separate status objects (`openace_ui`, `openace_progress`, `openace_dryer`,
 `openace_editor`). Those are specified in
-[contracts/wmplus-status-v1/README.md](contracts/wmplus-status-v1/README.md), not here.
+[contracts/openace-status-v1/README.md](contracts/openace-status-v1/README.md), not here.
 
 Legend for "Slicer": **yes** = emitted by the slicer or its start G-code; **reads** = the slicer reads the
 data openACE publishes, no command; **no** = operator, front-end or recovery use only.

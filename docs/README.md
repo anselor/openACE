@@ -16,7 +16,7 @@ it does, and it is not written for someone trying to use openACE.
 
 ## If you are building a screen or front end
 
-- **[contracts/wmplus-status-v1/README.md](contracts/wmplus-status-v1/README.md)**: the status objects
+- **[contracts/openace-status-v1/README.md](contracts/openace-status-v1/README.md)**: the status objects
   a touchscreen client reads (`openace_ui`, `openace_progress`, `openace_dryer`, `openace_editor`) and
   the commands it sends.
 

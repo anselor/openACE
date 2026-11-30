@@ -29,6 +29,10 @@ class Evidence(enum.Enum):
     # The same statement for the filament LEAVING a head: it was in the head when the change began, so
     # a clear sensor afterwards does not say the tube is empty.
     IN_TRANSIT_OUT = "in_transit_out"
+    # An in-transit strand that nothing can move any more (its slot reads empty, its unit is gone or
+    # rewired), and the person has been told to pull it back by hand. The next load or unload with the
+    # head sensor still clear takes that as done (owner 2026-11-29: no recovery ceremony).
+    STRANDED_WARNED = "stranded_warned"
 
 
 VERIFIED = (Evidence.ACE_ONLY, Evidence.TOOLHEAD_SENSOR, Evidence.BOTH, Evidence.LENGTH_ONLY, Evidence.USER_CONFIRMED)
@@ -61,7 +65,7 @@ class HeadLoad:
     @property
     def moving(self) -> bool:
         """A change was recorded as moving this source and has not been recorded as finished."""
-        return self.evidence in (Evidence.IN_TRANSIT, Evidence.IN_TRANSIT_OUT)
+        return self.evidence in (Evidence.IN_TRANSIT, Evidence.IN_TRANSIT_OUT, Evidence.STRANDED_WARNED)
 
     @property
     def verified(self) -> bool:
@@ -136,6 +140,14 @@ class LoadedRegistry:
                         outgoing: bool = False):
         """Persisted before filament moves. Returns the owner's answer, as `mark_unknown` does."""
         return self._replace(head, HeadLoad.in_transit(destination, identity, outgoing), interrupted=True)
+
+    def mark_stranded_warned(self, head: str):
+        """The person was told to pull this head's in-transit strand back by hand: saved with it."""
+        load = self._loads[head]
+        if not load.moving or load.evidence == Evidence.STRANDED_WARNED:
+            return None
+        return self._replace(head, HeadLoad("unknown", load.destination, load.identity,
+                                            Evidence.STRANDED_WARNED), interrupted=True)
 
     def mark_continuity_unestablished(self, head: str, destination: Optional[Destination],
                                       identity: Optional[FilamentIdentity]):

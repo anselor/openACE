@@ -88,6 +88,7 @@ class ResumeTransaction:
         self.pause_boundary = None
         self.fault_receipts = weakref.WeakKeyDictionary()
         self._command_scope_owner = object()
+        self._requesting = False
 
     def checkpoint_command(self, gcmd):
         """Consume a retained filament fault at a synchronous command boundary."""
@@ -301,6 +302,42 @@ class ResumeTransaction:
             return False
         return True
 
+    def request(self, gcmd, native, resume_registered=True):
+        """A native resume command (M24, or the renamed native RESUME) sent while a job is active
+        and no RESUME is running is a person or a front end asking to resume: it gets the RESUME
+        transaction, exactly as RESUME does, by dispatching RESUME itself so every wrapper
+        registered around it runs in its usual order.
+
+        The transaction's own final native resume never comes here: its callers test `running`
+        first and go straight to `native_release_allowed`. A native resume that arrives while this
+        request is still being dispatched and before the transaction has started means the RESUME
+        command did not lead to this transaction (another wrapper released first, or RESUME is not
+        wrapped): the transaction is then run here, once, with the native handler as the printer's
+        continuation, so the dispatch can never loop.
+        """
+        host = self.host
+        if host._job_depth > 0:
+            # Inside a start command with unfinished work retained: the start's own release, not a
+            # request to resume. Unchanged: the start boundary pauses and RESUME replays it.
+            if self.native_release_allowed(gcmd):
+                return native(gcmd)
+            return None
+        if self._requesting or not resume_registered:
+            return self.run(gcmd, native)
+        self._requesting = True
+        try:
+            # The parameters given with the native command (VELOCITY=, ...) go to the RESUME that runs.
+            params = gcmd.get_command_parameters() if hasattr(gcmd, "get_command_parameters") else {}
+            # A traditional command (M24) is parsed by Klipper as {"M": "24", "VELOCITY": "=50"}: drop
+            # the command's own letter and the leading "=" of an extended word.
+            words = " ".join("%s=%s" % (k, str(v).lstrip("=")) for k, v in sorted(params.items())
+                             if k and k not in ("M", "G", "N", "*") and v is not None
+                             and str(v).lstrip("=") and " " not in str(v))
+            host.gcode.run_script_from_command(("RESUME " + words).strip())
+        finally:
+            self._requesting = False
+        return None
+
     def begin_unestablished_job(self):
         """An unannounced/restarted print cannot inherit the previous print's continuation.
 
@@ -461,7 +498,7 @@ class ResumeTransaction:
                                          dict(replay) if replay else None,
                                          host.last_error, host._fault_sequence, host.error_revision)
             self.pending.job_identity = host._job_identity()
-            self.pending.last_good_tool = host._current_tool
+            self.pending.last_good_tool = host._resume_tool()
         else:
             if self.pending.required_tool is None:
                 self.pending.required_tool = required_tool
@@ -553,12 +590,12 @@ class ResumeTransaction:
             if tool is None and replay is not None:
                 tool = replay.get("tool")
             if tool is None:
-                tool = host._current_tool
+                tool = host._resume_tool()
             self.pending = PauseRecord(generation, tool, dict(pause) if pause else None,
                                          dict(replay) if replay else None, host.last_error,
                                          host._fault_sequence, host.error_revision)
             self.pending.job_identity = host._job_identity()
-            self.pending.last_good_tool = host._current_tool
+            self.pending.last_good_tool = host._resume_tool()
         attempt = self.pending
         start_establishes_tool = (attempt.replay is not None
                                  and attempt.replay.get("macro") in
@@ -569,7 +606,7 @@ class ResumeTransaction:
             if attempt.required_tool is None and host._interrupted_start is not None:
                 attempt.required_tool = host._interrupted_start.get("tool")
             if attempt.required_tool is None:
-                attempt.required_tool = host._current_tool
+                attempt.required_tool = host._resume_tool()
         if attempt.pause is None and pause:
             attempt.pause = dict(pause)
         attempt.error = host.last_error

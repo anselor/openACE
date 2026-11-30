@@ -605,6 +605,7 @@ class Coordinator(ObservationMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUn
         """Carry out an already-resolved selection. This never re-resolves routing (R1)."""
         op = self._op("select")
         self.operation_manager.request_abort("", ())
+        self._stop_window = self._deferred_stop = None   # a held stop never outlives its operation
         tool, d = selection.tool, selection.destination
         self.expectations = selection.expectations
         paused = getattr(self, "paused", None)
@@ -612,9 +613,10 @@ class Coordinator(ObservationMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUn
             self.paused = None          # a pause from a previous job is meaningless now
             paused = None
         if paused:
-            return Outcome(False, "paused", "openACE is paused after a failed %s (%s); fix the cause and run "
-                           "RESUME (retries T%s first) or OPENACE_RECOVER CLEAR_PAUSE=1 to clear" %
-                           (paused["stage"], paused["reason"], paused["tool"]), op)
+            # An earlier failure is a record, not a gate: whoever asks for a selection now gets it,
+            # and every physical check below still applies. What a paused print needs afterwards is
+            # kept by the binding's resume record, not by this admission view.
+            self._supersede_pause("selecting T%s" % tool)
         stop_refusal = self._unit_stop_refusal(*self.units)
         if stop_refusal:
             return Outcome(False, "preflight", stop_refusal, op)
@@ -636,7 +638,23 @@ class Coordinator(ObservationMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUn
             return Outcome(False, "validate", v.reason, op)
         self._in_transit_recycle = None
         self._in_transit_reseat = None
-        load = self._corroborate_persisted(d.head, caps)
+        self._in_transit_blocked = None
+        load = self._corroborate_persisted(d.head, caps, requested=d)
+        blocked = self._in_transit_blocked
+        self._in_transit_blocked = None
+        if blocked is not None and blocked[0] == d.head:
+            # Nothing moves into a path another slot's filament may still occupy (review 2026-11-29).
+            self._pause(tool, d, "path", blocked[1])
+            return Outcome(False, "path", blocked[1], op)
+        if d.is_direct and self._in_transit_reseat == d.head:
+            # A hand-fed tool cannot be loaded over an ACE strand left in the tube: withdraw it as
+            # OPENACE_UNLOAD does, then select the tool on the now empty head.
+            self._in_transit_reseat = self._in_transit_recycle = None
+            out = self.unload_head(d.head, cool=False)
+            if not out.ok:
+                self._pause(tool, d, out.stage, out.reason)
+                return out
+            load = self._corroborate_persisted(d.head, caps, requested=d)
         recycle = self._in_transit_recycle == d.head
         if self._in_transit_reseat == d.head and load.destination == d:
             # The filament left in the tube is the one being asked for: it is simply fed on to the head.
@@ -894,11 +912,14 @@ class Coordinator(ObservationMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUn
             return "the printer target reports head %s not mounted (it gives no further evidence)" % head
         return str(describe(head))
 
-    def _corroborate_persisted(self, head: str, caps) -> HeadLoad:
+    def _corroborate_persisted(self, head: str, caps, requested: Optional[Destination] = None) -> HeadLoad:
         """A record remembered across a restart, read against the live inlet sensor (the same rule
         OPENACE_RECOVER applies, operator 2026-09-20: a restart must not turn into a refusal). A
         persisted load with the inlet present is a verified load; a persisted empty with the inlet
-        clear is a verified empty. Anything contradicted by the sensor stays as it is."""
+        clear is a verified empty. Anything contradicted by the sensor stays as it is.
+
+        `requested` is the source a selection is about to load (None for an unload): an incoming
+        filament cut short in the tube is in the way of any OTHER source of this head."""
         load = self.loaded.get(head)
         if load.moving and caps.toolhead_sensor and load.destination is not None:
             # The record names the only source that can be in the head; the sensor says whether it is.
@@ -911,20 +932,33 @@ class Coordinator(ObservationMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUn
                 return HeadLoad.loaded(load.destination, load.identity or FilamentIdentity(),
                                        Evidence.TOOLHEAD_SENSOR)
             if present is False:
-                # A clear sensor speaks for the head only. A change cut short after the tip left the
-                # sensor leaves that filament in the tube (live 2026-11-27: Green sat above the sensor,
-                # was recorded empty, and Teal was fed into it). While its ACE slot still grips it, the
-                # caller brings it back to the sensor and unloads it properly.
+                # A clear sensor speaks for the head only, never for the tube behind it. A change cut
+                # short leaves its filament there, whichever way it was moving (live 2026-11-27: Green,
+                # outgoing, sat above the sensor, was recorded empty, and Teal was fed into it; live
+                # 2026-11-29: Stop pressed while A2 fed Head 2, the next print fed A1 into A2 past the
+                # hub and A2 was dropped from the record). Never lose track of filament in a shared path:
+                #   * selecting that same INCOMING source simply feeds it on;
+                #   * while its slot can still move it (`_strand_hold` "grips"), the caller brings it to
+                #     the sensor and unloads it clear of the hub first (an unload, a hand-fed tool, any
+                #     other source of this head);
+                #   * its unit disconnected: refused before motion until it is back;
+                #   * nothing can move it any more ("lost"): the first press warns (and records that it
+                #     did); the next press, the sensor still clear, is the person's word that it is out.
                 held = load.destination
-                unit = None if held.is_direct else self.units.get(held.unit)
-                snap = unit.snapshot() if unit is not None else None
-                if load.evidence == Evidence.IN_TRANSIT_OUT and snap is not None and snap.connected \
-                        and held.slot < len(snap.slots) and snap.slots[held.slot].present is not False:
+                if held.is_direct or load.evidence == Evidence.STRANDED_WARNED or \
+                        (load.evidence == Evidence.IN_TRANSIT and requested == held):
+                    load = HeadLoad.empty(Evidence.TOOLHEAD_SENSOR)
+                    self.loaded.set(head, load)
+                    return load
+                hold = self._strand_hold(held)
+                if hold == "grips":
                     self._in_transit_recycle = head
                     self._in_transit_reseat = head
                     return HeadLoad.loaded(held, load.identity or FilamentIdentity(), Evidence.TOOLHEAD_SENSOR)
-                load = HeadLoad.empty(Evidence.TOOLHEAD_SENSOR)
-                self.loaded.set(head, load)
+                if hold == "lost" and self.loaded.mark_stranded_warned(head) is False:
+                    logging.warning("openace: could not save that the %s path warning was given", head)
+                self._in_transit_blocked = (head, self._stranded_path_text(head, held, hold))
+                return self.loaded.get(head)
             return load
         if load.evidence != Evidence.PERSISTED or not caps.toolhead_sensor:
             return load
@@ -939,6 +973,34 @@ class Coordinator(ObservationMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUn
             load = HeadLoad.empty(Evidence.TOOLHEAD_SENSOR)
             self.loaded.set(head, load)
         return load
+
+    def _strand_hold(self, held: Destination) -> str:
+        """Whether an ACE slot can still move a strand it fed: "grips" (connected, and the slot does
+        not read empty: an unknown reading is no refusal, the reseat feed is the evidence),
+        "disconnected", or "lost" (the slot reads empty, the unit is gone, or the slot no longer feeds
+        that head). The one predicate selection, unload and recovery share."""
+        unit = self.units.get(held.unit)
+        if unit is None or not self.topology.has_destination(held):
+            return "lost"
+        snap = unit.snapshot()
+        if not snap.connected:
+            return "disconnected"
+        if held.slot >= len(snap.slots) or snap.slots[held.slot].present is False:
+            return "lost"
+        return "grips"
+
+    def _in_print(self) -> bool:
+        return self.job is not None or (self.config.job_active is not None and bool(self.config.job_active()))
+
+    def _stranded_path_text(self, head: str, held: Destination, hold: str) -> str:
+        """The plain words for a strand openACE cannot bring back now (ids; the binding relabels them).
+        No command names: the next press is the way on (owner: no recovery ceremony)."""
+        where = "%s:%d's filament may still be in head %s's path from an interrupted change" % (
+            held.unit, held.slot, head)
+        if hold == "disconnected":
+            return "%s, and %s is disconnected; reconnect it, then try again" % (where, held.unit)
+        return "%s. Pull it back past the hub by hand, then %s" % (
+            where, "press Resume" if self._in_print() else "try again")
 
     def _preflight(self, d: Destination, caps, needs_change, unloading, load_temp, purge_mm3):
         """Ask the printer adapter for everything this change will need, before it starts (R34), and
@@ -1363,12 +1425,21 @@ class Coordinator(ObservationMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUn
                 return self._fail("persist", "could not record the change on disk before moving filament; "
                                   "fix persistence (save_variables) and retry", op, d.head)
             self._progress("phase", "unload")
+            # A filament an interrupted change left in the tube is fed FORWARD to the sensor first. That
+            # is before the window: a stop pressed during it is immediate (review 2026-11-29: a held
+            # stop must never wait through forward motion).
             why = self._reseat_stranded(d.head, old, load, unload_temp, op)
+            # The pull-back begins: a stop that asks to let it finish (`request_stop`) is held from
+            # here until this one unload attempt ends, one way or the other.
+            self._stop_window = op
             why = why or self._automatic_unload(self._selection_unload_recipe, op)
             retry_reasons = []
             while why and self._unload_retryable(why, old.unit) and len(retry_reasons) < self.config.unload_retries \
                     and not self._aborting(op) and not self._closed(op) \
+                    and not self.stop_deferred() \
                     and (self._unload_needs_reseat(old) or self._selection_unload_recipe.get("adaptive")):
+                # (a held stop waits for ONE pull-back, never for a retry: a retry re-seats the filament
+                # forward and can run for minutes; review 2026-11-29)
                 # (a non-adaptive clearance stall has no measured progress to resume from: pause instead)
                 # Operator (2026-09-20): a stuck unload is re-seated (filament advanced back into the
                 # head) and tried again, up to unload_retries; only then does openACE pause.
@@ -1384,16 +1455,39 @@ class Coordinator(ObservationMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUn
                                                  clearance_only=True)
             if retry_reasons:
                 self.unload_status["retries"] = retry_reasons
+            # The unload is over: nothing more can be held for it. Taken once, here, for every way
+            # the unload ended (an exception out of it is cleared by `abort`).
+            stop_after_unload = self._take_deferred_stop(op)
             if why:
                 why = str(why)                     # status and pause carry plain JSON text
                 self.unload_status["state"] = "failed"
                 self.unload_status["reason"] = why
-                self._pause(tool, d, "unload", why)
+                if stop_after_unload is not None and not self._aborting(op):
+                    # A stop was waiting, but the pull-back failed on its own (no abort was raised):
+                    # that is a real fault, and the person must be told so, not "was stopped"
+                    # (review 2026-11-29: a stuck inlet was hidden behind stop wording and Resume
+                    # repeated the same motion). The print still pauses; the stop is honoured by not
+                    # going on.
+                    stop_after_unload = None
+                    self.operator_stop = False
+                # A stop that caused the failure (the insisting second press, or an immediate one) is
+                # worded as that stop, never as a fault.
+                self._pause(tool, d, "unload", why, stopped=stop_after_unload is not None)
                 return self._fail("unload", why, op, d.head)
+        else:
+            stop_after_unload = None
         # I4 (F1): every yielding step below is followed by this check; an abort that ran inside an
         # event callback finished the operation and cleared its own flag.
         if self._closed(op):
             return self._fail("heat", self._closed(op), op, d.head)
+        if stop_after_unload is not None:
+            # THE decision point of a stop that waited for the pull-back (owner, 2026-11-29: "finish").
+            # The old filament is clear of the head and the hub and nothing of the new one has moved:
+            # record what a standalone unload records at this point, then stop as an operator stop does.
+            self.loaded.set(d.head, HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
+            self._progress("phase_done", "unload")       # it finished; the stop is not its failure
+            self._pause(tool, d, "stopped", stop_after_unload, stopped=True)
+            return self._fail("stopped", stop_after_unload, op, d.head)
         # The head is empty of the outgoing filament (or was empty): from here the incoming one is the
         # only source that can reach it.
         self.__dict__.setdefault("_tip_shaped", {}).pop(d.head, None)   # new filament: nothing shaped yet
@@ -1414,7 +1508,12 @@ class Coordinator(ObservationMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUn
                         "loaded on attempt %d of %d" % (attempt, self.config.load_attempts)
                 return result
             reason = str(result.reason)
-            if self._missed_at_head(result, d):
+            # Owner, 2026-11-29 (B1 into Head 4, a first load with no learned route: the filament was
+            # in the head, the tube sat at an angle at the purge position, and every retry stayed
+            # there): every failed feed attempt moves on round the alternate feed positions, as the
+            # feed-retry rule says. Moving the head costs seconds; judging "at the head" from a
+            # learned length left a new route with no lap at all.
+            if result.stage in RETRYABLE_LOAD_STAGES:
                 head_misses += 1
             if result.stage == "feed":
                 # Say where the feed stopped, measured from the unit (live 2026-11-27: five attempts all
@@ -1858,18 +1957,22 @@ class Coordinator(ObservationMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUn
         where the filament is; feeding it 1.2 m back to the head would be pointless."""
         return self.unload_status.get("state") != "clearance"
 
-    def _pause(self, tool, d, stage, reason):
+    def _pause(self, tool, d, stage, reason, stopped=False):
         """openACE pauses itself after a swap failure that exhausted its retries: further selections
         are refused until the operator runs RESUME (which retries first) or clears the pause."""
         # The purge provenance (which tool's filament was in the head) is dropped by the abort that
         # follows; keep it so RESUME's redo purges the slicer's volume, not a default
         # (live 2026-09-20: "purge unknown: no provenance" on the redone swap).
         head = getattr(d, "head", None)            # a pre-check failure may have no destination yet
-        if getattr(self, "operator_stop", False):
+        operator_stop = getattr(self, "operator_stop", False) or bool(stopped)
+        if operator_stop:
             # The person stopped this change. Whatever it was doing when it ended is not a fault to
             # describe (hardware, 2026-11-28: the screen read "could not unload the filament from A2"
             # for five seconds after a Stop).
-            stage, reason = "stopped", "The filament change was stopped. Press Resume to continue the print."
+            stage = "stopped"
+            reason = ("Paused during a filament change. Press Resume to finish the change and continue the print."
+                      if operator_stop == "pause"
+                      else "The filament change was stopped. Press Resume to continue the print.")
         captured = getattr(self, "_selection_from_tool", None)
         current = getattr(self, "job_key", None)
         from_tool = (captured[1] if captured and captured[0] == head and captured[2] == current
@@ -1904,6 +2007,16 @@ class Coordinator(ObservationMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUn
             except Exception:
                 pass
 
+    def _supersede_pause(self, what):
+        """A new command replaces the record of an earlier failed change. The filament provenance
+        the record carried (which tool's filament is in the head) is kept, as `resume` keeps it."""
+        paused = getattr(self, "paused", None)
+        if not paused:
+            return
+        logging.info("openace: %s supersedes the earlier pause (T%s, %s: %s)",
+                     what, paused.get("tool"), paused.get("stage"), paused.get("reason"))
+        self.resume()
+
     def resume(self):
         """Clear the paused state; returns the tool to retry (or None)."""
         paused = getattr(self, "paused", None)
@@ -1926,8 +2039,8 @@ class Coordinator(ObservationMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUn
         why = self._reseat_for_unload(old, load, temp, op)
         if not why:
             return ""
-        return UnloadFailure({FC.INSPECT}, "filament from %s was left in the tube by an interrupted change "
-                             "and could not be brought back to head %s: %s" % (old, head, why))
+        return UnloadFailure({FC.INSPECT}, "filament from %s:%d was left in the tube by an interrupted change "
+                             "and could not be brought back to head %s: %s" % (old.unit, old.slot, head, why))
 
     def _reseat_for_unload(self, old, load, temp, op):
         """A stuck unload (operator, 2026-09-20): only confirm the filament trips the head sensor again
@@ -2382,6 +2495,48 @@ class Coordinator(ObservationMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUn
                 unit = self.units.get(unit_id)
                 if unit is not None:
                     unit.cancel_pending(op_id)
+
+    def request_stop(self, reason: str, finish_unload: bool = False) -> bool:
+        """A person's stop. Returns True when it was DEFERRED: held until the pull-back finishes.
+
+        Owner (2026-11-29): a stop or a pause pressed while a filament change is pulling the old
+        filament back lets that pull-back finish, so the filament is not left half way out; the
+        change then stops before anything of the new filament moves. That is the only thing held:
+        a stop outside a selection's unload, a stop that did not ask for it, and a SECOND stop
+        while one is held (the person insists; something may be jamming) all raise the ordinary
+        abort at once. Nothing else reads the held stop: `request_abort`, `_aborting` and
+        `_closed` are unchanged, so every other abort (a disconnect, a fault, recovery) is as
+        immediate as before even while a stop is held.
+        """
+        window = getattr(self, "_stop_window", None)
+        held = getattr(self, "_deferred_stop", None)
+        if (finish_unload and held is None and window is not None
+                and not self.operation_manager.scope_closed(window)
+                and not self._aborting(window)):
+            self._deferred_stop = (window, str(reason or "stopped by the operator"))
+            logging.info("openace: stop requested (%s); held until the pull-back of %s finishes",
+                         reason, window)
+            return True
+        self._deferred_stop = None
+        self.request_abort(reason)
+        return False
+
+    def stop_deferred(self) -> bool:
+        """Whether a stop is being held until the running change's pull-back finishes. Not once any
+        abort has been raised over it: that one is immediate, and the pull-back is no longer waited for."""
+        held = getattr(self, "_deferred_stop", None)
+        return (held is not None and not self.operation_manager.scope_closed(held[0])
+                and not self._aborting(held[0]))
+
+    def _take_deferred_stop(self, op_id: str) -> Optional[str]:
+        """End the unload's stop window for `op_id`; the held stop's reason if there was one."""
+        if getattr(self, "_stop_window", None) == op_id:
+            self._stop_window = None
+        held = getattr(self, "_deferred_stop", None)
+        if held is None or held[0] != op_id:
+            return None
+        self._deferred_stop = None
+        return held[1]
 
     def _aborting(self, op_id: Optional[str] = None) -> str:
         """The abort reason, when it applies to this operation (R37).

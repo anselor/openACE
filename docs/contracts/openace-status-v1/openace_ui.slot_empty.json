@@ -1,11 +1,14 @@
 {
-  "attention": null,
-  "busy": {
+  "attention": {
+    "code": "slot_empty",
+    "detail": "",
     "head": "h1",
-    "kind": "select",
+    "message": "Head 2 still reads filament from A2, but that slot reads empty: pull the loose strand out of the head and re-insert the spool into the slot",
+    "resume": false,
     "source": "ace0:1",
-    "tool": 2
+    "tool": null
   },
+  "busy": null,
   "config_revision": 3,
   "editor_revision": 4,
   "features": [
@@ -19,20 +22,21 @@
   "heads": [
     {
       "can": [],
-      "color": "#CD001A",
+      "color": "",
       "feed": "direct",
       "id": "h0",
-      "material": "PLA",
-      "name": "IC3D PLA Red",
+      "material": "",
+      "name": "",
       "sensor": true,
-      "source": "external:h0",
+      "source": null,
       "source_label": null,
-      "state": "loaded",
-      "temp": 220,
-      "vendor": "IC3D"
+      "state": "unknown",
+      "temp": 0,
+      "vendor": ""
     },
     {
       "can": [
+        "load",
         "unload"
       ],
       "color": "#00CCCC",
@@ -40,7 +44,7 @@
       "id": "h1",
       "material": "PLA",
       "name": "ELEGOO PLA Teal",
-      "sensor": false,
+      "sensor": true,
       "source": "ace0:1",
       "source_label": "A2",
       "state": "in_transit",
@@ -49,21 +53,11 @@
     }
   ],
   "job": {
-    "active": true,
+    "active": false,
     "paused_tool": null,
-    "resuming": null,
-    "tools": {
-      "1": {
-        "head": "h1",
-        "source": "ace0:0"
-      },
-      "2": {
-        "head": "h1",
-        "source": "ace0:1"
-      }
-    }
+    "resuming": null
   },
-  "revision": 9,
+  "revision": 15,
   "schema": 1,
   "session": "268000",
   "tools": {
@@ -76,6 +70,7 @@
       "source": "ace0:0"
     },
     "2": {
+      "blocked": "slot_empty",
       "head": "h1",
       "source": "ace0:1"
     }
@@ -100,15 +95,15 @@
           "vendor": "eSUN"
         },
         {
-          "color": "#00CCCC",
+          "color": "",
           "head": "h1",
           "index": 1,
           "label": "A2",
-          "material": "PLA",
-          "name": "ELEGOO PLA Teal",
-          "present": true,
-          "temp": 220,
-          "vendor": "ELEGOO"
+          "material": "",
+          "name": "",
+          "present": false,
+          "temp": 0,
+          "vendor": ""
         },
         {
           "color": "",

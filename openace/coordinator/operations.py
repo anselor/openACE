@@ -360,6 +360,18 @@ class OperationManager:
         return tuple(record.op_id for record in self.records.values()
                     if any(unit == unit_id for unit, _slot in record.slots))
 
+    def survives_unit_loss(self, operation_id: str, unit_id: str) -> bool:
+        """A wait owned by `operation_id` survives `unit_id` dropping its link only if some operation
+        owns it and nothing on its operation chain (a trial and its stages, an operation and its
+        sub-steps) has moved a slot on the unit or reserved it."""
+        def uses(record):
+            return (any(unit == unit_id for unit, _slot in record.slots)
+                    or any(key == "unit:%s" % unit_id or key.startswith("unit:%s:" % unit_id)
+                           for key in record.reservation_keys))
+        chain = [record for op, record in self.records.items()
+                 if operation_id == op or operation_id.startswith(op + ":")]
+        return bool(chain) and not any(uses(record) for record in chain)
+
     def operations_pending_unit(self, unit_id: str) -> Tuple[str, ...]:
         return tuple(record.op_id for record in self.records.values()
                      if unit_id in record.unresolved_units)

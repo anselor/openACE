@@ -1,6 +1,6 @@
 """`openace_ui`: the compact, event-driven status a touchscreen subscribes to.
 
-Contract: docs/contracts/wmplus-status-v1/README.md. This object changes only when something a screen
+Contract: docs/contracts/openace-status-v1/README.md. This object changes only when something a screen
 draws changes -- no timestamps, counters or diagnostics -- so a subscriber receives the initial state
 and then deltas, and nothing needs to poll the full `openace` status (measured 2026-11-27: building
 that status for every reader saturated the printer's controller).
@@ -30,6 +30,7 @@ ATTENTION_CODES = {
     "feed": "feed_failed", "capture": "feed_failed", "assist": "feed_failed", "finish_load": "feed_failed",
     "unload": "unload_stuck", "runout": "runout", "tangle": "tangle", "slot_empty": "slot_empty", "printer": "printer_error", "internal": "operation_failed", "attribution": "unknown_filament", "heat": "heater_not_ready",
     "park": "toolhead_not_ready", "select_head": "toolhead_not_ready", "persist": "storage_failed",
+    "head_empty": "head_empty",
 }
 
 
@@ -63,6 +64,13 @@ def user_text(text, unit_ids, head_ids, unit_letters=None) -> str:
     if names:
         text = re.sub(r"(?<![=\w])(?:head )?(%s)(?![\w=<])" % names, lambda m: "Head %d" % heads[m.group(1)], text)
     return text
+
+
+def _description(name, unit_id) -> str:
+    """A unit's custom name is an added description shown after its letter ("ACE A - left"); none is
+    "" (owner, 2026-11-29: the editor showed "ace0"). A name equal to the internal id is not one."""
+    text = str(name or "").strip()
+    return "" if text in ("", str(unit_id)) else text
 
 
 def same_filament_source(source: str, wiring, identities, presence) -> Optional[str]:
@@ -140,6 +148,11 @@ def _head(head_id: str, feed: str, load: HeadLoad, sensor: Optional[bool],
     # the answer: openACE corroborates a remembered load against the sensor when the unload starts.
     can = (["unload"] if ace_source and (state == "in_transit" or (state == "loaded" and sensor is not False))
            else [])
+    if ace_source and state == "in_transit":
+        # Since 2026-11-29 (RB-21) a load on an interrupted head is safe: the same slot is fed on, any
+        # other slot of the head first has the interrupted one brought back and withdrawn clear of the
+        # hub. Owner: B1 into Head 4 after a failed load; the screen offered no way to retry.
+        can = ["load", "unload"]
     row = {"id": head_id, "feed": feed, "state": state, "source": source, "sensor": sensor, "can": can}
     row.update(_filament(ident if source is not None else None))
     return row
@@ -177,7 +190,7 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
             row.update(_filament(None if row["present"] is False else identities.get(key)))
             slots.append(row)
         units.append({"id": unit.id, "label": letters[unit.id],
-                      "name": store.unit_names.get(unit.id, unit.id),
+                      "name": _description(store.unit_names.get(unit.id), unit.id),
                       "connected": up, "dryer": unit.id in dryers, "slots": slots})
 
     heads = [_head(h.id, topo.feed(h.id), loads.get(h.id, HeadLoad.unknown()), sensors.get(h.id), identities)
@@ -307,9 +320,23 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
             name = (identities.get(source).name if identities.get(source) else "") or ""
             where = "Slot %s" % slot_label(letters, unit_id, int(slot))
             attention["detail"] = detail
-            detail = ("%s%s is not feeding. Check that the filament end is pushed fully into the slot "
-                      "and the spool turns freely, then press Resume."
-                      % (where, " (%s)" % name if name else ""))
+            # Where it stopped decides what to check (owner, 2026-11-29: B1 reached Head 4 at ~1.5 m and
+            # the screen said to push the filament into the slot). The plain message names the slot,
+            # the head and the distance; no tool numbers, no command names.
+            import re as _re
+            stopped = _re.search(r"stopped about (\d+) mm", str(attention.get("detail") or ""))
+            head_no = (sorted(topo.heads).index(attention["head"]) + 1
+                       if attention.get("head") in topo.heads else None)
+            to_head = " into Head %d" % head_no if head_no else ""
+            label = slot_label(letters, unit_id, int(slot))
+            if stopped:
+                detail = ("%s%s could not be loaded%s: it stopped about %s mm out. Check %s's tube and "
+                          "spool, then press Resume." % (label, " (%s)" % name if name else "", to_head,
+                                                         stopped.group(1), label))
+            else:
+                detail = ("%s%s is not feeding. Check that the filament end is pushed fully into the slot "
+                          "and the spool turns freely, then press Resume."
+                          % (where, " (%s)" % name if name else ""))
         if attention["code"] == "unload_stuck" and attention.get("head"):
             # Same rule for an unload that did not clear the head: say it plainly, name the slot the
             # filament belongs to (the outgoing one, not the one being loaded), then the detail

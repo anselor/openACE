@@ -63,7 +63,7 @@ MAIN_KEYS = ("printer_adapter", "max_virtual_tools", "own_tool_commands", "stock
              "temp_tolerance", "inventory_publication", "moonraker_url", "ready_band_c", "standby_temp",
              "job_poll_interval", "sensor_fallback_hz", "allow_unsupported_adapter",
              "shutdown_stop_deadline", "change_tool_macro", "park_macro", "unload_prep_macro",
-             "purge_macro", "wipe_macro", "mount_hall", "mount_hall_band", "feed_retry_mm",
+             "purge_macro", "wipe_macro", "external_recovery_macro", "mount_hall", "mount_hall_band", "feed_retry_mm",
              "adaptive_timeout_s", "adaptive_probe_s", "adaptive_attempts", "adaptive_corrections",
              "adaptive_backoff_mm", "adaptive_clearance_mm", "adaptive_travel_mm",
              "load_attempts", "load_verify_fraction", "unload_attempts",
@@ -233,6 +233,60 @@ class OpenACE:
         self.resume_transaction.replay = value
 
     @property
+    def _current_tool(self):
+        """The tool openACE last selected, in or out of a print. It outlives a print, so it says what
+        was selected last and never what a later print needs: resume decisions read `_print_tool`."""
+        return self.__dict__.get("_selected_tool")
+
+    @_current_tool.setter
+    def _current_tool(self, value):
+        self.__dict__["_selected_tool"] = value
+        # A selection made in this print, or by a person before it started, is this print's tool
+        # until the print ends; `forget_print_tool` drops it when a print ends.
+        self._print_tool = value
+
+    def forget_print_tool(self):
+        """A print ended: what it selected is not the next print's resume intent
+        (a paused print that had run no T command was resumed by re-selecting the previous print's
+        tool, which is the wrong filament whenever the two prints differ)."""
+        self._print_tool = None
+
+    def _tool_for_destination(self, d):
+        """The print's tool number for a slot or a hand-fed head, through this print's map."""
+        if d is None:
+            return None
+        for tool in range(int(getattr(self.store.default_map, "max_tools", 32))):
+            if resolve(tool, self._job_map, self.store.default_map) == d:
+                return tool
+        return None
+
+    def _resume_tool(self):
+        """The tool this print must have when it continues: the one it selected itself, or else the
+        tool for what its active head is recorded as holding (or as having held while a change was cut
+        short). Never another print's selection and never a guess (review 2026-11-29: with neither, a
+        print resumed with an empty head)."""
+        if self._print_tool is not None:
+            return self._print_tool
+        head = self._active_head()
+        if head is None:
+            return None
+        try:
+            load = self.store.loaded.get(head)
+        except Exception:
+            return None
+        return self._tool_for_destination(getattr(load, "destination", None))
+
+    def _active_head_reads_empty(self):
+        """True only when the active head's own sensor reads clear right now."""
+        head = self._active_head()
+        if head is None or self.printer_actions is None:
+            return False
+        try:
+            return self.printer_actions.read_presence(head) is False
+        except Exception:
+            return False
+
+    @property
     def last_error(self):
         return getattr(self, "_last_error", None)
 
@@ -363,7 +417,7 @@ class OpenACE:
         # remaining moves (heat, purge) never run; the wrapper records the interruption and pauses.
         self._start_boundary = None        # {"name", "raw", "job"} while inside a wrapped start macro
         self.resume_transaction = ResumeTransaction(self)
-        # The compact status a screen subscribes to (docs/contracts/wmplus-status-v1). Registered as
+        # The compact status a screen subscribes to (docs/contracts/openace-status-v1). Registered as
         # its own Klipper object so a subscriber to it never pays for the full `openace` status.
         self.progress = Progress()
         self.progress_status = UiPublication(self.progress.content, time.monotonic)
@@ -1270,7 +1324,7 @@ class OpenACE:
     def cmd_UNIT_REMOVE(self, gcmd):
         """OPENACE_UNIT_REMOVE UNIT=<id> [UNMAP=1]: forget a unit. With UNMAP=1 its slots are
         unassigned first, so a screen removes a unit with one command and never deals in tool numbers
-        (WM+ 2026-11-28). The two saves are separate: if the second fails the unit is left registered
+        (screen review 2026-11-28). The two saves are separate: if the second fails the unit is left registered
         with no slots assigned, which is visible and harmless, and the same command finishes the job.
         A head that still holds this unit's filament is named and the removal refused: unload it first,
         or its filament would belong to a unit that no longer exists."""
@@ -1496,7 +1550,7 @@ class OpenACE:
         job = dict(self.job)
         # The tool the print last selected successfully: what a recovery after power loss selects again
         # to turn the feed assist back on (WM+ saved-print Continue, owner 2026-11-28).
-        job["current_tool"] = self._current_tool if self.job_active else None
+        job["current_tool"] = self._print_tool if self.job_active else None
         if self._staged is None:
             job["staged"], job["staged_reason"] = "none", ""
         elif self._staged.blocked_reason:
@@ -1664,6 +1718,8 @@ class OpenACE:
             self.progress.attempt(*value)
         elif event == "detail":
             self.progress.detail(value)
+        elif event == "phase_done":
+            self.progress.phase_done(value)
 
     def _operation_id(self, gcmd):
         """The caller's ID= (echoed in openace_progress), or None for openACE's own."""
@@ -1698,8 +1754,17 @@ class OpenACE:
             return
         paused = getattr(self.coordinator, "paused", None) if self.coordinator is not None else None
         message = str(error) if error is not None else (paused or {}).get("reason") or self.last_error or ""
-        self.progress.finish("paused" if paused else "failed",
-                             self._say(message))
+        text = self._say(message)
+        if paused:
+            # The screen shows this row's message: give it the same plain words as the attention, never
+            # the console's "openace: selecting T6 failed at feed: ..." (owner, 2026-11-29).
+            try:
+                shown = (self._ui_content() or {}).get("attention") or {}
+                if shown.get("message"):
+                    text = shown["message"]
+            except Exception:
+                logging.exception("openace: plain progress message")
+        self.progress.finish("paused" if paused else "failed", text)
 
     def _refresh_editor_revision(self, identities=None):
         """Moves when anything an editor shows changes; `openace_ui.editor_revision` is the signal and
@@ -1760,7 +1825,7 @@ class OpenACE:
                     # when editing, not what the slot holds (openace_ui shows the slot blank).
                     row["last_known"] = True
                 slots.append(row)
-            units[unit.id] = {"name": self.store.unit_names.get(unit.id, unit.id),
+            units[unit.id] = {"name": ("" if self.store.unit_names.get(unit.id) in (None, unit.id) else self.store.unit_names.get(unit.id)),
                               # The unit's display letter; its slots read "<label>1", "<label>2", ...
                               "label": self.store.unit_letters.get(unit.id),
                               "generation": unit.generation, "connected": connected,
@@ -2459,7 +2524,7 @@ class OpenACE:
         """Record that a hand-fed head now holds filament. Nothing moves and no heater is touched.
 
         For whoever did the physical load (a person, or the printer's own load procedure driven from
-        the screen, WM+ 2026-11-28): OPENACE_LOAD_DIRECT DONE=1 also primes and manages heat, which a
+        the screen, 2026-11-28): OPENACE_LOAD_DIRECT DONE=1 also primes and manages heat, which a
         caller that already owns both does not want. The head sensor decides: filament at the sensor
         records the head loaded with the identity set for it; a clear sensor is refused, because the
         report would be wrong.
@@ -3129,17 +3194,23 @@ class OpenACE:
         if not outcome.ok:
             # A failed swap inside a print pauses whoever asked for it (the stream or the operator).
             stopped = bool(self.__dict__.pop("_stopped_by_operator", False))
+            if stopped and getattr(self.coordinator, "operator_stop", True) is False:
+                # A stop had been waiting for the pull-back, and the pull-back then failed by itself:
+                # the coordinator withdrew the stop wording; report the fault as a fault.
+                stopped = False
             if stopped:
                 # The person pressed Stop: the swap did not fail, it was stopped. No fault wording, no
                 # "fix the cause" (owner on hardware, 2026-11-28: Stop during a swap printed four
                 # rollback-assist errors and "selecting T2 failed at unload").
+                paused_by_person = self.__dict__.get("_stop_intent") == "pause"
                 if in_job and self._pause_print_after_failure(
-                        gcmd, tool, d, "stopped", "The filament change was stopped. Press Resume to "
-                        "continue the print.", operator_stop=True, from_file=from_file):
+                        gcmd, tool, d, "stopped",
+                        self.PAUSED_IN_CHANGE_TEXT if paused_by_person else self.STOPPED_TEXT,
+                        operator_stop="pause" if paused_by_person else True, from_file=from_file):
                     return False
             elif in_job and self._pause_print_after_failure(gcmd, tool, d, outcome.stage, outcome.reason, from_file=from_file):
                 return False
-            message = "openace: selecting T%d failed at %s: %s" % (tool, outcome.stage, outcome.reason)
+            message = self._say("openace: %s failed at %s: %s" % (self._change_words(tool, d), outcome.stage, outcome.reason))
             self._reconcile_print_state()
             self.heater.failed_standby(gcmd, d.head, in_job)
             raise gcmd.error("%s. Run OPENACE_RECOVER before printing resumes." % message)
@@ -3155,6 +3226,21 @@ class OpenACE:
                                                     if outcome.reason else ""))
         return True
 
+    def _change_words(self, tool, d=None):
+        """What a filament change is, in the words a person uses (owner, 2026-11-29: "All user facing
+        messages should use B1"): "loading ace1:0 into h3", which _say/_relabel turn into "loading B1
+        into Head 4". Never the tool number, unless nothing resolves."""
+        if d is None and tool is not None:
+            try:
+                d = resolve(int(tool), self._job_map, self.store.default_map)
+            except Exception:
+                d = None
+        if d is None:
+            return "loading T%s" % tool
+        if d.is_direct:
+            return "loading %s (hand-fed)" % d.head
+        return "loading %s:%d into %s" % (d.unit, d.slot, d.head)
+
     def _pause_print_after_failure(self, gcmd, tool, d, stage, reason, operator_stop=False, from_file=False):
         """A failed swap inside a print PAUSES the print instead of erroring it out (operator,
         2026-09-20), so the operator can fix things and run RESUME (which redoes the swap first) --
@@ -3163,9 +3249,12 @@ class OpenACE:
         self._reconcile_print_state()
         if not self.job_active or self.printer.is_shutdown():
             return False
-        message = "openace: selecting T%d failed at %s: %s" % (tool, stage, reason)
-        if operator_stop:
-            message = "openace: the filament change to T%d was stopped" % tool
+        message = "openace: %s failed at %s: %s" % (self._change_words(tool, d), stage, reason)
+        if operator_stop == "pause":
+            message = "openace: paused while %s" % self._change_words(tool, d)
+        elif operator_stop:
+            message = "openace: stopped while %s" % self._change_words(tool, d)
+        message = self._say(message)
         if self.coordinator is not None and (operator_stop or getattr(self.coordinator, "paused", None) is None):
             try:
                 self.coordinator.record_pause(tool, d, stage, reason)
@@ -3220,7 +3309,7 @@ class OpenACE:
             except Exception:
                 lost = None
         if operator_stop:
-            gcmd.respond_info("%s; the print is paused." % message)
+            gcmd.respond_info("%s." % message if operator_stop == "pause" else "%s; the print is paused." % message)
         elif lost:
             # The cause is the link, and the screen's notice says so; the console says the same thing
             # instead of how the swap failed (owner, 2026-11-28: a raw fault line sat in the top bar).
@@ -3512,10 +3601,19 @@ class OpenACE:
         tool = getattr(fault, "tool", None)
         if tool is None and re.fullmatch(r"T[0-9]+", name):
             tool = int(name[1:])
+        selects = None
+        if name == "OPENACE_SELECT":
+            # The file's own way of asking for a tool: the command says which one, whatever the
+            # fault that stopped it was about.
+            asked = re.search(r"(?:^|\s)TOOL=([0-9]+)(?:\s|$)", str(params or ""), re.I)
+            selects = int(asked.group(1)) if asked else tool
+            # The command names its own tool: that is what the print asked for (review 2026-11-29: a fault
+            # latched at this checkpoint could carry another tool and RESUME would select that one).
+            tool = selects if selects is not None else tool
         if tool is None and (self.heater.is_heat_command(name) or name == "OPENACE_CHECKPOINT"):
             # The addressed heater may be another alias/head; it is not a selection.
             # Retain the print's tool before an operator unload can clear current_tool.
-            tool = self._current_tool
+            tool = self._resume_tool()
         if tool is None and name in self._protected_macros():
             param = getattr(self.adapter, "INITIAL_TOOL_PARAM", None)
             value = gcmd.get(param, None) if param is not None else None
@@ -3530,6 +3628,8 @@ class OpenACE:
             # is still yielding. The consumed T command owns the next print's tool intent;
             # keeping the previous tool here would undo its replay before releasing the file.
             record.required_tool = int(name[1:])
+        elif selects is not None:
+            record.required_tool = selects          # the same intent, spelled OPENACE_SELECT TOOL=n
         elif name in getattr(self.adapter, "VENDOR_START_MACROS", ()):
             # A restartable START owns its declared initial selection as well. Replaying it
             # must not subsequently restore the tool captured from the previous job.
@@ -4001,8 +4101,23 @@ class OpenACE:
             name = record["macro"]
             is_tool = re.fullmatch(r"T[0-9]+", name) is not None
             if not is_tool and not heat_replay and name != "OPENACE_CHECKPOINT":
-                gcmd.respond_raw("!! openace: %s has no declared replay contract; the print stays paused" % name)
-                return False
+                if record.get("tool") is not None:
+                    # Any other way the file asked for a tool (OPENACE_SELECT TOOL=n, a vendor load
+                    # macro): what RESUME redoes is that tool's selection, as the guard boundary
+                    # already records it.
+                    name, is_tool = "T%d" % int(record["tool"]), True
+                    if captured is not None:
+                        captured.required_tool = int(record["tool"])
+                else:
+                    # Not a filament change openACE can redo, and nothing to select. Refusing here
+                    # answered every RESUME with the same line for ever; say it once and let the
+                    # print continue with the next line of the file (the tool the print needs is
+                    # still checked, and re-selected if necessary, before the printer resumes).
+                    gcmd.respond_info("openace: %s from the print file did not run before the pause and "
+                                      "openACE cannot run it again; the print continues with the next "
+                                      "line of the file" % name)
+                    self._interrupted_start = None
+                    return True
             if record.get("replayed") and not heat_replay:
                 return True
             sequence = self._fault_sequence
@@ -4063,7 +4178,7 @@ class OpenACE:
                 # The completed START establishes its actual tool, including a target-side
                 # default not supplied in the file. Bind it before the yielding state refresh.
                 # A refresh-only retry must keep this intent despite later repair selections.
-                captured.required_tool = self._current_tool
+                captured.required_tool = self._resume_tool()
         else:
             self._interrupted_start = None                   # only the state refresh is still owed
         after = getattr(self.printer_actions, "after_start_replay", None)
@@ -4130,11 +4245,15 @@ class OpenACE:
         reason = web_request.get_str("reason", None) or "abort requested through openace/abort"
         op_id = web_request.get_str("id", None)
         if op_id is not None:
-            answer = self.stop_operation(op_id, reason)
-            web_request.send({"aborting": answer["accepted"], "reason": answer["reason"] or reason})
+            answer = self.stop_operation(op_id, reason, web_request.get_str("intent", None))
+            web_request.send({"aborting": answer["accepted"], "reason": answer["reason"] or reason,
+                              "deferred": bool(answer.get("deferred", False))})
             return
-        requested = self.abort_operation(reason)
-        web_request.send({"aborting": bool(requested), "reason": reason})
+        # `finish_unload` (optional): a print's Stop that lets a running pull-back finish first.
+        finish_unload = web_request.get("finish_unload", False) in (True, 1, "true", "1")
+        requested = self.abort_operation(reason, finish_unload=finish_unload)
+        web_request.send({"aborting": bool(requested), "reason": reason,
+                          "deferred": bool(requested) and self.stop_deferred()})
 
     def _slot_label(self, destination):
         """A slot as a person reads it: the unit's letter and the 1-based slot number ("A2"). The unit
@@ -4165,7 +4284,7 @@ class OpenACE:
         already_pausing = state == "paused" or "PAUSE" in self._macros_in_script()
         if self.job_active:
             pause = getattr(self.coordinator, "paused", None)
-            record = self.resume_transaction.retain(pause.get("tool") if pause else self._current_tool, pause)
+            record = self.resume_transaction.retain(pause.get("tool") if pause else self._resume_tool(), pause)
             if not already_pausing:
                 self._retain_pause_evidence(record)
             self.native_suspension.request(reason)
@@ -4245,7 +4364,9 @@ class OpenACE:
     def pause_print(self, gcmd, origin):
         """Capture an external pause before its native suspend, park or cooling."""
         self._reconcile_print_state()
-        record = self.resume_transaction.retain(self._current_tool)
+        # Captured now, while the head still holds what the print is on: a person may empty it while
+        # paused, and Resume must still know what to load.
+        record = self.resume_transaction.retain(self._resume_tool())
         self._retain_pause_evidence(record)
         self.native_suspension.request("pause requested through " + origin)
         paused = self._pause_print_for_fault("pause requested through " + origin, gcmd=gcmd)
@@ -4271,7 +4392,8 @@ class OpenACE:
                 return
         except Exception:
             return
-        source, tool = load.destination, self._current_tool
+        source = load.destination
+        tool = self._print_tool if self._print_tool is not None else self._tool_for_destination(source)
         self.operation = "runout %s" % head
         self.progress.begin("runout", head=head, source=source_key(source), tool=tool)
         try:
@@ -4306,7 +4428,7 @@ class OpenACE:
         else:
             what = "replace it, then RESUME"
         reason = "the spool in %s ran out%s; %s" % (self._slot_label(source), detail, what)
-        refilled = refilled or other is not None
+        refilled = (refilled or other is not None) and tool is not None   # never continue without knowing what to load
         coordinator.paused = {"tool": tool, "destination": str(other or source), "stage": "runout", "reason": reason,
                               "head": head, "from_tool": tool, "job": getattr(coordinator, "job_key", None)}
         self.last_error = reason
@@ -4368,6 +4490,7 @@ class OpenACE:
         operation that BEGINS starts without it."""
         if value and not self.__dict__.get("_operation"):
             self.__dict__.pop("_stopped_by_operator", None)
+            self.__dict__.pop("_stop_intent", None)
             try:
                 self.coordinator.operator_stop = False
             except AttributeError:
@@ -4404,11 +4527,22 @@ class OpenACE:
                 continue
             gcmd.respond_info("openace: %s" % self._relabel(line))
 
-    def abort_operation(self, reason):
+    def stop_deferred(self):
+        """Whether a requested stop is waiting for the running change's pull-back to finish."""
+        try:
+            return bool(self.coordinator.stop_deferred())
+        except AttributeError:
+            return False
+
+    def abort_operation(self, reason, finish_unload=False):
         """Stop an in-flight tool change. Every abort path comes here (R3-amended, R28-amended).
 
         Asks the operation to abort at its next settle AND cancels anything already in flight, so this
         works whether or not an operation is currently waiting.
+
+        `finish_unload` (owner, 2026-11-29): a person's Stop or Pause that lets a filament change
+        finish pulling the old filament back before it stops. Only that is held; the coordinator
+        decides (`request_stop`), and a second request while one is held stops at once.
         """
         if self.coordinator is None:
             return False
@@ -4418,14 +4552,20 @@ class OpenACE:
             # not failed. Read once by that operation; cleared when the next one starts.
             self._stopped_by_operator = True
             try:
-                self.coordinator.operator_stop = True  # so the pause it records is worded as a stop
+                # so the pause it records is worded as a stop (or as a pause, see stop_operation)
+                self.coordinator.operator_stop = self.__dict__.get("_stop_intent") or True
             except AttributeError:
                 pass
         # Raise the flag and invalidate queued motion; do NOT run the abort here. The operation aborts
         # itself at its next check, which is the only place that knows where it had got to. Aborting on
         # this thread would also clear the flag before the operation ever saw it -- and then the action
         # after the one in flight would run anyway (R37/R38).
-        self.coordinator.request_abort(reason)
+        if finish_unload:
+            self.coordinator.request_stop(reason, finish_unload=True)
+        else:
+            self.coordinator.request_abort(reason)
+        # A screen says "Stopping after the pull-back" from this; absent unless a stop is held.
+        self.progress.stopping(self.stop_deferred())
         if not self.coordinator.has_active_operations():
             trial = self.coordinator.current_trial()
             if trial is not None:
@@ -4435,7 +4575,11 @@ class OpenACE:
                 self.coordinator.stop_buffers(reason)
         return bool(self.operation) or self.coordinator.has_aborting_operations()
 
-    def stop_operation(self, op_id, reason="stopped by the operator"):
+    STOPPED_TEXT = "The filament change was stopped. Press Resume to continue the print."
+    PAUSED_IN_CHANGE_TEXT = ("Paused during a filament change. Press Resume to finish the change and "
+                             "continue the print.")
+
+    def stop_operation(self, op_id, reason="stopped by the operator", intent=None):
         """Stop the running operation, but only the one the caller means (contract v1: a delayed tap
         must not stop a successor). Does not go through the G-code stream, so it reaches an operation
         that holds the G-code mutex. Returns {"accepted", "reason"}; the outcome arrives as
@@ -4446,8 +4590,15 @@ class OpenACE:
         if not op_id or current["id"] != op_id:
             return {"accepted": False, "reason": "operation %s is not the one running" % (op_id or "(none)")}
         self._stop_requested = current["id"]
-        self.abort_operation(reason)
-        return {"accepted": True, "reason": ""}
+        # intent "pause": the person pressed Pause while a filament change was running (owner,
+        # 2026-11-28: "pause during filament change should pause as soon as reasonably possible as
+        # long as it doesn't leave things in a broken state"). Same stop, worded as a pause.
+        # 2026-11-29: both intents also let a running pull-back finish first ("pause": "finishing a
+        # pullback is acceptable"; "stop": "same, finish"). "stop" is worded as the plain stop. No
+        # intent is the immediate stop, and so is a second request while one is being held.
+        self._stop_intent = "pause" if intent == "pause" else None
+        self.abort_operation(reason, finish_unload=intent in ("pause", "stop"))
+        return {"accepted": True, "reason": "", "deferred": self.stop_deferred()}
 
     def _unit_blocked(self, destination):
         if destination.is_direct:
@@ -4474,7 +4625,8 @@ class OpenACE:
             gcmd.respond_info("openace: no openACE unload in progress; rollback assist not armed")
             return
         why = self.coordinator.rollback_assist_on()
-        if why and (self.__dict__.get("_stopped_by_operator") or self.coordinator.has_aborting_operations()):
+        if why and ((self.__dict__.get("_stopped_by_operator") and not self.stop_deferred())
+                    or self.coordinator.has_aborting_operations()):
             # A stop is in progress: end the tip shaping without calling it a failure.
             exc = self.FilamentActionInterrupted("openace: stopped")
             exc.fault = OpenACEFault(SELECTION_FAILED, "stopped", retry=RETRY_AFTER_RECOVERY)
@@ -4551,15 +4703,30 @@ class OpenACE:
 
     def _resume_validate_tool(self, gcmd):
         record = self.resume_transaction.pending
-        tool = record.required_tool if record is not None else self._current_tool
-        if tool is None and record is not None and record.replay is not None:
+        tool = record.required_tool if record is not None else self._resume_tool()
+        if tool is None and record is not None:
             # A completed declared startup macro may have established the tool when its fault
-            # occurred before the T command. This comes from a successful selection, not a sensor.
-            tool = self._current_tool
+            # occurred before the T command; or the active head says what the print is on.
+            tool = self._resume_tool()
             record.required_tool = tool
         if tool is None:
-            gcmd.respond_raw("!! openace: the required tool is not established; select the intended tool before RESUME")
-            return False
+            # Nothing says which filament this print is on: no selection of its own and no record of
+            # what its head holds. If the head reads filament, the printer's own resume continues the
+            # print (no tool is guessed). If it reads empty the print stays paused (review
+            # 2026-11-29: it resumed printing with nothing in the head), and the next press goes on
+            # once filament is there.
+            if self._active_head_reads_empty():
+                head = self._active_head()
+                text = self._relabel("%s has no filament. Load it, then press Resume." % head)
+                if self.coordinator is not None:
+                    # The screen's notice, resumable: the next press goes on once the head holds filament.
+                    self.coordinator.paused = {"tool": None, "destination": None, "stage": "head_empty",
+                                               "reason": text, "head": head, "from_tool": None,
+                                               "job": getattr(self.coordinator, "job_key", None)}
+                    self.state_revision += 1
+                gcmd.respond_raw("!! openace: " + text)
+                return False
+            return True
         d = resolve(int(tool), self._job_map, self.store.default_map)
         if d is None or self.coordinator is None:
             gcmd.respond_raw("!! openace: T%s has no usable destination; the print stays paused" % tool)
@@ -4574,22 +4741,28 @@ class OpenACE:
         record = self.resume_transaction.pending
         if record is None:
             return False
-        d = resolve(record.required_tool, self._job_map, self.store.default_map)
-        if d is None:
-            return False
+        if record.required_tool is None:
+            # No tool of openACE's to establish (see `_resume_validate_tool`): the print continues
+            # on the head the printer has selected, which openACE has not changed.
+            head = self._active_head()
+        else:
+            d = resolve(record.required_tool, self._job_map, self.store.default_map)
+            if d is None:
+                return False
+            head = d.head
         prepare = getattr(self.printer_actions, "prepare_resume_handoff", None)
-        if prepare is not None:
+        if prepare is not None and head is not None:
             if record.print_intent is not None:
-                prepare(d.head, record.print_intent)
+                prepare(head, record.print_intent)
             else:
-                prepare(d.head)
+                prepare(head)
         capture = getattr(self.printer_actions, "capture_resume_state", None)
         if record.resume_states is None and capture is not None:
             record.resume_states = capture()
         return_state = getattr(self.printer_actions, "prepare_return_state", None)
-        if return_state is not None and record.resume_states is not None:
+        if return_state is not None and record.resume_states is not None and head is not None:
             try:
-                record.resume_states = return_state(record.resume_states, d.head)
+                record.resume_states = return_state(record.resume_states, head)
             except Exception as exc:
                 record.resume_state_error = "%s: %s" % (type(exc).__name__, exc)
                 logging.exception("openace: preparing RESUME coordinate metadata failed")
@@ -4725,7 +4898,7 @@ class OpenACE:
             paused = getattr(coordinator, "paused", None)
             tool = self._resume_required_tool
             if tool is None:
-                tool = paused["tool"] if paused else self._current_tool
+                tool = paused["tool"] if paused else self._resume_tool()
             d = resolve(int(tool), self._job_map, self.store.default_map) if tool is not None else None
             report = coordinator.recover(d.head if d is not None else None)
             self._report_recovery(gcmd, report.applied)
@@ -4818,7 +4991,7 @@ class OpenACE:
                         return False
                     record = self.resume_transaction.pending
                     if record is not None and record.required_tool is None:
-                        record.required_tool = self._current_tool
+                        record.required_tool = self._resume_tool()
                     required = record.required_tool if record is not None else tool
                     destination = resolve(int(required), self._job_map, self.store.default_map) if required is not None else None
                     problems = self._resume_destination_problems(gcmd, destination) if destination is not None else []
@@ -4849,14 +5022,14 @@ class OpenACE:
                     self._resuming = False
             if tool is None:
                 return True
-            gcmd.respond_info("openace: re-selecting T%s before resuming" % tool)
+            gcmd.respond_info("openace: %s before resuming" % self._say(self._change_words(tool)))
             self._resuming = True
             try:
                 ok = self._resume_select(gcmd, tool)
             finally:
                 self._resuming = False
             if not ok:
-                gcmd.respond_info("openace: T%s could not be loaded; the print stays paused" % tool)   # the failure itself is the attention row; a second raw error only lingers in the stock banner
+                gcmd.respond_info("openace: %s did not finish; the print stays paused" % self._say(self._change_words(tool)))   # the failure itself is the attention row; a second raw error only lingers in the stock banner
                 return False
             return True
         except Exception as exc:
@@ -5539,7 +5712,7 @@ class OpenACE:
 
     def _note_output(self, msg):
         """Every console line passes here; openACE's own error lines are remembered until resolved.
-        The same text raised again is live again, so it leaves the retired list (WM+, 2026-11-28)."""
+        The same text raised again is live again, so it leaves the retired list (screen review, 2026-11-28)."""
         try:
             for line in str(msg).splitlines():
                 if not line.startswith("!! openace:"):

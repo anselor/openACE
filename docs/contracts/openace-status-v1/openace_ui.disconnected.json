@@ -36,6 +36,7 @@
     },
     {
       "can": [
+        "load",
         "unload"
       ],
       "color": "#00CCCC",

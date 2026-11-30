@@ -5,7 +5,7 @@ from pathlib import Path
 
 from openace.binding.progress_status import Progress
 
-FIXTURES = Path(__file__).resolve().parents[2] / "docs" / "contracts" / "wmplus-status-v1"
+FIXTURES = Path(__file__).resolve().parents[2] / "docs" / "contracts" / "openace-status-v1"
 
 
 def check(name, doc):

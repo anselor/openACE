@@ -145,3 +145,30 @@ def test_a_stop_mark_ends_with_the_operation_it_stopped(manual_printer):
     host.operation = "unload h0"                            # the next one begins without it
     assert "_stopped_by_operator" not in host.__dict__ and host.coordinator.operator_stop is False
     host.operation = None
+
+
+def test_the_scoped_stop_carries_a_pause_intent_to_the_coordinator(manual_printer):
+    r = manual_printer()
+    host = r.obj
+    host.operation = "select T1"
+    host.progress.operation = {"id": "oa-test-1"}
+    host.progress.running = lambda: True
+    assert host.stop_operation("oa-other", "x", "pause")["accepted"] is False     # not the one running
+    assert host.stop_operation("oa-test-1", "pause pressed", "pause")["accepted"] is True
+    assert host.coordinator.operator_stop == "pause" and host.__dict__.get("_stop_intent") == "pause"
+    host.operation = None
+    host.operation = "select T2"                         # the next operation starts without it
+    assert "_stop_intent" not in host.__dict__ and host.coordinator.operator_stop is False
+    host.operation = None
+
+
+def test_a_unit_with_no_description_publishes_an_empty_name_never_its_id(manual_printer, tmp_path):
+    """Owner, 2026-11-29: the unit editor's name field showed "ace0". The name is an added description
+    ("ACE A - left"); with none it is empty in both the screen status and the editor."""
+    r = manual_printer(state_path=tmp_path / "names.cfg")
+    r.run("OPENACE_UNIT_ADD UNIT=ace0 USB_SERIAL=ABSENT_0")
+    assert r.obj._editor_content()["units"]["ace0"]["name"] == ""
+    assert [u["name"] for u in r.obj._ui_content()["units"]] == [""]
+    r.obj.store.unit_names["ace0"] = "left"
+    assert r.obj._editor_content()["units"]["ace0"]["name"] == "left"
+    assert [u["name"] for u in r.obj._ui_content()["units"]] == ["left"]

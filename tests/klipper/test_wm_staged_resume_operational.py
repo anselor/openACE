@@ -193,3 +193,15 @@ def test_stage_uses_shared_action_exception_priority(rig, tmp_path, safety):
     with pytest.raises(type(barrier or internal)) as raised:
         target.run_resume_stage(stage, command, 'h0', record.print_intent, record.resume_states)
     assert raised.value is (barrier or internal)
+
+
+def test_a_configured_external_recovery_owner_keeps_the_resume_opaque_while_its_recovery_runs(rig, tmp_path):
+    """GEN-02 (owner, 2026-11-29: no screen product names in openACE): which component owns power-loss
+    recovery is the `[openace] external_recovery_macro` setting. While that macro reads active, the
+    printer's resume is not split; with no owner configured, nothing is consulted."""
+    r, pr, gcode, native, events = actual_wm_resume(rig, tmp_path)
+    target = r.obj.printer_actions
+    assert target.resume_continuation_plan({}, 'h0') is not None
+    r.obj.config.external_recovery_macro = '_OTHER_RECOVERY'
+    r.printer.add_object('gcode_macro _other_recovery', SimpleNamespace(get_status=lambda t: {'active': True}))
+    assert target.resume_continuation_plan({}, 'h0') is None

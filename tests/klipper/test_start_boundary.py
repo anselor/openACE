@@ -851,7 +851,7 @@ def test_a_swap_stopped_by_the_operator_pauses_without_fault_wording(rig, tmp_pa
                                             operator_stop=True) is True
     said = gcode.responses[before:]
     assert pr.is_paused
-    assert any("the filament change to T0 was stopped; the print is paused" in m for m in said)
+    assert any("stopped while loading A1 into Head 1; the print is paused" in m for m in said), said[-5:]
     assert not any(m.startswith("!!") or "failed" in m or "fix the cause" in m for m in said)
     paused = r.obj.coordinator.paused
     assert paused["stage"] == "stopped" and "was stopped" in paused["reason"]

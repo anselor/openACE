@@ -32,11 +32,31 @@ Observations, not failures:
   again, although it was already at or in the head. Safe; costs about two minutes and a purge.
 - Console lines still showing internal ids: `T1 -> h1<-ace0:0`, `(purge unknown: no provenance)`.
 
+## Pause request (Moonraker `print/pause`, what a front end's Pause sends), then Resume
+
+Pairing: openACE f889fe3 + WM+ screen 94a0262c, 2026-11-28 23:40 to 2026-11-29 00:01, dry-run file
+with `START_PRINT PRIME=0` (filament counter 0.0 through the prime step).
+
+| Stage when the pause arrived | Print wants | Pause to paused | Required tool recorded | After Resume | Result |
+|---|---|---|---|---|---|
+| printing | Green | 8 s | T1 | printing with A1 | PASS |
+| pull-back (unload + 20 s) | Teal | 163 s | T2 | printing with A2 | PASS |
+| feed (+ 8 s) | Green | 62 s | T1 | printing with A1 | PASS |
+| purge (+ 3 s) | Teal | 25 s | T2 | printing with A2 | PASS |
+| pull-back (unload + 70 s) | Green | 94 s | T1 | printing with A1 | PASS |
+
+Observation for the owner: a Pause that arrives during a filament change waits for the whole change
+to finish (up to nearly three minutes) before the print pauses; nothing visible happens meanwhile.
+During a Resume's redo the screen's PAUSE stops the move within seconds. Whether an ordinary change
+should behave the same is the owner's decision.
+
+Also on this pairing: print Stop from the screen during a change, 23:33: "Print cancelled.", idle in
+21 s, console shows only the stopped line.
+
 ## Still to run
 
 | Interruption | Stages | Who |
 |---|---|---|
-| Pause button while printing and during each stage of a change | all | agent (screen) |
 | Print Stop | tip shaping, pull-back, feed, capture, purge | agent; pull-back done 2026-11-28 19:25 and 20:03 (PASS) |
 | ACE unplugged | pull-back done 2026-11-28 19:20 on bf20a11 (PASS); repeat on current build, plus feed and purge | owner |
 | Blocked feed (filament held) | feed | owner |

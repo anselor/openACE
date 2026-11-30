@@ -1,12 +1,12 @@
 {
   "attention": {
-    "code": "slot_empty",
-    "detail": "",
+    "code": "unload_stuck",
+    "detail": "inlet did not provide a fresh clear edge within reverse envelope (118 mm; head sensor on Head 2 reads present after extruder 118 mm, ACE 0 mm commanded)",
     "head": "h1",
-    "message": "Head 2 still reads filament from A2, but that slot reads empty: pull the loose strand out of the head and re-insert the spool into the slot",
-    "resume": false,
+    "message": "Head 2 could not unload the filament from A1: it is still at the head. Check that its spool can turn and take the filament back, pull it back by hand if needed, then press Resume.",
+    "resume": true,
     "source": "ace0:1",
-    "tool": null
+    "tool": 2
   },
   "busy": null,
   "config_revision": 3,
@@ -36,27 +36,34 @@
     },
     {
       "can": [
+        "load",
         "unload"
       ],
-      "color": "#00CCCC",
+      "color": "#008060",
       "feed": "unit",
       "id": "h1",
       "material": "PLA",
-      "name": "ELEGOO PLA Teal",
+      "name": "eSUN PLA Green",
       "sensor": true,
-      "source": "ace0:1",
-      "source_label": "A2",
+      "source": "ace0:0",
+      "source_label": "A1",
       "state": "in_transit",
       "temp": 220,
-      "vendor": "ELEGOO"
+      "vendor": "eSUN"
     }
   ],
   "job": {
-    "active": false,
-    "paused_tool": null,
-    "resuming": null
+    "active": true,
+    "paused_tool": 2,
+    "resuming": null,
+    "tools": {
+      "2": {
+        "head": "h1",
+        "source": "ace0:1"
+      }
+    }
   },
-  "revision": 15,
+  "revision": 19,
   "schema": 1,
   "session": "268000",
   "tools": {
@@ -69,7 +76,6 @@
       "source": "ace0:0"
     },
     "2": {
-      "blocked": "slot_empty",
       "head": "h1",
       "source": "ace0:1"
     }
@@ -94,15 +100,15 @@
           "vendor": "eSUN"
         },
         {
-          "color": "",
+          "color": "#00CCCC",
           "head": "h1",
           "index": 1,
           "label": "A2",
-          "material": "",
-          "name": "",
-          "present": false,
-          "temp": 0,
-          "vendor": ""
+          "material": "PLA",
+          "name": "ELEGOO PLA Teal",
+          "present": true,
+          "temp": 220,
+          "vendor": "ELEGOO"
         },
         {
           "color": "",

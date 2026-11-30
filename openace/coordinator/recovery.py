@@ -22,10 +22,7 @@ class RecoveryReport:
 
 class RecoveryMixin:
     def _slot_grips(self, d) -> bool:
-        unit = self.units.get(d.unit)
-        snap = unit.snapshot() if unit is not None else None
-        return bool(snap is not None and snap.connected and d.slot < len(snap.slots)
-                    and snap.slots[d.slot].present is not False)
+        return self._strand_hold(d) == "grips"      # the predicate selection and unload use
 
     def hold_external_printer_motion(self, op_id: str, reason: str) -> None:
         """A vendor handoff may have queued moves before raising, outside an operation body."""
@@ -131,6 +128,7 @@ class RecoveryMixin:
         """Stop what can be stopped and confirm it. Returns the reason as reported: a sensor restore
         that failed on the way out is appended to it (R-runout), never raised."""
         plan = self.operation_manager.mark_aborting(op_id, head)
+        self._take_deferred_stop(op_id)          # a held stop ends with its operation, however it ends
         note = self.operation_manager.restore_quieted(op_id)
         if note:
             reason = "%s; %s" % (reason, note)
@@ -239,7 +237,14 @@ class RecoveryMixin:
             self.loaded.demote_unit_to_persisted(ev.source)
             for op_id in self.operation_manager.operations_for_unit(ev.source):
                 self.operation_manager.add_unresolved(op_id, ev.source)
-            self.scheduler.cancel_all("unit %s disconnected" % ev.source)
+            # Only waits that can depend on the lost unit end. An operation that neither moved a slot
+            # on it nor reserved it carries on (hardware, 2026-11-29: a USB hub reset dropped ACE B
+            # for a moment and ACE A's pull-back on another head's swap was cancelled with it). A wait
+            # survives only if some operation owns it and nothing on its operation chain (a trial and
+            # its stages, an operation and its sub-steps) uses the lost unit.
+            lost = ev.source
+            keep = lambda waiter: self.operation_manager.survives_unit_loss(waiter.operation_id, lost)
+            self.scheduler.cancel_unless("unit %s disconnected" % lost, keep)
         elif ev.kind == EventKind.SLOT_INSERTED:
             snap = self.units[ev.source].snapshot()
             ident = snap.slots[ev.data["slot"]].identity
@@ -475,6 +480,7 @@ class RecoveryMixin:
                                           "corroboration); %s" % (h, confirm, self._sensor_note(caps, present)))
                 continue
             if load.destination is not None and not load.destination.is_direct \
+                    and load.destination.unit in self.units \
                     and not self.units[load.destination.unit].snapshot().connected:
                 report.ok = False
                 report.questions.append("head %s: unit %s disconnected; cannot verify" % (h, load.destination.unit))
@@ -511,9 +517,12 @@ class RecoveryMixin:
                                       "selection or OPENACE_UNLOAD pulls it back (and a selection loads again)"
                                       % (h, load.destination))
                 continue
-            if has_sensor and present is False and load.evidence == Evidence.IN_TRANSIT_OUT \
+            if has_sensor and present is False \
+                    and load.evidence in (Evidence.IN_TRANSIT_OUT, Evidence.IN_TRANSIT) \
                     and load.destination is not None and not load.destination.is_direct \
                     and self._slot_grips(load.destination):
+                # An incoming filament cut short is kept on record the same way (2026-11-29: Stop during
+                # A2's feed; RECOVER recorded the head empty and the next load jammed against A2).
                 # The clear reading speaks for the head, not the tube: the change was cut short with this
                 # filament on the move, and its slot still holds it.
                 report.applied.append("%s: an interrupted change left filament from %s in the tube, short of "

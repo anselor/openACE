@@ -74,6 +74,11 @@ class OpenACEConfig:
     unload_prep_macro: Optional[str] = None
     purge_macro: Optional[str] = None
     wipe_macro: Optional[str] = None
+    # Another component that takes over power-loss recovery on this printer (for example a screen
+    # package's own "continue a saved print" flow): the gcode_macro whose `active` variable is not
+    # False while that recovery runs. While it does, openACE does not split the printer's resume
+    # into its own staged continuation. None = no such component.
+    external_recovery_macro: Optional[str] = None
     # Mount evidence: the object whose `Raw` says a tool is gripped and the
     # inclusive band accepted. None = unset, the target's default applies.
     mount_hall: Optional[str] = None
@@ -239,6 +244,8 @@ def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: 
         unload_prep_macro=_optional_name("openace", "unload_prep_macro", main.get("unload_prep_macro")),
         purge_macro=_optional_name("openace", "purge_macro", main.get("purge_macro")),
         wipe_macro=_optional_name("openace", "wipe_macro", main.get("wipe_macro")),
+        external_recovery_macro=_optional_name("openace", "external_recovery_macro",
+                                               main.get("external_recovery_macro")),
         mount_hall=_optional_name("openace", "mount_hall", main.get("mount_hall")),
         mount_hall_band=(None if main.get("mount_hall_band") is None
                          else _band("openace", "mount_hall_band", main.get("mount_hall_band"))),
