@@ -57,14 +57,13 @@ Two more rules from the machine (hardware fixes round 2, read on the ZR-Ultra 20
      macro's template render, a failure can only ever restore the state saved by that same invocation:
      a validation error raised inside the macro before ITS save cannot reach an older operation's state.
 """
-from contextlib import contextmanager
 import importlib.util
 import logging
 import math
 import os
 import sys
 
-from openace.binding.gcode_params import quote_param_value
+from openace.domain.tip_recipe import remainder_mm
 from openace.interfaces.types import EventKind, OpResult
 
 
@@ -104,40 +103,32 @@ _number = _base._number
 # PENDING entries come from the vendor config survey and must be confirmed before motion acceptance.
 # D4/D5 (2026-09-18 audit): `SM_UNLOAD_PREP`, `SM_PURGE` and `CLEAN_NOZZLE` do not exist on the machine,
 # and `PARK_CURRENT_TOOL` UNLOCKS the tool into its dock, so it can never be the park of a filament
-# change. The real vendor entry point is `WIPE_NOZZLE`; park, purge and unload prep are openACE's own
-# `_OPENACE_ZRU_*` macros, shipped in config/openace-zr_ultra.cfg so a fresh install has them.
+# change. The real vendor entry point is `WIPE_NOZZLE`; park and purge are openACE's own
+# `_OPENACE_ZRU_*` macros, shipped in config/openace-zr_ultra.cfg so a fresh install has them. Tip
+# shaping is openACE's own (TIP-01): no macro.
 DEFAULT_MACROS = {
     "change_tool": "_CHANGE_TOOL",          # the vendor's tool change, called with the PHYSICAL index (R2)
     "park": "_OPENACE_ZRU_PARK",
-    "unload_prep": "_OPENACE_ZRU_UNLOAD_PREP",
     "purge": "_OPENACE_ZRU_PURGE",
     "wipe": "WIPE_NOZZLE",
+    # The printer's own homing (owner, 2026-12-01: the adapter calls a printer-specific homing macro):
+    # openACE's `_OPENACE_ZRU_HOME AXIS=<X|Y>` (config/openace-zr_ultra.cfg) runs stock `G28 <axis>`
+    # through the vendor's [homing_override], one axis at a time, never bare (a bare G28 picks up the
+    # probe tool); the screen software's own Z reference step, when it is installed, lives in that macro.
+    "home": "_OPENACE_ZRU_HOME",
     "feed_position": "_OPENACE_ZRU_FEED_POSITION",   # optional: alternate feed positions (config file)
 }
-ACTIONS = ("change_tool", "park", "unload_prep", "purge", "wipe")
+ACTIONS = ("change_tool", "park", "purge", "wipe")
 # openACE's own macros (config/openace-zr_ultra.cfg). `preflight_load` names each one that is missing:
 # a template that was not installed is a refusal before anything moves, never a mid-load surprise.
 MACRO_PARK = "_OPENACE_ZRU_PARK"
 MACRO_EXTRUDE = "_OPENACE_ZRU_EXTRUDE"
 MACRO_PURGE = "_OPENACE_ZRU_PURGE"            # declares `load_mm`, as any configured purge macro must
-MACRO_UNLOAD_PREP = "_OPENACE_ZRU_UNLOAD_PREP"
-MACRO_UNLOAD_CLEAR = "_OPENACE_ZRU_UNLOAD_CLEAR"
 MACRO_RETRACT = "_OPENACE_ZRU_RETRACT"        # the extruder-alone reverse of a paired unload
-OPENACE_MACROS = (MACRO_PARK, MACRO_EXTRUDE, MACRO_PURGE, MACRO_UNLOAD_PREP, MACRO_UNLOAD_CLEAR, MACRO_RETRACT)
+MACRO_HOME = "_OPENACE_ZRU_HOME"              # one axis through the printer's own homing
+OPENACE_MACROS = (MACRO_PARK, MACRO_EXTRUDE, MACRO_PURGE, MACRO_RETRACT, MACRO_HOME)
 # 1.75 mm filament: mm^3 per mm of filament (the slicer's purge volumes are mm^3, the extruder moves mm).
 MM3_PER_MM = 2.405
-# The operator's full MATERIAL= path owns classification and its unload-temperature table.
-# Read its freshly written result only AFTER the macro (including M109 and tip moves) returns.
-VENDOR_TIP_SHAPE = "_TIP_SHAPE_RETRACT"
-# The numbers are the SUM OF THE E MOVES in each `_TIP_SHAPE_MOVES` branch of the shipped WM+ macros
-# (53d7bbe), recipe v1, docs/reference/tip-shaping-recipe.md:
-#   pla  20+10-35-5+25+15-35-5-100 = -110 (WM+'s header: "Net retraction -110 mm PLA"; until
-#        2026-11-30 this table said 57, the final pull of the 2026-09-18 capture, which is today's abs)
-#   abs  20+10-35-5+25+15-35-5-47 = -57;  soft 5-27-5.5-29.5 = -57;
-#   petg 15+25-40, three cooling pairs +10/-10, a stamp +35/-35, then -27 = -27 (the vendor's trailing
-#        comment says "net -67" and is WRONG; the moves are what the extruder does).
-NET_RETRACT_MM = {"pla": 110, "abs": 57, "soft": 57, "petg": 27}
-UNLOAD_MARGIN_MM = 10
 
 
 class ZrUltraPrinter(KlipperPrinterBase):
@@ -210,17 +201,13 @@ class ZrUltraPrinter(KlipperPrinterBase):
         return problems
 
     def _load_entry_point_problems(self, head):
-        """The two helper macros the templates call by literal name, and the vendor's
-        `_TIP_SHAPE_RETRACT` the unload chain runs."""
+        """The capture helper the load calls by literal name. Tip shaping needs no macro (openACE runs its
+        own, TIP-01), and the pull-back after it is the coordinator's, through the retract helper."""
         problems = []
-        for macro in (MACRO_EXTRUDE, MACRO_UNLOAD_CLEAR):
+        for macro in (MACRO_EXTRUDE,):
             if not self._macro_registered(macro):
                 problems.append("%s is not registered on this printer: install config/openace-zr_ultra.cfg "
                                 "(the openACE macros are not in the vendor's files)" % macro)
-        if not self._macro_registered(VENDOR_TIP_SHAPE):
-            problems.append("%s is not registered on this printer: it is the vendor's tip-shaping macro "
-                            "that %s calls, and openACE's retraction table mirrors it" % (VENDOR_TIP_SHAPE,
-                                                                                         MACRO_UNLOAD_PREP))
         return problems
 
     def _load_envelope_problems(self, head, load_mm, capture_mm, purge_mm3):
@@ -445,129 +432,30 @@ class ZrUltraPrinter(KlipperPrinterBase):
         return None if present is None else bool(present)
 
     # ------------------------------------------------------------------ unload (tip shaping)
-    @contextmanager
-    def _unload_heater_scope(self, head):
-        """The vendor emits logical M109 T=<slot>. Inside this mutex-held action only, route it
-        directly to the selected physical head, regardless of vendor/openACE alias maps. Preserve
-        the vendor's chosen S and M109 wait, and restore every previous handler in finally.
-        """
-        saved = []
-        index = self.host.store.topology.heads[head].extruder_index
-        def handler(wait):
-            def heat(gcmd):
-                if self.printer.is_shutdown():
-                    raise gcmd.error("openace: unload heating aborted before the vendor heater call")
-                if self.abort_check():
-                    raise self.ActionInterrupted("openace: stopped")       # a requested stop, not a fault
-                self.host.heater_primitive.heat_physical(index, gcmd.get_float("S", 0.), wait)
-                if self.printer.is_shutdown():
-                    raise gcmd.error("openace: unload heating aborted; no tip moves may follow")
-                if self.abort_check():
-                    raise self.ActionInterrupted("openace: stopped")
-            return heat
-        try:
-            for name in ("M104", "M109"):
-                scoped = handler(name == "M109")
-                description = self.gcode.get_status(self.reactor.monotonic())["commands"].get(name, {}).get("help")
-                previous = self.gcode.register_command(name, None)
-                saved.append((name, previous, scoped, description))
-                self.gcode.register_command(name, scoped)
-            yield
-        finally:
-            for name, previous, scoped, description in reversed(saved):
-                current_description = self.gcode.get_status(self.reactor.monotonic())["commands"].get(name, {}).get("help")
-                current = self.gcode.register_command(name, None)
-                # Do not overwrite a handler another owner installed while the native wait yielded.
-                restore = previous if current is scoped else current
-                if restore is not None:
-                    self.gcode.register_command(name, restore, desc=description if current is scoped else current_description)
-
-    @staticmethod
-    def _tip_classes(material):
-        # Matches the pinned vendor MATERIAL path; Unknown invokes temperature fallback.
-        if material == "Unknown":
-            return tuple(NET_RETRACT_MM)
-        upper = material.upper()
-        if upper.startswith(("TPU", "TPE")):
-            return ("soft",)
-        if upper.startswith(("PETG", "PCTG")) or upper == "PET":
-            return ("petg",)
-        if upper.startswith(("ABS", "ASA", "HIPS")) or upper == "WOOD":
-            return ("abs",)
-        return ("pla",)
-
-    def auto_unload_recipe(self, head, material):
-        """Validate without heating/moving; nominal class nets are bounds, not travel evidence."""
-        problems = self.preflight(("unload_prep",))
-        text = (material or "").strip()
-        if not text:
-            return None, ["set the filament identity (OPENACE_SET_FILAMENT) before unloading"]
-        if any(c in text for c in "\"'\\#*;") or any(ord(c) < 32 for c in text):
-            return None, ["unload material contains characters the vendor macro cannot quote safely"]
-        if self.macros.get("unload_prep") not in (MACRO_UNLOAD_PREP, VENDOR_TIP_SHAPE):
-            problems.append("automatic unload requires the verified MATERIAL/result contract of %s" % VENDOR_TIP_SHAPE)
+    def auto_unload_recipe(self, head, profile):
+        """TIP-01: openACE shapes its own tips (the coordinator chooses the profile and runs it through
+        the base's tip primitives). This is the per-profile check: what the extruder still retracts after
+        the tip shape (`load_mm + capture_mm + 10 - net`, within max_extrude_only_distance) and the
+        target pieces the automatic unload needs."""
+        problems = []
         if self.host.heater_primitive is None:
-            problems.append("unload requires the verified physical heater primitive for vendor M109")
-        for macro in (VENDOR_TIP_SHAPE, MACRO_RETRACT):
-            if not self._macro_registered(macro):
-                problems.append("%s is not registered; install/verify the unload chain" % macro)
-        vendor = self.printer.lookup_object("gcode_macro " + VENDOR_TIP_SHAPE, None)
-        if vendor is None or "result" not in vendor.get_status(self.reactor.monotonic()):
-            problems.append("%s must expose its selected class as result" % VENDOR_TIP_SHAPE)
-        classes = self._tip_classes(text)
-        load_mm, problem = self._load_mm(head)
-        if problem:
-            problems.append(problem)
-        capture = self.capture_mm.get(head, 0)
-        if not _finite(capture) or capture <= 0:
-            problems.append("set capture_mm for head %s in [openace_head %s] before unloading" % (head, head))
-        if problem or not _finite(capture) or capture <= 0:
+            problems.append("unload requires the verified physical heater primitive")
+        if not self._macro_registered(MACRO_RETRACT):
+            problems.append("%s is not registered; %s" % (MACRO_RETRACT, self.INSTALL_HINT))
+        if not self._macro_registered(_base.TIP_CHECKPOINT):
+            problems.append("%s is not registered: openACE's tip shaping needs it" % _base.TIP_CHECKPOINT)
+        limits, problem = self.tip_limits(head)
+        if limits is None:
+            problems.append("set up %s before unloading: %s" % (self._head_label(head), problem))
             return None, problems
-        total = load_mm + float(capture) + UNLOAD_MARGIN_MM
-        max_only = self._extruder_settings(head)["max_extrude_only_distance"]
-        remainders = {}
-        for cls, net in NET_RETRACT_MM.items():
-            remainder = total - net
-            if not _finite(remainder) or remainder <= 0:
-                problems.append("unload class %s has nothing to clear the nip with (remainder %s)" % (cls, remainder))
-            elif remainder > max_only:
-                problems.append("unload remainder %g mm exceeds [%s] max_extrude_only_distance %g" % (remainder, self._extruder_name(head), max_only))
-            remainders[cls] = remainder
-        return {"remainders": remainders, "classes": classes, "total_mm": total}, problems
-
-    def preflight_auto_unload(self, head, material):
-        return self.auto_unload_recipe(head, material)[1]
-
-    def unload_prep(self, head, material, op_id):
-        """Only tip shaping. The coordinator owns coordinated nip clearing and path clearance."""
-        recipe, problems = self.auto_unload_recipe(head, material)
-        if problems:
-            return OpResult(False, op_id, problems[0])
-        if self._read_active_head() != head:
-            return OpResult(False, op_id, "head %s is not the active extruder; unload would drive another head" % head)
-        settings = self._extruder_settings(head)
-        current = self._current_temp(head)
-        if current is None or current < settings["min_extrude_temp"]:
-            return OpResult(False, op_id, "head %s is at %s C, below min_extrude_temp %g C" % (head, current, settings["min_extrude_temp"]))
-        self.calls.append(("unload_prep", head, op_id))
-        line = "%s MATERIAL=%s" % (self.macros["unload_prep"], quote_param_value(material.strip()))
-        line = "SET_GCODE_VARIABLE MACRO=%s VARIABLE=result VALUE='\"\"'\n%s" % (VENDOR_TIP_SHAPE, line)
-        with self._unload_heater_scope(head):
-            if not self._run_bracketed(line, "unload_prep", head, op_id):
-                return OpResult(True, op_id)
-        vendor = self.printer.lookup_object("gcode_macro " + VENDOR_TIP_SHAPE)
-        cls = vendor.get_status(self.reactor.monotonic()).get("result")
-        if cls not in recipe["classes"]:
-            self._fail(op_id, "unload_prep", head, "%s returned no supported fresh class: %r" % (VENDOR_TIP_SHAPE, cls))
-            return OpResult(True, op_id)
-        target = self._heater(head).get_status(self.reactor.monotonic()).get("target")
-        if not _finite(target) or target < settings["min_extrude_temp"]:
-            self._fail(op_id, "unload_prep", head, "vendor unload target is unavailable or below min_extrude_temp")
-            return OpResult(True, op_id)
-        self._emit(EventKind.ACTION_DONE, op_id, {"op": "unload_prep", "head": head,
-                   "class": cls, "net": NET_RETRACT_MM[cls],
-                   "remainder": recipe["remainders"][cls], "target": float(target)})
-        return OpResult(True, op_id)
+        remainder = remainder_mm(profile, limits)
+        if not _finite(remainder) or remainder <= 0:
+            problems.append("tip shape %s leaves nothing to clear the nip with (remainder %s)"
+                            % (profile.display, remainder))
+        elif remainder > limits.max_extrude_only_distance:
+            problems.append("unload remainder %g mm exceeds [%s] max_extrude_only_distance %g"
+                            % (remainder, self._extruder_name(head), limits.max_extrude_only_distance))
+        return {"remainders": {profile.name: remainder}, "profile": profile.name}, problems
 
 
 def make_printer(host, macros=None, ready_band_c=2.0, dock_sensors=None,

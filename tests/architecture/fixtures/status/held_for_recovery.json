@@ -229,6 +229,7 @@
         "hand_loaded": "<bool>",
         "id": "<str>",
         "sensor": "<bool>",
+        "tip_profile": null,
         "toolhead_sensor": "<str>"
       },
       {
@@ -239,6 +240,7 @@
         "hand_loaded": "<bool>",
         "id": "<str>",
         "sensor": "<bool>",
+        "tip_profile": null,
         "toolhead_sensor": "<str>"
       }
     ],
@@ -325,6 +327,153 @@
       }
     },
     "state_revision": "<int>",
+    "tip_shaping": {
+      "available": "<bool>",
+      "last": null,
+      "material_map": {
+        "ABS": "<str>",
+        "ASA": "<str>",
+        "HIPS": "<str>",
+        "MARBLE": "<str>",
+        "PA": "<str>",
+        "PC": "<str>",
+        "PCTG": "<str>",
+        "PET": "<str>",
+        "PETG": "<str>",
+        "PLA": "<str>",
+        "PVA": "<str>",
+        "TPE": "<str>",
+        "TPU": "<str>",
+        "WOOD": "<str>"
+      },
+      "profiles": [
+        {
+          "builtin": "<bool>",
+          "duration_s": "<float>",
+          "fan": null,
+          "forward_mm": "<int>",
+          "in_use_by": [
+            {
+              "id": "<str>",
+              "kind": "<str>",
+              "label": "<str>"
+            },
+            {
+              "id": "<str>",
+              "kind": "<str>",
+              "label": "<str>"
+            },
+            {
+              "id": "<str>",
+              "kind": "<str>",
+              "label": "<str>"
+            },
+            {
+              "id": "<str>",
+              "kind": "<str>",
+              "label": "<str>"
+            }
+          ],
+          "label": "<str>",
+          "name": "<str>",
+          "net_retract_mm": "<int>",
+          "reverse_mm": "<int>",
+          "unload_temp_c": null
+        },
+        {
+          "builtin": "<bool>",
+          "duration_s": "<float>",
+          "fan": null,
+          "forward_mm": "<int>",
+          "in_use_by": [
+            {
+              "id": "<str>",
+              "kind": "<str>",
+              "label": "<str>"
+            },
+            {
+              "id": "<str>",
+              "kind": "<str>",
+              "label": "<str>"
+            },
+            {
+              "id": "<str>",
+              "kind": "<str>",
+              "label": "<str>"
+            }
+          ],
+          "label": "<str>",
+          "name": "<str>",
+          "net_retract_mm": "<int>",
+          "reverse_mm": "<int>",
+          "unload_temp_c": null
+        },
+        {
+          "builtin": "<bool>",
+          "duration_s": "<float>",
+          "fan": null,
+          "forward_mm": "<int>",
+          "in_use_by": [
+            {
+              "id": "<str>",
+              "kind": "<str>",
+              "label": "<str>"
+            },
+            {
+              "id": "<str>",
+              "kind": "<str>",
+              "label": "<str>"
+            },
+            {
+              "id": "<str>",
+              "kind": "<str>",
+              "label": "<str>"
+            },
+            {
+              "id": "<str>",
+              "kind": "<str>",
+              "label": "<str>"
+            },
+            {
+              "id": "<str>",
+              "kind": "<str>",
+              "label": "<str>"
+            }
+          ],
+          "label": "<str>",
+          "name": "<str>",
+          "net_retract_mm": "<int>",
+          "reverse_mm": "<int>",
+          "unload_temp_c": null
+        },
+        {
+          "builtin": "<bool>",
+          "duration_s": "<float>",
+          "fan": null,
+          "forward_mm": "<int>",
+          "in_use_by": [
+            {
+              "id": "<str>",
+              "kind": "<str>",
+              "label": "<str>"
+            },
+            {
+              "id": "<str>",
+              "kind": "<str>",
+              "label": "<str>"
+            }
+          ],
+          "label": "<str>",
+          "name": "<str>",
+          "net_retract_mm": "<int>",
+          "reverse_mm": "<int>",
+          "unload_temp_c": null
+        }
+      ],
+      "profiles_revision": "<int>",
+      "recipe_version": "<str>",
+      "unavailable_reason": "<str>"
+    },
     "tool_extruder_index": {},
     "tool_head": {},
     "unit_discovery": [],

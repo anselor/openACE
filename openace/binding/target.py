@@ -10,7 +10,7 @@ from typing import Callable, Dict, Optional, Tuple
 
 from .config_model import ConfigError, OpenACEConfig
 
-MACRO_ROLES = ("change_tool", "park", "unload_prep", "purge", "wipe")
+MACRO_ROLES = ("change_tool", "park", "purge", "wipe", "home")
 FILAMENT_ROLES = ("load", "unload", "retract", "purge")
 
 

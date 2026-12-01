@@ -142,12 +142,57 @@ class PrinterSim:
         self.feed_position_at = index
         return self._action("feed_position", head, op_id)
 
-    def auto_unload_recipe(self, head, material):
-        return {"remainders": {"pla": 76}, "classes": ("pla",), "total_mm": 133}, []
+    def auto_unload_recipe(self, head, profile):
+        from openace.domain import tip_recipe as tr
+        limits, problem = self.tip_limits(head)
+        if limits is None:
+            return None, [problem]
+        return {"remainders": {profile.name: tr.remainder_mm(profile, limits)}, "profile": profile.name}, []
 
-    def unload_prep(self, head: str, material: str, op_id: str) -> OpResult:
-        return self._action("unload_prep", head, op_id,
-                            {"class": "pla", "net": 57, "remainder": 76, "target": self._temps[head][1]})
+    shut_down = False
+
+    def is_shutdown(self) -> bool:
+        return self.shut_down
+
+    # --- tip shaping (TIP-01): the coordinator runs the sequence; these are the adapter primitives.
+    tip_limit_values = None    # head -> HeadLimits or a reason string; None = generous defaults
+
+    def tip_limits(self, head):
+        from openace.domain.tip_recipe import HeadLimits
+        values = self.tip_limit_values
+        if values is not None:
+            value = values.get(head, "not configured")
+            return (None, value) if isinstance(value, str) else (value, "")
+        # load 143 + capture 23 + margin 10 - the PLA shape's net 110 = 66 mm of pull-back after the tip
+        # shape, close to the 76 mm the simulator used to report, so route fixtures keep their geometry.
+        return HeadLimits("Head %d" % (self._heads.index(head) + 1), 200.0, 120.0, 143.0, 23.0, 10.0,
+                          170.0, 300.0), ""
+
+    def heat_and_settle(self, head, target_c, op_id, abort_check=None, timeout_s=300.0, settle_s=3.0,
+                        band_c=2.0):
+        self.tip_heats = getattr(self, "tip_heats", [])
+        self.tip_heats.append((head, float(target_c), float(timeout_s)))
+        self._tick_temps()
+        cur = self._temps[head][0]
+        self._temps[head][1] = float(target_c)
+        self._heat_start[head] = (self._clock.now(), cur)
+        secs = abs(float(target_c) - cur) / self._rate + settle_s
+        return self._action("tip_heat", head, op_id, {"target": float(target_c)}, secs)
+
+    def save_tip_state(self, head, op_id):
+        self.tip_log = getattr(self, "tip_log", [])
+        self.tip_log.append(("save", head, op_id))
+        return getattr(self, "save_tip_result", (True, ""))
+
+    def restore_tip_state(self, head, op_id):
+        self.tip_log = getattr(self, "tip_log", [])
+        self.tip_log.append(("restore", head, op_id))
+        return getattr(self, "restore_tip_result", (True, ""))
+
+    def run_tip_segment(self, head, moves, op_id):
+        self.tip_log = getattr(self, "tip_log", [])
+        self.tip_log.append(("segment", head, op_id, tuple(tuple(m) for m in moves)))
+        return self._action("tip_segment", head, op_id, None, 0.1 + sum(abs(m[0]) / m[1] * 60.0 for m in moves))
 
     def finish_load(self, head: str, purge_mm3: float, op_id: str) -> OpResult:
         self.last_purge_mm3 = purge_mm3

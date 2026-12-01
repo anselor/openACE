@@ -19,3 +19,6 @@ include = ["openace*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["production_stall_moves: run with the production MotionProgress.STALL_MOVES instead of the legacy two-observation fixtures"]
+
+[tool.setuptools.package-data]
+openace = ["compatibility.json", "recipes/*.json"]

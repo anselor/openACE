@@ -369,7 +369,8 @@ def test_a_late_completed_barrier_clears_the_hold_and_releases(rig):
         r.run('OPENACE_SELECT TOOL=0')
     c = r.obj.coordinator
     op = list(c.operation_manager.motion_hold_reasons())[0]
-    sub = [s for s, known in c.operation_manager.submissions_status().items() if known[0] == op][0]
+    sub = [s for s, known in c.operation_manager.submissions_status().items()
+           if known[0] == op and s.endswith(":park")][0]          # not the homing check before it
     assert c.operation_manager.reservations.holder('printer:motion') == op
     # The adapter's barrier returned, late, for that same submission. Nothing is waiting on it.
     r.obj.printer_actions._emit(EventKind.ACTION_DONE, sub, {'op': 'park', 'head': 'h0'})

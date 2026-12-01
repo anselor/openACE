@@ -19,6 +19,11 @@ exactly as it found it.
   not a special case, with its own two-step loader for filament you push in by hand.
 - **Topology you control.** Which ACE slots feed which head, and which virtual tool maps to which
   destination, are yours to declare and change at runtime.
+- **Its own tip shaping.** Before an unload openACE shapes the filament's tip itself, from a recipe it
+  shares with the touchscreen software (`docs/reference/tip-shaping-recipe.md`), per material. You can
+  add your own tip profiles and choose one per material, slot or hand-fed head
+  (`OPENACE_TIP_PROFILE_SET`, `OPENACE_TIP_SELECT`); they are saved with openACE's state. Not yet
+  compared on hardware with the screen's own tip shaping.
 - **Inventory you control.** Material, colour, temperatures, a name and a spool id per ACE slot, or per
   head for a direct-fed spool.
 - **Per-job tool mapping.** A slicer can remap its sliced tools onto your destinations for one print,
@@ -56,7 +61,6 @@ have to be decided before it could be in.
 - Background swap while another head prints. A swap happens when the printer is not printing with
   that head.
 - RFID filament identity. Identity is what you tell openACE it is.
-- Per-material tip shaping.
 - A panel of its own. openACE is driven by G-code commands. It publishes status objects for a
   touchscreen client ([the contract](docs/contracts/openace-status-v1/README.md)), but the screen
   itself is not part of this repository.

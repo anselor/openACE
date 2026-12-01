@@ -60,22 +60,20 @@ gcode: RESPOND MSG="retracted"
 variable_load_mm: 100
 gcode: RESPOND MSG="purged"
 
-[gcode_macro _OPENACE_ZRU_UNLOAD_PREP]
-gcode: RESPOND MSG="tip shaped and cleared"
-
-[gcode_macro _OPENACE_ZRU_UNLOAD_CLEAR]
-gcode: RESPOND MSG="cleared"
-
 [gcode_macro RESPOND]
 gcode:
 
 [extruder]
 min_extrude_temp: 175
 max_extrude_only_distance: 1000
+max_extrude_only_velocity: 120
+max_temp: 300
 
 [extruder1]
 min_extrude_temp: 175
 max_extrude_only_distance: 1000
+max_extrude_only_velocity: 120
+max_temp: 300
 """
 
 
@@ -395,24 +393,18 @@ def test_a_sensor_is_never_hooked_twice(rig):
     assert len(kinds(rig["events"], EventKind.SENSOR_CHANGED)) == 1
 
 
-def test_park_unload_prep_and_finish_load_call_the_configured_macros(rig):
+def test_park_and_finish_load_call_the_configured_macros(rig):
     printer, adapter = rig["printer"], rig["adapter"]
     assert adapter.park("h0", "op-1:park").ok
-    assert adapter.unload_prep("h0", "PLA", "op-1:unload_prep").ok
     assert adapter.finish_load("h0", 42.0, "op-1:finish_load").ok
     assert printer.lookup_object("gcode_macro _OPENACE_ZRU_PARK").calls
     assert not printer.lookup_object("gcode_macro PARK_CURRENT_TOOL").calls   # D5: never the unlock
-    prep = printer.lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_PREP").calls[0]
-    assert prep == {"MATERIAL": "PLA"}
-    assert printer.lookup_object("gcode_macro _TIP_SHAPE_RETRACT").calls == [{"MATERIAL": "PLA"}]
-    assert not printer.lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_CLEAR").calls
-    tip = kinds(rig["events"], EventKind.ACTION_DONE)[-2].data
-    assert tip["remainder"] == 23 and tip["net"] == 110 and tip["target"] == 210
+    assert not printer.lookup_object("gcode_macro _TIP_SHAPE_RETRACT").calls  # TIP-01: never the vendor's
     purge = printer.lookup_object("gcode_macro _OPENACE_ZRU_PURGE").calls[0]
     assert purge.get("PURGE") == "42.0"
     assert printer.lookup_object("gcode_macro WIPE_NOZZLE").calls
     done = [e.data["op"] for e in kinds(rig["events"], EventKind.ACTION_DONE)]
-    assert done == ["park", "unload_prep", "finish_load"]
+    assert done == ["park", "finish_load"]
     assert kinds(rig["events"], EventKind.ACTION_DONE)[-1].data["extrusion"] == {
         "extruded_mm": None, "complete": True, "source": "unsupported"}
 
@@ -476,8 +468,8 @@ def test_capabilities_are_live_facts(rig_factory):
     caps = rig["adapter"].capabilities()
     assert caps.heads["h0"].toolhead_sensor and caps.heads["h0"].tip_shaping
     assert caps.heads["h0"].heat_while_docked
-    rig["adapter"].macros["unload_prep"] = "NO_SUCH_MACRO"
-    assert not rig["adapter"].capabilities().heads["h0"].tip_shaping
+    rig["adapter"].macros["unload_prep"] = "NO_SUCH_MACRO"        # TIP-01: no macro is involved any more
+    assert rig["adapter"].capabilities().heads["h0"].tip_shaping
     rig["host"].heater_primitive = None
     assert rig["adapter"].capabilities().heads["h0"].heat_while_docked is False
 

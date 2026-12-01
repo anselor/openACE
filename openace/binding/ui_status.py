@@ -35,7 +35,7 @@ ATTENTION_CODES = {
 
 
 FEATURES = ("jog", "unit_remove_unmap", "feed_unit", "job_resuming", "labels", "adopt_unit",
-            "slot_position")
+            "slot_position", "tip_profiles")
 
 
 def slot_position(parked, unit_id, slot) -> str:
@@ -179,8 +179,10 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
              sensors: Dict[str, Optional[bool]], identities: Dict[str, FilamentIdentity],
              dryer_units: Iterable[str] = (), alerts: Iterable[dict] = (),
              job_tools: Optional[Dict[int, Destination]] = None, editor_revision: int = 0,
-             spent: Iterable[str] = (), resuming: Optional[str] = None) -> dict:
-    """Everything except `revision`, which the publisher owns."""
+             spent: Iterable[str] = (), resuming: Optional[str] = None,
+             tip_slots: Optional[Dict[str, str]] = None, tip_heads: Optional[Dict[str, str]] = None) -> dict:
+    """Everything except `revision`, which the publisher owns. `tip_slots` / `tip_heads`: the tip
+    profile chosen for a slot ("ace0:1") or a hand-fed head (TIP-01); rows say null when none is."""
     topo = store.topology
     # Every unit shown has a letter. The store owns and saves them; the fallback only covers a store
     # that carries none, and gives the same sorted-id answer the store would.
@@ -202,7 +204,8 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
             row = {"index": index, "label": slot_label(letters, unit.id, index),
                    "present": presence.get(key) if up else None,
                    "head": topo.wiring.get((unit.id, index)),
-                   "position": slot_position(parked, unit.id, index)}
+                   "position": slot_position(parked, unit.id, index),
+                   "tip_profile": (tip_slots or {}).get(key)}
             # A slot that reads empty holds nothing, so it shows nothing: the last filament's details
             # stay on record only as the default when editing (owner, 2026-11-27: showing them "would
             # be kind of a lie"). They are shown again when the slot has filament.
@@ -217,6 +220,7 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
     for row in heads:
         # "A2" for a head fed from a unit slot; null for a hand-fed head or one with no source.
         row["source_label"] = source_label(letters, row["source"])
+        row["tip_profile"] = (tip_heads or {}).get(row["id"])
 
     tool_rows = {}
     for tool, d in sorted(tools.items()):

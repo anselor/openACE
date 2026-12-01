@@ -35,20 +35,12 @@ def test_auto_unload_real_codec_source_config_and_barriers(rig):
             sensor.set(True)
         return out
     r.device._start_move = motion
-    tip = r.printer.lookup_object('gcode_macro _TIP_SHAPE_RETRACT')
-    prep = r.printer.lookup_object('gcode_macro _OPENACE_ZRU_UNLOAD_PREP')
-    def tip_call(gcmd):
-        tip.variables['result'] = 'pla'
-        h = r.printer.lookup_object('heaters').heater('extruder')
-        h.current = h.target = 250
-    prep.on_call = tip_call
     r.run('OPENACE_SELECT TOOL=0')
     count = len(r.device.moves)
     r.run('OPENACE_SELECT TOOL=1')
     moves = r.device.moves[count:]
     assert [x[1] for x in moves if x[2] == FEED_MODE_ROLLBACK] == [5, 75]   # hub clearance is one command
     assert any(x[0] == 1 and x[2] == FEED_MODE_FEED for x in moves)
-    assert not r.printer.lookup_object('gcode_macro _OPENACE_ZRU_UNLOAD_CLEAR').calls
     status = r.obj.get_status(0)
     assert status['unload']['state'] == 'recipe_complete'
     assert status['path_clear_mm'] == {'ace0:0': 75}
@@ -79,13 +71,6 @@ def test_rollback_assist_inlet_edge_confirms_raw_stop_before_real_clearance(rig)
             sensor.set(True)
         return out
     r.device._start_move = motion
-    tip = r.printer.lookup_object('gcode_macro _TIP_SHAPE_RETRACT')
-    prep = r.printer.lookup_object('gcode_macro _OPENACE_ZRU_UNLOAD_PREP')
-    def tip_call(gcmd):
-        tip.variables['result'] = 'pla'
-        heater = r.printer.lookup_object('heaters').heater('extruder')
-        heater.current = heater.target = 250
-    prep.on_call = tip_call
     retract = r.printer.lookup_object('gcode_macro _OPENACE_ZRU_RETRACT')
     retract.on_call = lambda gcmd: sensor.set(False)
     r.run('OPENACE_SELECT TOOL=0')
@@ -93,6 +78,7 @@ def test_rollback_assist_inlet_edge_confirms_raw_stop_before_real_clearance(rig)
     r.run('OPENACE_SELECT TOOL=1')
     moves = r.device.moves[count:]
     assert [m[1] for m in moves if m[2] == FEED_MODE_ROLLBACK] == [75]   # hub clearance is one command
-    assert len([m for m in moves if m[2] == FEED_MODE_ROLLBACK_ASSIST]) == 1
+    # one for the tip shape's pulls (TIP-01: openACE arms it), one for the reverse to the inlet edge
+    assert len([m for m in moves if m[2] == FEED_MODE_ROLLBACK_ASSIST]) == 2
     assert r.obj.get_status(0)['unload']['state'] == 'recipe_complete'
     assert r.obj.coordinator.buffer_owners['h0']['slot'] == 1

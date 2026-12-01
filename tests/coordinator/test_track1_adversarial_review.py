@@ -147,7 +147,7 @@ def test_session_change_during_slot_reread_cannot_issue_extruder_reverse(rig):
     assert state.get('changed'), state
     assert not out.ok
     assert len(p.retracts) == state['retracts'], p.retracts
-    assert not any(name == 'unload_prep' for name, _, _ in p.calls), p.calls
+    assert not any(name in ('tip_heat', 'tip_segment') for name, _, _ in p.calls), p.calls
 
 
 def test_confirm_cannot_turn_a_configured_unreadable_sensor_into_sensorless_evidence(rig):

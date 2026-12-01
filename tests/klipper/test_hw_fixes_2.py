@@ -177,8 +177,8 @@ def test_mount_hall_defaults_come_from_the_zr_ultra_target_not_the_config_model(
     resolved = resolve_target(cfg, adapter.target_defaults())
     assert resolved.mount_hall == "custom_hall" and resolved.mount_hall_band == (3450.0, 6000.0)
     assert resolved.macros == {"change_tool": "_CHANGE_TOOL", "park": "_OPENACE_ZRU_PARK",
-                               "unload_prep": "_OPENACE_ZRU_UNLOAD_PREP", "purge": "_OPENACE_ZRU_PURGE",
-                               "wipe": "WIPE_NOZZLE"}
+                               "purge": "_OPENACE_ZRU_PURGE", "wipe": "WIPE_NOZZLE", "home": "_OPENACE_ZRU_HOME",
+                               "home": "_OPENACE_ZRU_HOME"}
     assert resolved.dock_sensor(1) == "filament_switch_sensor docked1"
 
 
@@ -197,15 +197,16 @@ def test_the_defaults_are_entry_points_that_exist(make):
     module = make()["module"]
     assert dict(module.DEFAULT_MACROS) == {
         "change_tool": "_CHANGE_TOOL", "park": "_OPENACE_ZRU_PARK",
-        "unload_prep": "_OPENACE_ZRU_UNLOAD_PREP", "purge": "_OPENACE_ZRU_PURGE", "wipe": "WIPE_NOZZLE",
+        "purge": "_OPENACE_ZRU_PURGE", "wipe": "WIPE_NOZZLE", "home": "_OPENACE_ZRU_HOME",
         "feed_position": "_OPENACE_ZRU_FEED_POSITION"}       # optional: absent means no alternate positions
 
 
 def test_the_template_ships_every_macro_the_defaults_name():
     macros = template_macros()
     assert set(macros) >= {"_OPENACE_ZRU_PARK", "_OPENACE_ZRU_EXTRUDE", "_OPENACE_ZRU_PURGE",
-                           "_OPENACE_ZRU_UNLOAD_PREP", "_OPENACE_ZRU_UNLOAD_CLEAR",
-                           "_OPENACE_ZRU_FEED_POSITION"}
+                           "_OPENACE_ZRU_RETRACT", "_OPENACE_ZRU_HOME", "_OPENACE_ZRU_FEED_POSITION"}
+    # TIP-01: openACE shapes its own tips, and the pull-back after it is the coordinator's
+    assert "_OPENACE_ZRU_UNLOAD_PREP" not in macros and "_OPENACE_ZRU_UNLOAD_CLEAR" not in macros
     assert macros["_OPENACE_ZRU_FEED_POSITION"]["variable_positions"] == "2"
     assert macros["_OPENACE_ZRU_PURGE"]["variable_load_mm"] == "100"
 
@@ -259,7 +260,7 @@ def test_a_park_that_unlocks_the_tool_stops_the_change_before_unload_prep_and_fe
     failed = [e for e in events if e.kind == EventKind.ACTION_FAILED]
     assert len(failed) == 1 and failed[0].data["op"] == "park"
     assert "no longer mounted after park" in failed[0].data["reason"]
-    assert not any(c[0] == "unload_prep" for c in r.obj.printer_actions.calls)
+    assert not any(c[0] in ("tip_heat", "tip_segment") for c in r.obj.printer_actions.calls)
     assert feeds == []
     assert r.obj.store.loaded.get("h0").state == "loaded"   # nothing moved filament: the record is kept
 
@@ -391,17 +392,17 @@ def test_on_shutdown_nothing_is_dispatched_after_the_failure(make):
 
 
 def test_every_macro_the_adapter_calls_runs_inside_the_bracket(make):
-    """park, unload_prep, purge and wipe each get their own outer save, in invocation order."""
+    """park, purge, wipe and extrude each get their own outer save, in invocation order; tip shaping
+    has its one named state instead (TIP-01)."""
     r = make()
     adapter = r["adapter"]
     assert adapter.park("h0", "op:park").ok
-    assert adapter.unload_prep("h0", "PETG", "op:unload_prep").ok
     assert adapter.finish_load("h0", 12.0, "op:finish_load").ok
     assert adapter.extrude("h0", 4, "op:ext").ok
     saves = [line for line in gmove(r).log if line.startswith("SAVE_GCODE_STATE")]
-    assert saves == ["SAVE_GCODE_STATE NAME=_openace_outer"] * 5   # tip shaping only; no long clearing macro
+    assert saves == ["SAVE_GCODE_STATE NAME=_openace_outer"] * 4
     assert [e.data["op"] for e in kinds(r["events"], EventKind.ACTION_DONE)] == \
-        ["park", "unload_prep", "finish_load", "extrude"]
+        ["park", "finish_load", "extrude"]
 
 
 def test_a_failed_outer_save_is_a_refusal_before_the_macro_and_restores_nothing(make):
@@ -495,10 +496,9 @@ def test_preflight_load_uses_klippers_defaults_when_the_extruder_section_sets_no
 
 
 @pytest.mark.parametrize("macro", ["_OPENACE_ZRU_PARK", "_OPENACE_ZRU_EXTRUDE", "_OPENACE_ZRU_PURGE",
-                                   "_OPENACE_ZRU_UNLOAD_PREP", "_OPENACE_ZRU_UNLOAD_CLEAR", "WIPE_NOZZLE",
-                                   "_TIP_SHAPE_RETRACT"])
+                                   "WIPE_NOZZLE"])
 def test_preflight_load_names_each_missing_macro(make, macro):
-    """The configured park/purge/wipe/unload_prep names and the two literal helpers, each by name."""
+    """The configured park/purge/wipe names and the literal capture helper, each by name."""
     r = make()
     r["printer"].lookup_object("gcode").register_command(macro, None)
     problems = r["adapter"].preflight_load("h0", 210.0, 0.0)
@@ -644,39 +644,34 @@ def test_stopping_the_adapter_restores_a_sensor_it_quieted(make):
     assert sensor(r, 0).runout_helper.sensor_enabled is True
 
 
-# ================================================================== R-3b: unload prep clears the nip
+# ================================================================== TIP-01: the unload remainder per profile
 
 
-def test_an_empty_material_is_refused_and_emits_no_script(make):
+def _pla():
+    from openace.domain import tip_recipe as tr
+    return tr.profile_from_class(tr.load_recipe(), "pla")
+
+
+def _petg():
+    from openace.domain import tip_recipe as tr
+    return tr.profile_from_class(tr.load_recipe(), "petg")
+
+
+def test_the_remainder_is_load_mm_plus_capture_mm_plus_margin_minus_the_profile_net(make):
+    """PLA nets 110 (recipe v1), PETG 27: 100 + 23 + 10 - net. Nothing is sent."""
     r = make()
-    for material in ("", "   ", None):
-        result = r["adapter"].unload_prep("h0", material, "op:unload_prep")
-        assert not result.ok
-        assert result.reason == "set the filament identity (OPENACE_SET_FILAMENT) before unloading"
+    r["printer"].lookup_object("gcode").register_command("_OPENACE_TIP_CHECKPOINT", lambda g: None)
+    recipe, problems = r["adapter"].auto_unload_recipe("h0", _pla())
+    assert problems == [] and recipe == {"remainders": {"recipe:pla": 23}, "profile": "recipe:pla"}
+    recipe, problems = r["adapter"].auto_unload_recipe("h0", _petg())
+    assert problems == [] and recipe["remainders"] == {"recipe:petg": 106}
     assert gmove(r).log == [] and r["events"] == []
-    assert not r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_PREP").calls
-    assert not r["printer"].lookup_object("gcode_macro _TIP_SHAPE_MOVES").calls
-
-
-def test_the_remainder_is_load_mm_plus_capture_mm_plus_margin_minus_the_class_net(make):
-    """PLA nets 110 (WM+ 53d7bbe, recipe v1), PETG 27: 100 + 23 + 10 - net."""
-    r = make()
-    assert r["adapter"].unload_prep("h0", "PLA", "op:1").ok
-    assert r["adapter"].unload_prep("h0", "PETG", "op:2").ok
-    calls = r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_PREP").calls
-    assert calls == [{"MATERIAL": "PLA"}, {"MATERIAL": "PETG"}]
-    clear = r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_CLEAR").calls
-    assert clear == []  # coordinated retraction belongs to the coordinator
-    done = kinds(r["events"], EventKind.ACTION_DONE)
-    assert done[1].data == {"op": "unload_prep", "head": "h0", "class": "petg", "net": 27,
-                            "remainder": 106.0, "target": 210.0}
 
 
 @pytest.mark.parametrize("capture,load_mm,fragment", [
-    (0, 100, "set capture_mm for head h0 in [openace_head h0]"),
-    (None, 100, "set capture_mm for head h0"),
-    (2000, 100, "exceeds [extruder] max_extrude_only_distance 1000"),
-    (23, 20, "nothing to clear the nip with"),                        # 20 + 23 + 10 - 57 < 0
+    (0, 100, "its capture distance is not set"),
+    (None, 100, "its capture distance is not set"),
+    (23, 20, "leaves nothing to clear the nip with"),                  # 20 + 23 + 10 - 110 < 0
     (23, None, "purge macro _OPENACE_ZRU_PURGE declares no load_mm variable"),
     (23, 0, "declares load_mm=0; it must be a finite number of millimetres in 1..1000"),
     (23, 1001, "declares load_mm=1001"),
@@ -684,12 +679,32 @@ def test_the_remainder_is_load_mm_plus_capture_mm_plus_margin_minus_the_class_ne
 ])
 def test_invalid_unload_arithmetic_is_refused_before_any_script(make, capture, load_mm, fragment):
     r = make(capture_mm={"h0": capture} if capture is not None else {})
+    r["printer"].lookup_object("gcode").register_command("_OPENACE_TIP_CHECKPOINT", lambda g: None)
     r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_PURGE").variables = (
         {"load_mm": load_mm} if load_mm is not None else {})
-    result = r["adapter"].unload_prep("h0", "PLA", "op:unload_prep")
-    assert not result.ok and fragment in result.reason
+    _recipe, problems = r["adapter"].auto_unload_recipe("h0", _pla())
+    assert any(fragment in p for p in problems), problems
     assert gmove(r).log == [] and r["events"] == []
-    assert not r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_PREP").calls
+
+
+def test_a_remainder_beyond_the_extruders_limit_is_refused(make):
+    r = make(capture_mm={"h0": 2000})
+    r["printer"].lookup_object("gcode").register_command("_OPENACE_TIP_CHECKPOINT", lambda g: None)
+    _recipe, problems = r["adapter"].auto_unload_recipe("h0", _pla())
+    assert any("exceeds [extruder] max_extrude_only_distance 1000" in p for p in problems), problems
+
+
+def test_the_unload_needs_the_checkpoint_and_the_retract_helper_but_no_vendor_macro(make):
+    r = make()
+    gcode = r["printer"].lookup_object("gcode")
+    _recipe, problems = r["adapter"].auto_unload_recipe("h0", _pla())
+    assert problems == ["_OPENACE_TIP_CHECKPOINT is not registered: openACE's tip shaping needs it"]
+    gcode.register_command("_OPENACE_TIP_CHECKPOINT", lambda g: None)
+    gcode.register_command("_TIP_SHAPE_RETRACT", None)
+    assert r["adapter"].auto_unload_recipe("h0", _pla())[1] == []
+    gcode.register_command("_OPENACE_ZRU_RETRACT", None)
+    assert any("_OPENACE_ZRU_RETRACT is not registered" in p
+               for p in r["adapter"].auto_unload_recipe("h0", _pla())[1])
 
 
 def install_purge_override(r, name="MY_PURGE", variables=None):
@@ -711,11 +726,9 @@ def test_the_configured_purge_macros_load_mm_drives_preflight_and_the_unload_rem
     assert len(problems) == 1 and problems[0].startswith("a load on head h0 needs 1046.2 mm")
     assert "load_mm 150" in problems[0]
     assert r["adapter"].preflight_load("h0", 210.0, 1900.0) == []          # 963.0 fits
-    assert r["adapter"].unload_prep("h0", "PLA", "op:unload_prep").ok
-    prep = r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_PREP").calls
-    assert prep == [{"MATERIAL": "PLA"}]
-    assert not r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_CLEAR").calls
-    assert kinds(r["events"], EventKind.ACTION_DONE)[-1].data["remainder"] == 73
+    r["printer"].lookup_object("gcode").register_command("_OPENACE_TIP_CHECKPOINT", lambda g: None)
+    recipe, problems = r["adapter"].auto_unload_recipe("h0", _pla())
+    assert problems == [] and recipe["remainders"]["recipe:pla"] == 150 + 23 + 10 - 110
     assert r["adapter"].finish_load("h0", 5.0, "op:finish_load").ok
     assert r["printer"].lookup_object("gcode_macro MY_PURGE").calls == [{"PURGE": "5.0"}]
 
@@ -726,8 +739,8 @@ def test_a_purge_override_without_load_mm_is_refused_by_name_before_any_script(m
     problems = r["adapter"].preflight_load("h0", 210.0, 0.0)
     assert problems == ["purge macro MY_PURGE declares no load_mm variable; openACE needs the nip-to-nozzle "
                         "distance it pushes"]
-    result = r["adapter"].unload_prep("h0", "PLA", "op:unload_prep")
-    assert not result.ok and result.reason == problems[0]
+    _recipe, unload_problems = r["adapter"].auto_unload_recipe("h0", _pla())
+    assert any(problems[0] in p for p in unload_problems)
     assert gmove(r).log == [] and r["events"] == []
 
 
@@ -738,38 +751,11 @@ def test_the_default_purge_macro_being_absent_does_not_matter_once_an_override_i
     gcode.register_command("_OPENACE_ZRU_PURGE", None)
     del r["printer"].objects["gcode_macro _OPENACE_ZRU_PURGE"]
     assert r["adapter"].preflight_load("h0", 210.0, 0.0) == []
-    assert r["adapter"].unload_prep("h0", "PETG", "op:unload_prep").ok
-    prep = r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_PREP").calls
-    assert prep == [{"MATERIAL": "PETG"}]
-    assert not r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_CLEAR").calls
-    assert kinds(r["events"], EventKind.ACTION_DONE)[-1].data["remainder"] == 126
+    gcode.register_command("_OPENACE_TIP_CHECKPOINT", lambda g: None)
+    assert r["adapter"].auto_unload_recipe("h0", _petg())[0]["remainders"]["recipe:petg"] == 120 + 23 + 10 - 27
     r["adapter"].macros["purge"] = "_OPENACE_ZRU_PURGE"                    # back to the missing default
     problems = r["adapter"].preflight_load("h0", 210.0, 0.0)
     assert any(p.startswith("purge macro _OPENACE_ZRU_PURGE is not a registered gcode_macro") for p in problems)
-
-
-def test_cold_or_missing_tip_macro_refuses_but_old_clear_macro_is_unneeded(make):
-    r = make(hot=False)
-    result = r["adapter"].unload_prep("h0", "PLA", "op:unload_prep")
-    assert not result.ok and "below min_extrude_temp 175" in result.reason
-    r = make()
-    r["printer"].lookup_object("gcode").register_command("_OPENACE_ZRU_UNLOAD_CLEAR", None)
-    result = r["adapter"].unload_prep("h0", "PLA", "op:unload_prep")
-    assert result.ok
-    assert kinds(r["events"], EventKind.ACTION_DONE)
-    r = make()
-    r["printer"].lookup_object("gcode").register_command("_TIP_SHAPE_RETRACT", None)
-    result = r["adapter"].unload_prep("h0", "PLA", "op:unload_prep")
-    assert not result.ok and result.reason.startswith("_TIP_SHAPE_RETRACT is not registered")
-    assert gmove(r).log == []
-
-
-def test_direct_vendor_unload_macro_receives_material_and_returns_recipe(make):
-    r = make()
-    r["printer"].lookup_object("gcode").register_command("_OPENACE_ZRU_UNLOAD_CLEAR", None)
-    r["adapter"].macros["unload_prep"] = "_TIP_SHAPE_RETRACT"
-    assert r["adapter"].unload_prep("h0", "ABS", "op:unload_prep").ok
-    assert r["printer"].lookup_object("gcode_macro _TIP_SHAPE_RETRACT").calls == [{"MATERIAL": "ABS"}]
 
 
 # ================================================================== the template (names + contract)
@@ -791,16 +777,17 @@ def test_purge_macro_declares_load_mm_as_a_documented_variable():
     assert template_macros()["_OPENACE_ZRU_PURGE"]["variable_load_mm"] == "100"
     with open(TEMPLATE) as f:
         text = f.read()
-    section = text[text.index("[gcode_macro _OPENACE_ZRU_PURGE]"):text.index("[gcode_macro _OPENACE_ZRU_UNLOAD_PREP]")]
+    start = text.index("[gcode_macro _OPENACE_ZRU_PURGE]")
+    end = text.find("\n[", start + 1)
+    section = text[start:end if end != -1 else len(text)]
     assert "NOT a measurement" in section and "LOAD_FILAMENT" in section and "COMMANDED" in section
 
 
 def test_the_template_names_match_what_the_adapter_calls(make):
     module = make()["module"]
     assert set(module.OPENACE_MACROS) <= set(template_macros())
-    assert {module.MACRO_PARK, module.MACRO_PURGE, module.MACRO_UNLOAD_PREP} == \
-        {module.DEFAULT_MACROS[a] for a in ("park", "purge", "unload_prep")}
-    assert module.NET_RETRACT_MM == {"pla": 110, "abs": 57, "soft": 57, "petg": 27}
+    assert {module.MACRO_PARK, module.MACRO_PURGE} == {module.DEFAULT_MACROS[a] for a in ("park", "purge")}
+    assert not hasattr(module, "NET_RETRACT_MM") and not hasattr(module, "VENDOR_TIP_SHAPE")
     assert math.isclose(module.MM3_PER_MM, 2.405)
 
 
@@ -857,72 +844,6 @@ def test_a_selection_through_the_whole_extra_captures_in_qualified_steps(rig):
     assert sensor.get_status(0.0)["enabled"] is True
 
 
-# Full vendor MATERIAL path (operator-requested unload policy, 2026-09-18).
-@pytest.mark.parametrize("outcome", ["ok", "error", "abort", "shutdown"])
-def test_unload_vendor_wait_uses_physical_head_and_restores_handlers(make, outcome):
-    r = make()
-    gcode = r["printer"].lookup_object("gcode")
-    previous = {name: gcode._handlers.get(name) for name in ("M104", "M109")}
-    vendor = r["printer"].lookup_object("gcode_macro _TIP_SHAPE_RETRACT")
-    heaters = r["printer"].lookup_object("heaters")
-    after_wait = []
-    aborted = [False]
-    r["adapter"].abort_check = lambda: aborted[0]
-    def body(gcmd):
-        # T7 deliberately cannot name this physical head; never reinterpret it via either map.
-        gcode.run("M109 S250 T7")
-        after_wait.append(True)
-        if outcome == "error":
-            raise FakeCommandError("vendor failure")
-        vendor.variables["result"] = "pla"  # the pinned MATERIAL classifier
-    vendor.on_call = body
-    if outcome == "abort":
-        heaters.on_tick = lambda unused: aborted.__setitem__(0, True)
-    elif outcome == "shutdown":
-        heaters.on_tick = lambda unused: r["printer"].invoke_shutdown("heater failure")
-    if outcome in ("error", "shutdown"):
-        with pytest.raises(FakeCommandError):
-            r["adapter"].unload_prep("h0", "PLA", "op:unload")
-    else:
-        assert r["adapter"].unload_prep("h0", "PLA", "op:unload").ok
-    assert heaters.calls[-1] == ("extruder", 250., True)
-    assert heaters.waits
-    assert {name: gcode._handlers.get(name) for name in previous} == previous
-    clear = r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_CLEAR")
-    if outcome == "ok":
-        assert clear.calls == []
-        done = kinds(r["events"], EventKind.ACTION_DONE)[-1].data
-        assert done["class"] == "pla" and done["remainder"] == 23 and done["target"] == 250
-        assert kinds(r["events"], EventKind.ACTION_DONE)
-    else:
-        assert clear.calls == []
-        assert kinds(r["events"], EventKind.ACTION_FAILED)
-        if outcome in ("abort", "shutdown"):
-            assert after_wait == []
-
-
-@pytest.mark.parametrize("result", [None, "unknown", 27])
-def test_unload_never_uses_stale_or_unsupported_vendor_result(make, result):
-    r = make()
-    vendor = r["printer"].lookup_object("gcode_macro _TIP_SHAPE_RETRACT")
-    vendor.variables["result"] = "petg"
-    def body(gcmd):
-        if result is not None:
-            vendor.variables["result"] = result
-    vendor.on_call = body
-    assert r["adapter"].unload_prep("h0", "PLA", "op:unload").ok
-    assert not r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_CLEAR").calls
-    assert "no supported fresh class" in failed_reasons(r)[0]
-
-
-@pytest.mark.parametrize("material", ["PLA;M112", 'PLA"', "PLA'", "PLA\\x", "PLA#x", "PLA\nABS"])
-def test_unload_rejects_material_the_vendor_cannot_quote_before_submission(make, material):
-    r = make()
-    result = r["adapter"].unload_prep("h0", material, "op:unload")
-    assert not result.ok and "quote safely" in result.reason
-    assert not r["printer"].lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_PREP").calls
-
-
 def test_the_zr_ultra_refuses_a_declared_index_its_heater_primitive_would_route_elsewhere(rig, monkeypatch):
     """Batch C (Codex): upstream M104 T=<n> heats extruder<n> by NAME, so on this target a declared
     extruder_index must agree with the extruder name, and custom extruder names are refused."""
@@ -938,3 +859,10 @@ def test_the_zr_ultra_refuses_a_declared_index_its_heater_primitive_would_route_
     monkeypatch.setattr(full, "CFG", agreeing)
     r = rig()
     assert [r.obj.store.topology.heads[h].extruder_index for h in ("h0", "h1")] == [0, 1]
+
+
+def test_an_unload_refusal_names_the_head_by_its_label(make):
+    r = make(capture_mm={"h0": 0, "h1": 23})
+    r["printer"].lookup_object("gcode").register_command("_OPENACE_TIP_CHECKPOINT", lambda g: None)
+    _recipe, problems = r["adapter"].auto_unload_recipe("h0", _pla())
+    assert problems == ["set up Head 1 before unloading: its capture distance is not set"]

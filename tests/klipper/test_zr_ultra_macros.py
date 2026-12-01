@@ -46,6 +46,7 @@ def refuses(h, line, fragment):
     assert fragment in str(excinfo.value), str(excinfo.value)
     assert h.moves == [], "a refusal emitted motion: %s" % h.moves
     assert h.lines == [line]                       # nothing after the call line was dispatched
+    return str(excinfo.value)
 
 
 # ================================================================== _OPENACE_ZRU_EXTRUDE
@@ -156,32 +157,15 @@ def test_purge_refuses_a_cold_hotend_and_a_missing_purge(harness):
 # ================================================================== _OPENACE_ZRU_PARK
 
 
-def test_park_refuses_to_home_without_wondermaker_plus(harness):
+@pytest.mark.parametrize("wmp", [False, True])
+def test_park_never_homes_and_refuses_while_unhomed(harness, wmp):
+    """Owner, 2026-12-01: the printer target homes (through the printer's own homing) before it parks;
+    the park macro itself never homes, with or without Wondermaker+, and never moves unhomed."""
     harness.printer["toolhead"]["homed_axes"] = "x"
+    if wmp:
+        harness.printer["wmp_recovery"] = {"z_reference_valid": False, "homing": False}
     refuses(harness, "_OPENACE_ZRU_PARK", "x and y are not homed")
-    assert not any(line.startswith("G28") for line in harness.lines)
-
-
-def test_park_homes_the_wondermaker_way_with_the_mounted_head(harness):
-    """Operator, 2026-09-27: homing works with any head. With Wondermaker+ installed, an unhomed park
-    sets real Z at the bottom (only if its reference is not valid) and homes Y then X -- never a plain
-    G28, whose Z_HOMING picks up the probe tool and swaps heads."""
-    harness.printer["toolhead"]["homed_axes"] = ""
-    harness.printer["wmp_recovery"] = {"z_reference_valid": False, "homing": False}
-    harness.lines.clear()
-    harness.run("_OPENACE_ZRU_PARK")
-    homing = [l for l in harness.lines if l.startswith(("_WMP_HOME_Z_BOTTOM", "G28"))]
-    assert homing == ["_WMP_HOME_Z_BOTTOM", "G28 Y", "G28 X"]
-    assert "G28" not in harness.lines                      # no bare G28 (it would change heads)
-
-
-def test_park_skips_what_is_already_homed(harness):
-    harness.printer["toolhead"]["homed_axes"] = "x"
-    harness.printer["wmp_recovery"] = {"z_reference_valid": True, "homing": False}
-    harness.lines.clear()
-    harness.run("_OPENACE_ZRU_PARK")
-    homing = [l for l in harness.lines if l.startswith(("_WMP_HOME_Z_BOTTOM", "G28"))]
-    assert homing == ["G28 Y"]
+    assert not any(line.startswith(("G28", "_WMP")) for line in harness.lines)
 
 
 def test_park_needs_only_x_and_y_homed(harness):
@@ -221,11 +205,14 @@ def vendor_net(cls):
 
 
 @pytest.mark.parametrize("cls", ["pla", "abs", "soft", "petg"])
-def test_the_adapter_net_table_equals_the_sum_of_the_vendors_rendered_e_moves(cls):
-    """The evidence is the rendered vendor body, not its comments: PETG's says -67 and moves -27."""
-    module = load_extra("openace_printer_zr_ultra")
-    net, _ = vendor_net(cls)
-    assert module.NET_RETRACT_MM[cls] == net, (cls, net)
+def test_the_shared_recipe_moves_equal_the_vendors_rendered_e_moves(cls):
+    """TIP-01: openACE runs its own tip shaping from the shared recipe; the captured vendor body is the
+    other implementation of the same recipe. Same moves, same feed rates, same order, same net."""
+    from openace.domain import tip_recipe as tr
+    net, h = vendor_net(cls)
+    profile = tr.profile_from_class(tr.load_recipe(), cls)
+    assert [(m["E"], m["F"]) for m in h.moves] == [(m.e, m.f) for m in tr.moves_of(profile)]
+    assert tr.totals(profile).net_retract_mm == net
 
 
 def test_the_vendor_petg_branch_cycles_its_cooling_speed_list_and_stamps():
@@ -244,74 +231,24 @@ def test_the_vendor_default_branch_is_pla_and_an_unknown_class_falls_into_it():
     assert vendor_net("PETG")[0] == 27                           # `|lower`
 
 
-# ================================================================== _OPENACE_ZRU_UNLOAD_PREP
+# ================================================================== class and temperature: openACE vs vendor
 
 
-def test_consecutive_material_unloads_use_fresh_vendor_class_and_restore_state(harness):
-    before = caller_state(harness)
-    for material, cls, net in [("PLA", "pla", 110), ("PETG", "petg", 27)]:
-        harness.moves.clear()
-        harness.run("_OPENACE_ZRU_UNLOAD_PREP MATERIAL=" + material)
-        assert harness.macros["_TIP_SHAPE_RETRACT"]["variables"]["result"] == cls
-        assert -sum(harness.e_moves()) == net
-        assert harness.state() == before
-        harness.run("_OPENACE_ZRU_UNLOAD_CLEAR CLASS=%s REMAINDER=%s" % (cls, 133-net))
-        assert -sum(harness.e_moves()) == 133
-        assert harness.state() == before
-        assert all(m["extrude_factor"] == 1 and not m["absolute_extrude"] for m in harness.moves)
-
-
-@pytest.mark.parametrize("material,cls,temp", [
-    ("PLA", "pla", 250), ("PLA+", "pla", 250), ("PETG", "petg", 235),
-    ("PET", "petg", 235), ("PET-CF", "pla", 250), ("PCTG", "petg", 250),
-    ("ABS", "abs", 280), ("ASA", "abs", 280), ("HIPS", "abs", 280),
-    ("WOOD", "abs", 250), ("TPU", "soft", 250), ("TPE", "soft", 250),
-    ("PC", "pla", 300), ("PA", "pla", 280),
-])
-def test_full_vendor_body_chooses_class_and_wait_temperature(harness, material, cls, temp):
-    harness.run("_OPENACE_ZRU_UNLOAD_PREP MATERIAL=" + material)
-    assert harness.macros["_TIP_SHAPE_RETRACT"]["variables"]["result"] == cls
+@pytest.mark.parametrize("material", ["PLA", "PLA+", "PETG", "PET", "PET-CF", "PCTG", "ABS", "ASA", "HIPS",
+                                      "WOOD", "TPU", "TPE", "PC", "PA"])
+def test_openace_chooses_the_vendors_class_and_unload_temperature(harness, material):
+    """The recipe's selection and temperature rules (sections 3 and 4), as openACE applies them, agree
+    with the captured vendor body for every material it names."""
+    from openace.domain import tip_recipe as tr
+    from openace.model.tip_profiles import TipProfileBook, unload_temperature
+    harness.run('_TIP_SHAPE_RETRACT MATERIAL="%s"' % material)
+    cls = harness.macros["_TIP_SHAPE_RETRACT"]["variables"]["result"]
     waits = [line for line in harness.lines if line.startswith("M109 ")]
-    assert waits == ["M109 S%s T0" % temp]
-    assert harness.lines.index(waits[0]) < harness.lines.index("_TIP_SHAPE_MOVES CLASS=" + cls)
-
-
-def test_operator_temperature_table_is_used_and_clamped_to_vendor_maximum(harness):
-    harness.macros["_TIP_SHAPE_RETRACT"]["variables"]["unload_temps"]["PLA"] = 270
-    harness.printer["configfile"]["settings"]["extruder"]["max_temp"] = 260
-    harness.run("_OPENACE_ZRU_UNLOAD_PREP MATERIAL=PLA")
-    assert "M109 S255 T0" in harness.lines
-
-
-@pytest.mark.parametrize("line,fragment", [
-    ("_OPENACE_ZRU_UNLOAD_PREP", "MATERIAL"),
-    ("_OPENACE_ZRU_UNLOAD_CLEAR CLASS=weird REMAINDER=76", "CLASS=weird"),
-    ("_OPENACE_ZRU_UNLOAD_CLEAR CLASS=pla REMAINDER=-5", "REMAINDER"),
-    ("_OPENACE_ZRU_UNLOAD_CLEAR CLASS=pla REMAINDER=nan", "REMAINDER"),
-    ("_OPENACE_ZRU_UNLOAD_CLEAR CLASS=pla REMAINDER=1001", "REMAINDER"),
-])
-def test_unload_macros_refuse_bad_inputs_before_motion(harness, line, fragment):
-    refuses(harness, line, fragment)
-
-
-def test_unload_prep_refuses_a_cold_hotend(harness):
-    harness.printer["extruder"]["temperature"] = 150
-    refuses(harness, "_OPENACE_ZRU_UNLOAD_PREP MATERIAL=PLA", "min_extrude_temp")
-
-
-def test_vendor_heater_error_cannot_reach_tip_motion(harness):
-    def fail(args):
-        raise MacroError("heater failed")
-    harness._cmd_M109 = fail
-    with pytest.raises(MacroError, match="heater failed"):
-        harness.run("_OPENACE_ZRU_UNLOAD_PREP MATERIAL=PLA")
-    assert not harness.moves
-
-
-
-
-
-
+    book = TipProfileBook(tr.load_recipe())
+    profile = book.select("ace0:0", "h0", material, 0).profile
+    assert profile.name == "recipe:" + cls
+    max_temp = float(harness.printer["configfile"]["settings"]["extruder"].get("max_temp", 300))
+    assert waits == ["M109 S%g T0" % unload_temperature(book.recipe, profile, material, max_temp)]
 
 
 # Verbatim section from 3a00d12:config/openace-zr_ultra.cfg. No git/network needed by tests.
@@ -381,18 +318,9 @@ def test_every_shipped_and_captured_macro_compiles_after_config_preprocessing(ha
         harness.env.from_string(macro["gcode"])
 
 
-@pytest.mark.parametrize("material", ["PLA#silk", "PLA;silk"])
-def test_escaped_delimiters_still_reject_material_after_config_read(harness, material):
-    # Supply decoded params directly: test the template check, independently of G-code parsing.
-    with pytest.raises(MacroError, match="cannot be quoted safely"):
-        harness._run_macro("_OPENACE_ZRU_UNLOAD_PREP", {"MATERIAL": material}, "")
-    assert harness.moves == []
-
-
 def test_park_never_homes_inside_a_print(harness):
-    """Codex, 2026-09-27: WM+ bottom-Z shuts down when refused mid-print, and an XY home would move the
-    print's reference. Refuse with a normal error instead."""
+    """Codex, 2026-09-27: an XY home would move the print's reference. The macro never homes; the
+    target refuses to home inside a print (tests/klipper/test_tip_independence.py)."""
     harness.printer["toolhead"]["homed_axes"] = ""
-    harness.printer["wmp_recovery"] = {"z_reference_valid": True, "homing": False}
     harness.printer["print_stats"] = {"state": "printing"}
-    refuses(harness, "_OPENACE_ZRU_PARK", "not homed during a print")
+    refuses(harness, "_OPENACE_ZRU_PARK", "x and y are not homed")

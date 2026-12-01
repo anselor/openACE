@@ -75,8 +75,8 @@ class OpenACEConfig:
     # No printer's names are defaults of the general model.
     change_tool_macro: Optional[str] = None
     park_macro: Optional[str] = None
-    unload_prep_macro: Optional[str] = None
     purge_macro: Optional[str] = None
+    home_macro: Optional[str] = None
     wipe_macro: Optional[str] = None
     # Mount evidence: the object whose `Raw` says a tool is gripped and the
     # inclusive band accepted. None = unset, the target's default applies.
@@ -239,8 +239,8 @@ def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: 
         shutdown_stop_deadline=float(main.get("shutdown_stop_deadline", 1.0)),
         change_tool_macro=_optional_name("openace", "change_tool_macro", main.get("change_tool_macro")),
         park_macro=_optional_name("openace", "park_macro", main.get("park_macro")),
-        unload_prep_macro=_optional_name("openace", "unload_prep_macro", main.get("unload_prep_macro")),
         purge_macro=_optional_name("openace", "purge_macro", main.get("purge_macro")),
+        home_macro=_optional_name("openace", "home_macro", main.get("home_macro")),
         wipe_macro=_optional_name("openace", "wipe_macro", main.get("wipe_macro")),
         mount_hall=_optional_name("openace", "mount_hall", main.get("mount_hall")),
         mount_hall_band=(None if main.get("mount_hall_band") is None

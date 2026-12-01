@@ -45,7 +45,7 @@ the frozen job, live device state) is read here, and can be subscribed to with `
 | `api_version`, `software_version` | int, str | Contract version (bump = shape change) and openACE version. |
 | `config_revision`, `state_revision` | int | Bumped on every persisted configuration edit / every runtime state change; poll or subscribe on these. |
 | `units` | list of `{id, name, label, generation, binding, slots}` | Every configured ACE: `id` (e.g. `ace0`), display `name` (OPENACE_RENAME_UNIT), `label` (its display letter, e.g. `A`; see "Unit letters and slot labels"), `generation` (`ace` / `ace2`), `binding` (`usb_serial:...` or `usb_path:...`), `slots` (count). |
-| `heads` | list of `{id, extruder, extruder_index, feed, toolhead_sensor, hand_loaded, sensor, contents}` | Every head. `feed` is `unit` when some tool routes an ACE slot to the head and `direct` otherwise; it follows the tool map and changes without a restart. `extruder_index` is the physical index a T command names. `sensor` is the head's presence sensor read now (`true` filament, `false` none, `null` no presence sensor or unreadable). `contents` is one word for a screen: `ace` or `hand_loaded` (recorded load), `empty` (recorded), `present_unknown_source` (no record, but the sensor sees filament), `empty_unrecorded` (no record, sensor sees none), or `unknown`. A few seconds after start, openACE records any head with no record and a clear sensor as empty; a head whose sensor sees filament stays unrecorded, since a sensor shows that filament is there but not which spool it came from. A head left unknown on purpose (an interrupted change, or `OPENACE_RECOVER FORGET=1`) is never settled this way; only `OPENACE_RECOVER` resolves it. State saved before 2026-09-24 recorded every head, so any head saved as unknown then is treated as unknown on purpose until `OPENACE_RECOVER HEAD=<h>` resolves it. |
+| `heads` | list of `{id, extruder, extruder_index, feed, toolhead_sensor, hand_loaded, sensor, contents, tip_profile}` | Every head. `tip_profile` is the tip profile chosen for this hand-fed head (`OPENACE_TIP_SELECT HEAD=`), or null. `feed` is `unit` when some tool routes an ACE slot to the head and `direct` otherwise; it follows the tool map and changes without a restart. `extruder_index` is the physical index a T command names. `sensor` is the head's presence sensor read now (`true` filament, `false` none, `null` no presence sensor or unreadable). `contents` is one word for a screen: `ace` or `hand_loaded` (recorded load), `empty` (recorded), `present_unknown_source` (no record, but the sensor sees filament), `empty_unrecorded` (no record, sensor sees none), or `unknown`. A few seconds after start, openACE records any head with no record and a clear sensor as empty; a head whose sensor sees filament stays unrecorded, since a sensor shows that filament is there but not which spool it came from. A head left unknown on purpose (an interrupted change, or `OPENACE_RECOVER FORGET=1`) is never settled this way; only `OPENACE_RECOVER` resolves it. State saved before 2026-09-24 recorded every head, so any head saved as unknown then is treated as unknown on purpose until `OPENACE_RECOVER HEAD=<h>` resolves it. |
 | `destinations` | list of `{head, unit, slot}` | Every distinct source + head some tool uses; `unit`/`slot` are null for a hand-fed head. Derived from the tools, not configured separately: this is the set of routes. |
 | `unrouted_slots` | list of `{unit, slot, present, name, material}` | Every ACE slot no tool uses. Since a tool IS the route, openACE does not know which head such a slot reaches, so it is listed here as inventory outside routing rather than disappearing. `present` is what the unit reports (null when disconnected). A configuration screen can offer these for assignment. |
 | `blocked_tools` | map tool → reason | ACE tools that can't be selected right now because their head holds filament that was loaded by hand. openACE can't take hand-loaded filament out, so the head is out of swaps until someone pulls the filament out and runs `OPENACE_RECOVER HEAD=<h>`, which marks the head empty once its sensor agrees (a head with no sensor: `OPENACE_RECOVER HEAD=<h> EMPTY=1`). Uses the running job's map during a print. |
@@ -58,6 +58,7 @@ the frozen job, live device state) is read here, and can be subscribed to with `
 | `operation` | str or null | A change / unload in progress, else null. |
 | `devices` | `{units: {<id>: {status, connected, port_present, firmware, slots: [...]}}}` | Live unit state; each slot: `index`, `present` (true/false/null), `motion`, `filament` word, identity when the ACE reports one. |
 | `alerts` | list of `{severity, kind, unit, slot, head, message}` | Top-severity operator alerts; empty when there are none. `kind` `assist_stop_unconfirmed` (`severity` `critical`): a feed-assist stop on `unit`:`slot` stayed unconfirmed while the print is paused or no print runs. An ACE 2 assist feeds without bound when nothing pulls, and openACE cannot stop it: power the unit off or unplug it, then run `OPENACE_RECOVER`. Shown on the console once when it appears; it clears by itself once a confirmed stop resolves it. A screen should show it prominently. |
+| `tip_shaping` | `{recipe_version, profiles_revision, available, unavailable_reason, profiles, material_map, last}` | openACE's own tip shaping (see "Tip shaping" below). `profiles`: every profile without its moves: `{name, label, builtin, net_retract_mm, forward_mm, reverse_mm, unload_temp_c, fan, duration_s, in_use_by: [{kind, id, label}]}` (`kind` `material` / `slot` / `head`; `label` is what a person reads: `PLA`, `A2`, `Head 3`; `fan` is null until a fan setting is allowed). `material_map`: material key → profile, the recipe's defaults with the user's entries over them. `profiles_revision` changes on every profile or choice change; re-read the moves with `OPENACE_TIP_PROFILE_GET` then. `last`: the last tip shape, `{head, head_label, profile, net_mm, target_c, result, reason}` (`result` `running`, `done`, `stopped` or `failed`), or null. `available` false (with the reason) when the recipe could not be loaded: every unload is refused then. |
 | `inventory_publication`, `persistence`, `heater_routing`, `last_error`, `declined_commands` | str / dict | Health: whether `lane_data` is current, whether the state file is writable, whether M104/M109 routing is verified, the last error, and interop commands another add-on owns. |
 
 Not part of the contract (may change): `capabilities`, `layout`, `ownership_*`, `vendor_handlers`,
@@ -134,6 +135,36 @@ always an id. Its answer says which letter the unit got ("ACE B registered (ace1
 The editing commands in this table also accept `EXPECT_SESSION=` and `EXPECT_REVISION=`, which a
 screen sends so that an edit prepared against old data is refused. A console can leave them out.
 
+## Tip shaping
+
+Before an ACE unload openACE shapes the filament's tip itself, from the shared recipe
+(`docs/reference/tip-shaping-recipe.md`, version v1): it heats or cools the head to the unload
+temperature, runs the recipe's moves, and switches the ACE's rollback assist on at the recipe's barrier
+before the final pulls (a profile of your own without such a barrier: before its first pull). The screen's own tip-shaping macro is never called. A stop pressed during the tip shape
+takes effect after the move that is running (up to about 12 s on the slow PLA pull).
+
+Which shape an unload uses, first match wins: the slot's own choice (or a hand-fed head's), the material
+map (a user entry over the recipe's), the recipe's rules by material name, and PLA. With no material
+known, the head's target temperature decides, as the recipe says. The built-in shapes are
+`recipe:pla`, `recipe:abs`, `recipe:soft` and `recipe:petg`. Profiles and choices are saved in openACE's
+state; there is nothing to configure in a file.
+
+| Command | Purpose | Slicer |
+|---|---|---|
+| `OPENACE_TIP_PROFILE_SET NAME=<name> [FROM=<profile>] [MOVES="E@F,E@F,\|,E@F,..."] [TEMP=<C>]` | Create or change a tip profile. `MOVES` lists the extruder moves in mm and mm/min (positive feeds, negative pulls back); `\|` is a barrier; `E@F:S` adds a pause of S seconds. `FROM` copies another profile first. `TEMP` is the unload temperature (else the recipe's). Checked against every head's extrude-only distance and speed and its unload geometry; a head that cannot be checked yet is named in the reply. Names: 1 to 24 lower-case letters, digits, `-` and `_`. Refused while that profile is running, or during a print's filament change on a head that uses it. | no |
+| `OPENACE_TIP_PROFILE_DELETE NAME=<name>` | Delete a profile. Refused while it is chosen anywhere; the reply says where. | no |
+| `OPENACE_TIP_PROFILE_GET [NAME=<name>]` | One JSON line: one profile with its moves, or every profile, the material map and the slot and head choices. | no |
+| `OPENACE_TIP_SELECT MATERIAL=<material> \| SLOT=<A1> \| HEAD=<head> PROFILE=<name>\|DEFAULT` | Choose a profile for a material (its first word, upper case), an ACE slot, or a hand-fed head (`HEAD=3`, `HEAD=h2`). `DEFAULT` removes the choice. | no |
+
+A park on a printer whose X or Y is not homed first homes them through the printer's own homing
+(`home_macro`, a printer-target setting; on the ZR-Ultra `_OPENACE_ZRU_HOME`, which runs the stock
+`G28 X Y` once, with Wondermaker+'s Z reference first when it is installed and not valid). Never
+during a print: there the park fails and the print pauses.
+
+The `unload_prep_macro` setting and the `_OPENACE_ZRU_UNLOAD_PREP` macro are gone: tip shaping calls no
+macro. `_OPENACE_ZRU_UNLOAD_CLEAR` is gone too: the pull-back after the tip shape is openACE's own
+(through `_OPENACE_ZRU_RETRACT`).
+
 ## Job map maintenance
 
 | Command | Purpose | Slicer |
@@ -148,7 +179,8 @@ These are for a printer target's own macros, not for an operator.
 | Command | Purpose | Slicer |
 |---|---|---|
 | `OPENACE_CHECKPOINT` | Act now on a filament fault that arrived while a vendor macro was waiting on something openACE does not own (a temperature wait, for example). A target puts it immediately before a physical step. Does nothing when no fault is latched. | no |
-| `_OPENACE_ROLLBACK_ASSIST_ON`, `_OPENACE_ROLLBACK_ASSIST_OFF` | Called by the tip-shape macro: switch the ACE to assisted unload before the fast pulls, and end it after the last pull. | no |
+| `_OPENACE_ROLLBACK_ASSIST_ON`, `_OPENACE_ROLLBACK_ASSIST_OFF` | Inert since openACE shapes its own tips: they reply "openACE shapes its own tips; ignored" and do nothing, so an older screen tip-shaping macro that still calls them neither fails nor arms anything. Kept for at least one release; their removal will be announced. | no |
+| `_OPENACE_TIP_CHECKPOINT` | Sent by openACE between the moves of its own tip shaping: ends the tip shape there when a stop is pending. Not for macros. | no |
 | `_OPENACE_VENDOR_T<n>`, `_OPENACE_VENDOR_<macro>` (for example `_OPENACE_VENDOR_LOAD_FILAMENT`) | The vendor handlers openACE preserved when it took over `T<n>` and the vendor filament macros. openACE calls them itself (on a hand-fed head the vendor macro runs unchanged). They exist only for the commands the printer actually had. | no |
 
 ## What a slicer has to know, in one line

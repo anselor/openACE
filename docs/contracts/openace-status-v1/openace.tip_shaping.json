@@ -1,0 +1,178 @@
+{
+  "available": true,
+  "last": {
+    "head": "h0",
+    "head_label": "Head 1",
+    "net_mm": 110,
+    "profile": "recipe:pla",
+    "reason": "",
+    "result": "done",
+    "target_c": 250.0
+  },
+  "material_map": {
+    "ABS": "recipe:abs",
+    "ASA": "recipe:abs",
+    "HIPS": "recipe:abs",
+    "MARBLE": "recipe:pla",
+    "PA": "recipe:pla",
+    "PC": "recipe:pla",
+    "PCTG": "recipe:petg",
+    "PET": "recipe:petg",
+    "PETG": "recipe:petg",
+    "PLA": "recipe:pla",
+    "PVA": "recipe:pla",
+    "TPE": "recipe:soft",
+    "TPU": "recipe:soft",
+    "WOOD": "recipe:abs"
+  },
+  "profiles": [
+    {
+      "builtin": true,
+      "duration_s": 23.4,
+      "fan": null,
+      "forward_mm": 70,
+      "in_use_by": [
+        {
+          "id": "ABS",
+          "kind": "material",
+          "label": "ABS"
+        },
+        {
+          "id": "ASA",
+          "kind": "material",
+          "label": "ASA"
+        },
+        {
+          "id": "HIPS",
+          "kind": "material",
+          "label": "HIPS"
+        },
+        {
+          "id": "WOOD",
+          "kind": "material",
+          "label": "WOOD"
+        },
+        {
+          "id": "h1",
+          "kind": "head",
+          "label": "Head 2"
+        }
+      ],
+      "label": "ABS (recipe v1)",
+      "name": "recipe:abs",
+      "net_retract_mm": 57,
+      "reverse_mm": 127,
+      "unload_temp_c": null
+    },
+    {
+      "builtin": true,
+      "duration_s": 24.3,
+      "fan": null,
+      "forward_mm": 105,
+      "in_use_by": [
+        {
+          "id": "PCTG",
+          "kind": "material",
+          "label": "PCTG"
+        },
+        {
+          "id": "PET",
+          "kind": "material",
+          "label": "PET"
+        },
+        {
+          "id": "PETG",
+          "kind": "material",
+          "label": "PETG"
+        }
+      ],
+      "label": "PETG (recipe v1)",
+      "name": "recipe:petg",
+      "net_retract_mm": 27,
+      "reverse_mm": 132,
+      "unload_temp_c": null
+    },
+    {
+      "builtin": true,
+      "duration_s": 28.8,
+      "fan": null,
+      "forward_mm": 70,
+      "in_use_by": [
+        {
+          "id": "MARBLE",
+          "kind": "material",
+          "label": "MARBLE"
+        },
+        {
+          "id": "PA",
+          "kind": "material",
+          "label": "PA"
+        },
+        {
+          "id": "PC",
+          "kind": "material",
+          "label": "PC"
+        },
+        {
+          "id": "PLA",
+          "kind": "material",
+          "label": "PLA"
+        },
+        {
+          "id": "PVA",
+          "kind": "material",
+          "label": "PVA"
+        }
+      ],
+      "label": "PLA (recipe v1)",
+      "name": "recipe:pla",
+      "net_retract_mm": 110,
+      "reverse_mm": 180,
+      "unload_temp_c": null
+    },
+    {
+      "builtin": true,
+      "duration_s": 10.5,
+      "fan": null,
+      "forward_mm": 5,
+      "in_use_by": [
+        {
+          "id": "TPE",
+          "kind": "material",
+          "label": "TPE"
+        },
+        {
+          "id": "TPU",
+          "kind": "material",
+          "label": "TPU"
+        }
+      ],
+      "label": "TPU (recipe v1)",
+      "name": "recipe:soft",
+      "net_retract_mm": 57,
+      "reverse_mm": 62,
+      "unload_temp_c": null
+    },
+    {
+      "builtin": false,
+      "duration_s": 5.4,
+      "fan": null,
+      "forward_mm": 10,
+      "in_use_by": [
+        {
+          "id": "ace0:1",
+          "kind": "slot",
+          "label": "A2"
+        }
+      ],
+      "label": "mine",
+      "name": "mine",
+      "net_retract_mm": 110,
+      "reverse_mm": 120,
+      "unload_temp_c": 240.0
+    }
+  ],
+  "profiles_revision": 2,
+  "recipe_version": "v1",
+  "unavailable_reason": ""
+}

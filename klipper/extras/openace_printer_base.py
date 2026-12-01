@@ -32,20 +32,28 @@ the method.
 """
 import collections
 import logging
+import re
 from copy import deepcopy
 from dataclasses import dataclass
 import math
 from types import CodeType, FunctionType, MethodType
 
+from openace.domain.tip_recipe import HeadLimits, UNLOAD_MARGIN_MM
 from openace.interfaces.defaults import CAPTURE_STEP_DEFAULT_MM
 from openace.interfaces.printer import PrinterHeads
 from openace.interfaces.types import (SENSOR_MOTION, SENSOR_NONE, SENSOR_QUALIFIED,
                                       SENSOR_UNQUALIFIED, Event, EventKind, HeadCapabilities,
                                       OpResult, PrinterCapabilities, PrinterSnapshot)
 
-ACTIONS = ("change_tool", "park", "unload_prep", "purge", "wipe")
+ACTIONS = ("change_tool", "park", "purge", "wipe")
 # The adapter's own outer SAVE_GCODE_STATE name (rule 7). One constant: the save precedes every render.
 OUTER_STATE = "_openace_outer"
+# openACE's own tip shaping (TIP-01): ONE named state saved before the first segment and restored on
+# every exit (never after a shutdown); segments never save or restore state themselves. The checkpoint
+# command between moves is registered by openACE and raises when a stop is pending.
+TIP_STATE = "_openace_tip"
+TIP_CHECKPOINT = "_OPENACE_TIP_CHECKPOINT"
+TIP_HEAT_POLL_S = 0.25
 # The extrude helper is one capture half-step; `capture_step_mm` is bounded to 1..10 (D6).
 MAX_EXTRUDE_STEP_MM = 10
 
@@ -554,7 +562,7 @@ class KlipperPrinterBase:
             step = int(self.capture_step_mm.get(head_id, CAPTURE_STEP_DEFAULT_MM))
             heads[head_id] = HeadCapabilities(
                 toolhead_sensor=(state == SENSOR_QUALIFIED),
-                tip_shaping=self._qualified("unload_prep") == "",
+                tip_shaping=True,           # openACE's own tip shaping (TIP-01) runs on any Klipper target
                 heat_while_docked=(self.host.heater_primitive is not None and self.HEAT_WHILE_PARKED),
                 nozzle=self.host.head_nozzle(head_id),
                 sensor_state=state, sensor_name=head.toolhead_sensor or "",
@@ -908,6 +916,51 @@ class KlipperPrinterBase:
         self._arm()
         return OpResult(True, op_id)
 
+    def _homing_lines(self, missing):
+        """ONE call of the configured homing command for all `missing` axes, never bare, so a homing
+        override's preamble (a Z lift, an endstop query) runs once. A traditional command takes the
+        letters (`G28 X Y`); a macro takes `AXIS=XY`."""
+        command = self.macros.get("home") or "G28"
+        axes = [a.upper() for a in ("x", "y", "z") if a in missing]
+        if re.match(r"^[A-Za-z][0-9]+(\.[0-9]+)?$", command):
+            return ["%s %s" % (command, " ".join(axes))]
+        return ["%s AXIS=%s" % (command, "".join(axes))]
+
+    def _print_running(self):
+        stats = self.printer.lookup_object("print_stats", None)
+        state = (stats.get_status(self.reactor.monotonic()) or {}).get("state") if stats is not None else None
+        paused = getattr(self.printer.lookup_object("pause_resume", None), "is_paused", False)
+        return state in ("printing", "paused") or bool(paused)
+
+    def home_axes(self, head, axes, op_id):
+        """Home whichever of `axes` ("x", "y", ...) are not homed, with the printer's own homing.
+        Nothing to do: ACTION_DONE at once, no G-code. Never inside a print (a home would move the
+        print's reference): ACTION_FAILED with a plain reason, which pauses rather than ends it."""
+        toolhead = self.printer.lookup_object("toolhead", None)
+        status = toolhead.get_status(self.reactor.monotonic()) if toolhead is not None else {}
+        homed = str((status or {}).get("homed_axes", ""))
+        missing = [a for a in axes if a not in homed]
+        if not missing:
+            self._emit(EventKind.ACTION_DONE, op_id, {"op": "home", "head": head, "homed": []})
+            return OpResult(True, op_id)
+        if self._print_running():
+            self._fail(op_id, "home", head, "the printer is not homed during a print; openACE will not "
+                                            "home mid-print")
+            return OpResult(True, op_id)
+        command = self.macros.get("home") or ""
+        if not command or not self._macro_registered(command):
+            return OpResult(False, op_id, "no homing command is registered on this printer (%r)" % command)
+        self.calls.append(("home", head, op_id))
+        if not self._run_bracketed("\n".join(self._homing_lines(missing)), "home", head, op_id):
+            return OpResult(True, op_id)
+        status = toolhead.get_status(self.reactor.monotonic()) or {}
+        still = [a for a in missing if a not in str(status.get("homed_axes", ""))]
+        if still:
+            self._fail(op_id, "home", head, "homing did not home %s" % ", ".join(a.upper() for a in still))
+            return OpResult(True, op_id)
+        self._emit(EventKind.ACTION_DONE, op_id, {"op": "home", "head": head, "homed": missing})
+        return OpResult(True, op_id)
+
     def park(self, head, op_id):
         """Park keeps the tool MOUNTED (D5): the macro moves it to the purge position and nothing else.
 
@@ -915,7 +968,7 @@ class KlipperPrinterBase:
         coordinator feeding, purging and wiping with no tool on the carriage. Whatever macro is
         configured, the evidence after the barrier is re-read: a head that is no longer mounted is an
         ACTION_FAILED here, and the coordinator's existing failure path stops the change before
-        `unload_prep`, retract and feed.
+        tip shaping, retract and feed.
         """
         refusal = self._qualified("park")
         if refusal:
@@ -1007,6 +1060,162 @@ class KlipperPrinterBase:
             return OpResult(True, op_id)
         self._emit(EventKind.ACTION_DONE, op_id,
                    dict({"op": "finish_load", "head": head}, **report(True)))
+        return OpResult(True, op_id)
+
+    # ------------------------------------------------------------------ tip shaping (TIP-01)
+    def is_shutdown(self):
+        """Whether Klipper has shut down: no G-code may be sent (a tip shape then restores nothing)."""
+        return bool(self.printer.is_shutdown())
+
+    def _head_label(self, head):
+        """What a person calls the head: "Head 4" (1-based physical number), never its id."""
+        return "Head %d" % (self._index(head) + 1)
+
+    def tip_limits(self, head):
+        """`(HeadLimits, "")` for this head, or `(None, why it cannot be checked)`: the extrude-only
+        distance and speed limits of its [extruder] section, the load and capture distances the unload
+        remainder is built on, and the heater's range for an unload temperature."""
+        settings = self._extruder_settings(head)
+        load_mm, problem = self._load_mm(head)
+        if problem:
+            return None, problem
+        capture = self.capture_mm.get(head, 0)
+        if not _finite(capture) or capture <= 0:
+            return None, "its capture distance is not set"
+        velocity = settings.get("max_extrude_only_velocity")
+        if velocity is None:
+            return None, "its max_extrude_only_velocity cannot be read"
+        return HeadLimits(self._head_label(head), settings["max_extrude_only_distance"],
+                          velocity, float(load_mm), float(capture), UNLOAD_MARGIN_MM,
+                          settings["min_extrude_temp"], settings.get("max_temp")), ""
+
+    def tip_segment_lines(self, moves):
+        """One segment as G-code: relative E from zero at 100 % speed and flow, the moves queued back to
+        back with the stop checkpoint between them, then a barrier. `moves` are (E mm, F mm/min, dwell s)."""
+        lines = ["M83", "G92 E0", "M220 S100", "M221 S100"]
+        for i, (e, f, dwell) in enumerate(moves):
+            if i:
+                lines.append(TIP_CHECKPOINT)
+            lines.append("G1 E%s F%s" % (_gnum(e), _gnum(f)))
+            if dwell:
+                lines.append("G4 P%d" % int(round(float(dwell) * 1000)))
+        lines.append("M400")
+        return lines
+
+    def save_tip_state(self, head, op_id):
+        """`SAVE_GCODE_STATE NAME=_openace_tip`, once before the first segment. `(ok, reason)`."""
+        if self.printer.is_shutdown():
+            return False, "the printer is shut down"
+        try:
+            self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=%s" % TIP_STATE)
+        except Exception as exc:
+            if self._critical_exception(exc):
+                raise
+            return False, "could not save the print's G-code state: %s" % exc
+        self.calls.append(("save_tip_state", head, op_id))
+        return True, ""
+
+    def restore_tip_state(self, head, op_id):
+        """`RESTORE_GCODE_STATE NAME=_openace_tip` without MOVE: the print's E mode, E position and
+        speed/flow factors come back. Runs on every exit of a tip shape, a stop included (it is not an
+        action, so a pending stop does not refuse it); never after a shutdown, when dispatch is gone.
+        `(ok, reason)`."""
+        if self.printer.is_shutdown():
+            return False, "the printer shut down; the G-code state was not restored"
+        try:
+            self.gcode.run_script_from_command("RESTORE_GCODE_STATE NAME=%s" % TIP_STATE)
+        except Exception as exc:
+            if self._critical_exception(exc):
+                raise
+            return False, "could not restore the print's G-code state: %s" % exc
+        self.calls.append(("restore_tip_state", head, op_id))
+        return True, ""
+
+    def run_tip_segment(self, head, moves, op_id):
+        """One tip-shaping segment (`tip_segment_lines`), its barrier, and ACTION_DONE / ACTION_FAILED.
+
+        No OUTER_STATE bracket: the tip shape's one named state (`save_tip_state`) is the only
+        save/restore layer, and its restore always comes last. A stop pending at a checkpoint raises
+        there; the barrier still runs before the failure is reported."""
+        if self._read_active_head() != head:
+            return OpResult(False, op_id, "%s is not the active head, so the tip shape would drive "
+                                          "another head" % self._head_label(head))
+        self.calls.append(("tip_segment", head, op_id))
+        outcome = self._run_script_outcome("\n".join(self.tip_segment_lines(moves)), "tip_segment",
+                                           head, op_id)
+        if outcome is None:
+            self._emit(EventKind.ACTION_DONE, op_id, {"op": "tip_segment", "head": head})
+            return OpResult(True, op_id)
+        self._report_script_failure(outcome, op_id, "tip_segment", head,
+                                    {"submitted": bool(outcome.submitted), "completed": bool(outcome.completed)})
+        return OpResult(True, op_id)
+
+    def heat_and_settle(self, head, target_c, op_id, abort_check=None, timeout_s=300.0, settle_s=3.0,
+                        band_c=2.0):
+        """Heat or COOL `head` to `target_c` through the physical heater primitive (never the vendor's
+        logical M109), then wait until it has been within `band_c` of the target for `settle_s`.
+        The wait polls `abort_check` (a stop ends it at once, reported `stopped`) and fails after
+        `timeout_s`. ACTION_DONE / ACTION_FAILED with `op` "tip_heat"."""
+        primitive = self.host.heater_primitive
+        if primitive is None:
+            return OpResult(False, op_id, "no verified physical heater primitive: %s"
+                            % self.host.heater_routing_reason)
+        abort = abort_check or self.abort_check
+        why = abort()
+        if why:
+            return OpResult(False, op_id, "aborted before heating: %s" % why)
+        heater = self._heater(head)
+        if heater is None:
+            return OpResult(False, op_id, "head %s has no heater object" % head)
+        self.calls.append(("tip_heat", head, op_id))
+        target = float(target_c)
+        state = {}
+
+        def waiter(_name=None):
+            eventtime = self.reactor.monotonic()
+            deadline = eventtime + float(timeout_s)
+            since = None
+            while True:
+                if self.printer.is_shutdown():
+                    state["reason"] = "the printer shut down while heating"
+                    return False
+                stop = abort()
+                if stop:
+                    state["stopped"] = stop
+                    return False
+                temp = _number(heater.get_status(eventtime).get("temperature"), None)
+                if temp is not None and abs(temp - target) <= band_c:
+                    since = eventtime if since is None else since
+                    if eventtime - since >= settle_s:
+                        return True
+                else:
+                    since = None
+                if eventtime >= deadline:
+                    state["reason"] = ("head %s did not settle at %.0f C within %.0f s (it reads %s C)"
+                                       % (head, target, float(timeout_s),
+                                          "%.0f" % temp if temp is not None else "nothing"))
+                    return False
+                eventtime = self.reactor.pause(eventtime + TIP_HEAT_POLL_S)
+
+        try:
+            checked = getattr(primitive, "heat_physical_checked", None)
+            if checked is not None:
+                ok = checked(self._index(head), target, True, waiter)
+            else:
+                primitive.heat_physical(self._index(head), target, False)
+                ok = waiter()
+        except Exception as exc:
+            if self._critical_exception(exc) or self.boundary_action_fault(exc) or not self.owned_action_fault(exc):
+                raise
+            self._fail(op_id, "tip_heat", head, "heater command failed: %s" % exc)
+            return OpResult(True, op_id)
+        if ok:
+            self._emit(EventKind.ACTION_DONE, op_id, {"op": "tip_heat", "head": head, "target": target})
+        elif "stopped" in state:
+            self._fail(op_id, "tip_heat", head, "stopped while heating: %s" % state["stopped"],
+                       extra={"stopped": True})
+        else:
+            self._fail(op_id, "tip_heat", head, state.get("reason", "heating did not complete"))
         return OpResult(True, op_id)
 
     def extrude(self, head, mm, op_id):
@@ -1135,7 +1344,7 @@ class KlipperPrinterBase:
         The TARGET temperature is checked, not the current one (a cold head is a valid start; readiness
         is re-checked right before extrusion). The extrude-only distance is the whole load: `load_mm`
         (nip to nozzle, the macro variable) + `capture_mm` (switch to nip) + the purge in mm. The
-        CONFIGURED park/purge/wipe/unload_prep macros (whatever `*_macro` resolved them to), the
+        CONFIGURED park/purge/wipe macros (whatever `*_macro` resolved them to), the
         target's own helper entry points (`_load_entry_point_problems`) and the objects its mount
         evidence needs (`_mount_prerequisite_problems`) are each named individually when missing; the
         extrude-only envelope is the target's (`_load_envelope_problems`).
@@ -1153,7 +1362,7 @@ class KlipperPrinterBase:
         if not _finite(purge_mm3) or purge_mm3 < 0:
             problems.append("purge volume %r for head %s is not a finite, non-negative number of mm^3"
                             % (purge_mm3, head))
-        for action in ("park", "purge", "wipe", "unload_prep"):
+        for action in ("park", "purge", "wipe"):
             macro = self.macros.get(action)
             if not macro:
                 problems.append("no macro is configured for %s" % action)
@@ -1267,7 +1476,33 @@ class KlipperPrinterBase:
                 settings = {}
         return {"min_extrude_temp": _number(settings.get("min_extrude_temp"), DEFAULT_MIN_EXTRUDE_TEMP),
                 "max_extrude_only_distance": _number(settings.get("max_extrude_only_distance"),
-                                                     DEFAULT_MAX_EXTRUDE_ONLY_MM)}
+                                                     DEFAULT_MAX_EXTRUDE_ONLY_MM),
+                "max_extrude_only_velocity": self._max_extrude_only_velocity(head, settings),
+                "max_temp": _number(settings.get("max_temp"), None)}
+
+    def _max_extrude_only_velocity(self, head, settings):
+        """mm/s: the [extruder] option, else the extruder object's own value (Klipper stores it as
+        `max_e_velocity`), else Klipper's default (max_velocity x 4 nozzle^2 / filament area). None when
+        none of these can be read."""
+        value = _number(settings.get("max_extrude_only_velocity"), None)
+        if value is not None and value > 0:
+            return value
+        extruder = self.printer.lookup_object(self._extruder_name(head), None)
+        value = _number(getattr(extruder, "max_e_velocity", None), None)
+        if value is not None and value > 0:
+            return value
+        configfile = self.printer.lookup_object("configfile", None)
+        try:
+            printer_settings = ((configfile.get_status(self.reactor.monotonic()) or {}).get("settings", {})
+                                .get("printer", {})) if configfile is not None else {}
+        except Exception:
+            printer_settings = {}
+        nozzle = _number(settings.get("nozzle_diameter"), None)
+        filament = _number(settings.get("filament_diameter"), None)
+        velocity = _number((printer_settings or {}).get("max_velocity"), None)
+        if not (nozzle and filament and velocity) or nozzle <= 0 or filament <= 0 or velocity <= 0:
+            return None
+        return velocity * (4.0 * nozzle ** 2) / (math.pi * (filament / 2.0) ** 2)
 
 
     def _load_mm(self, head):
@@ -1435,6 +1670,12 @@ class KlipperPrinterBase:
             callback(event)
         logging.debug("openace: printer event %s %s", kind, data)
 
+
+
+def _gnum(value):
+    """A G-code number: no trailing zeros, no exponent."""
+    text = ("%.4f" % float(value)).rstrip("0").rstrip(".")
+    return "0" if text in ("-0", "") else text
 
 
 def _finite(value):

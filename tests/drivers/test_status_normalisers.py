@@ -194,7 +194,7 @@ def test_destination_presence_refused_before_unloading(driver_rig, rig, state):
     driver = driver_rig().driver
     driver._apply_status(decoded(state))
     with_slot(rig, driver.snapshot().slots[0])
-    rig['printer'].unload_prep = lambda *args: pytest.fail('unloaded before presence guard')
+    rig['printer'].run_tip_segment = lambda *args: pytest.fail('unloaded before presence guard')
     out = rig['coord'].select_tool(0)
     assert not out.ok and out.stage == 'preflight'
     assert rig['loaded'].get('h0') == loaded

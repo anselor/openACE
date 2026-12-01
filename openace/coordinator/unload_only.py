@@ -115,7 +115,7 @@ class UnloadOnlyMixin:
                                  "fix persistence (save_variables) and retry", op, head)
                 self.loaded.set(head, load)         # nothing moved: the verified record still holds
                 return out
-            park = self._action("park", head, op, lambda sub: self.printer.park(head, sub))
+            park = self._park(head, op)
             if not park.ok:
                 why = park.reason
                 return self._fail("park", "park did not complete%s" % (": %s" % why if why else ""), op, head)
@@ -220,7 +220,7 @@ class UnloadOnlyMixin:
                                         and self.printer.snapshot().mounted.get(head, False)),
                         operation_id=op).ok:
                     return self._fail("select_head", "head %s selection failed" % head, op, head)
-            park = self._action("park", head, op, lambda sub: self.printer.park(head, sub))
+            park = self._park(head, op)
             if not park.ok:
                 return self._fail("park", "park did not complete%s" % (": %s" % park.reason if park.reason else ""),
                                   op, head)

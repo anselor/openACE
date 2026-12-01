@@ -56,13 +56,14 @@ from openace.model.loaded import Evidence, FilamentIdentity, HeadLoad           
 from openace.model import drying                                                    # noqa: E402
 from openace.model.maps import JobMap, resolve                                               # noqa: E402
 from openace.model.topology import DEFAULT_UNIT_SLOTS, Destination                                       # noqa: E402
+from openace.coordinator.tip_shaping import default_tip_book                       # noqa: E402
 from openace.coordinator.motion_executor import MotionExecutor                       # noqa: E402
 
 STATE_KEY = "openace_state"
 MAIN_KEYS = ("printer_adapter", "max_virtual_tools", "own_tool_commands", "stock_temp_policy",
              "temp_tolerance", "inventory_publication", "moonraker_url", "ready_band_c", "standby_temp",
              "job_poll_interval", "sensor_fallback_hz", "allow_unsupported_adapter",
-             "shutdown_stop_deadline", "change_tool_macro", "park_macro", "unload_prep_macro",
+             "shutdown_stop_deadline", "change_tool_macro", "park_macro", "home_macro",
              "purge_macro", "wipe_macro", "mount_hall", "mount_hall_band", "feed_retry_mm",
              "adaptive_timeout_s", "adaptive_probe_s", "adaptive_attempts", "adaptive_corrections",
              "adaptive_backoff_mm", "adaptive_clearance_mm", "adaptive_travel_mm",
@@ -369,6 +370,9 @@ class OpenACE:
         self.units = {}                  # unit id -> UnitRuntime
         self._retiring_units = []       # closed ports whose workers may still be terminating
         self.coordinator = None
+        # TIP-01: the shared recipe and the user's tip profiles (saved state only); the coordinator
+        # shares this book once it exists.
+        self.tip_book = default_tip_book()
         self.routing = None              # the ONE binding->coordinator seam (R1)
         self.printer_actions = None      # the Printer implementation, once units are up
         self.bridge = None               # the reactor bridge, kept so OPENACE_RECOVER can pump (D1)
@@ -533,6 +537,11 @@ class OpenACE:
                 self.editor.read_only_reason = self.last_error
             else:
                 self.persistence = "ok"
+        for w in self.tip_book.load_state(self.store.tip_profiles):
+            logging.warning("openace: %s", w)
+        if self.tip_book.recipe is None:
+            logging.warning("openace: every unload is refused: tip shaping is unavailable: %s",
+                            self.tip_book.recipe_problem)
         try:
             self._refresh_effective_settings()
         except ConfigError as exc:
@@ -794,6 +803,9 @@ class OpenACE:
         # registered devices that are temporarily absent, must not remove those services.
         self.coordinator = self.runtime.build_coordinator(self, self.printer_actions, drivers,
                                                           clock, bridge)
+        self.coordinator.tip_book = self.tip_book
+        self.coordinator.last_print_target = self.heater.last_print_target
+        self._check_tip_shapes()
         self.routing = self.runtime.RoutingAdapter(self, self.coordinator)
         self.drivers_loaded = bool(drivers)
         self._runtime_clock, self._runtime_bridge = clock, bridge
@@ -805,6 +817,22 @@ class OpenACE:
         if self.units:
             self._hotplug_timer = self.reactor.register_timer(self._retry_unbound_units,
                                                               self.reactor.monotonic() + UNBOUND_RETRY_S)
+
+    def _check_tip_shapes(self):
+        """Start-up (TIP-01 section 2.7): each recipe shape against each head's limits; a shape that does
+        not fit is refused on that head only, and said so."""
+        limits_of = getattr(self.printer_actions, "tip_limits", None)
+        if limits_of is None or self.tip_book.recipe is None:
+            return
+        limits = {}
+        for head in sorted(self.store.topology.heads):
+            try:
+                limits[head] = limits_of(head)[0]
+            except Exception:
+                logging.exception("openace: could not read the tip-shaping limits of %s", head)
+                limits[head] = None
+        for reason in self.tip_book.check_heads(limits):
+            logging.warning("openace: %s", reason)
 
     def _settle_unrecorded_heads(self, eventtime):
         """Operator, 2026-09-24: a head with no record whose sensor reads no filament is empty, and
@@ -1704,7 +1732,36 @@ class OpenACE:
         status["edge_feed"] = getattr(self.coordinator, "edge_feed_status", {})
         status["assist"] = self.coordinator.buffer_status() if self.coordinator else {}
         status["alerts"] = self._alerts()
+        status["tip_shaping"] = self._tip_status()
         return self._json_safe(status)
+
+    def _tip_status(self):
+        """`tip_shaping` (TIP-01 section 4): no move lists (a screen reads them with
+        OPENACE_TIP_PROFILE_GET when `profiles_revision` changes); `in_use_by` is built once per
+        revision and label set, never per poll."""
+        book = self.tip_book
+        letters = tuple(sorted(self.store.unit_letters.items()))
+        key = (book.revision, letters, id(book.recipe))
+        cached = self.__dict__.get("_tip_profiles_cache")
+        if cached is None or cached[0] != key:
+            from openace.binding.tip_commands import profile_summary
+            rows = []
+            for profile in book.profiles():
+                row = profile_summary(book, profile, False)
+                row["in_use_by"] = [{"kind": kind, "id": ident, "label": self._tip_where(kind, ident)}
+                                    for kind, ident in book.in_use_by(profile.name)]
+                rows.append(row)
+            cached = (key, rows, book.effective_material_map())
+            self._tip_profiles_cache = cached
+        last = getattr(self.coordinator, "tip_last", None) if self.coordinator is not None else None
+        if last:
+            last = dict(last)
+            last["reason"] = user_text(last.get("reason", ""), self.store.topology.units,
+                                       self.store.topology.heads, self.store.unit_letters)
+        return {"recipe_version": book.version, "profiles_revision": book.revision,
+                "available": book.recipe is not None,
+                "unavailable_reason": book.recipe_problem if book.recipe is None else "",
+                "profiles": cached[1], "material_map": cached[2], "last": last or None}
 
     def _progress_event(self, event, value):
         if event == "plan":
@@ -1910,7 +1967,8 @@ class OpenACE:
                         bool(self.job_active), paused, connected, self._publication_presence(),
                         self._head_sensor_readings(), identities, dryers, alerts,
                         job_tools=job_tools, editor_revision=self._editor_revision, spent=spent,
-                        resuming=getattr(self.resume_transaction, "stage", None))
+                        resuming=getattr(self.resume_transaction, "stage", None),
+                        tip_slots=dict(self.tip_book.slots), tip_heads=dict(self.tip_book.heads))
         content["retired_warnings"] = list(self._warnings_retired)
         content["unclaimed_candidates"] = sum(
             row["claimed_by"] is None and bool(row["usb_serial"] or row["usb_path"])
@@ -2137,10 +2195,20 @@ class OpenACE:
                        "Read-only: report the ACE's per-slot feed counters now")
         self._register("OPENACE_SELECT", self.cmd_SELECT, "Select a virtual tool")
         self._register("OPENACE_ASSIST_OFF", self.cmd_ASSIST_OFF, "Stop persistent assist with confirmed stop")
+        self._register("OPENACE_TIP_PROFILE_SET", self.cmd_TIP_PROFILE_SET,
+                       "Create or change a tip profile: NAME= [FROM=<profile>] [MOVES=\"E@F,...,|,...\"] [TEMP=]")
+        self._register("OPENACE_TIP_PROFILE_DELETE", self.cmd_TIP_PROFILE_DELETE,
+                       "Delete a tip profile that nothing uses: NAME=")
+        self._register("OPENACE_TIP_PROFILE_GET", self.cmd_TIP_PROFILE_GET,
+                       "Read tip profiles as one JSON line: [NAME=]")
+        self._register("OPENACE_TIP_SELECT", self.cmd_TIP_SELECT,
+                       "Choose a tip profile: MATERIAL=<key> | SLOT=<A1> | HEAD=<head>, PROFILE=<name>|DEFAULT")
+        self._register("_OPENACE_TIP_CHECKPOINT", self.cmd_TIP_CHECKPOINT,
+                       "Between the moves of openACE's own tip shaping: stop here when a stop is pending")
         self._register("_OPENACE_ROLLBACK_ASSIST_ON", self.cmd_ROLLBACK_ASSIST_ON,
-                       "Hook for the tip-shape macro: switch the ACE to assisted unload before the fast pulls")
+                       "Inert: openACE shapes its own tips (kept so an older tip-shape macro does not fail)")
         self._register("_OPENACE_ROLLBACK_ASSIST_OFF", self.cmd_ROLLBACK_ASSIST_OFF,
-                       "Hook for the tip-shape macro: end the ACE's assisted unload after the last pull")
+                       "Inert: openACE shapes its own tips (kept so an older tip-shape macro does not fail)")
         self._register("OPENACE_UNIT_RETRACT", self.cmd_UNIT_RETRACT, "Maintenance: pull a slot back a bounded distance at the ACE only (UNIT= SLOT= MM= CONFIRM=1)")
         self._register("OPENACE_UNIT_FEED", self.cmd_UNIT_FEED, "Maintenance: push a slot forward a bounded distance at the ACE only, even when it reads empty (UNIT= SLOT= MM= CONFIRM=1)")
         self._register("OPENACE_RECOVER", self.cmd_RECOVER,
@@ -4556,42 +4624,152 @@ class OpenACE:
     def cmd_SELECT(self, gcmd):
         self._select(gcmd, gcmd.get_int("TOOL"))
 
-    def cmd_ROLLBACK_ASSIST_ON(self, gcmd):
-        if self.coordinator is None:
-            gcmd.respond_info("openace: no coordinator; rollback assist not armed")
-            return
-        if not getattr(self.coordinator, "_unload_in_progress", None):
-            # Outside an openACE unload the hook is inert: the vendor's own unload stays the vendor's.
-            gcmd.respond_info("openace: no openACE unload in progress; rollback assist not armed")
-            return
-        why = self.coordinator.rollback_assist_on()
-        if why and ((self.__dict__.get("_stopped_by_operator") and not self.stop_deferred())
-                    or self.coordinator.has_aborting_operations()):
-            # A stop is in progress: end the tip shaping without calling it a failure.
+    # ----------------------------------------------------------------- tip profiles (TIP-01)
+    def _tip_editor(self):
+        from openace.binding.tip_commands import TipProfileEditor
+        from openace.model.persistence import to_document
+
+        def persist(state):
+            candidate = self.store.tip_profiles_candidate(state)
+            self._persist_candidate(repr(to_document(candidate)), self.store.config_revision)
+            self.store.apply_tip_profiles(candidate)
+
+        def read_only():
+            if self.persistence != "ok":
+                return self.editor.read_only_reason or NO_PERSISTENCE
+            return self.editor.read_only_reason or ""
+        return TipProfileEditor(self.tip_book, persist, read_only)
+
+    def _head_label(self, head_id):
+        head = self.store.topology.heads.get(head_id)
+        return "Head %d" % (head.extruder_index + 1) if head is not None and head.extruder_index is not None \
+            else str(head_id)
+
+    def _tip_limits(self, heads=None):
+        """head -> HeadLimits, or the note saying why that head is not checked."""
+        out = {}
+        limits_of = getattr(self.printer_actions, "tip_limits", None)
+        for head in sorted(heads if heads is not None else self.store.topology.heads):
+            if limits_of is None:
+                out[head] = "not checked for %s: openACE has not started its printer link" % self._head_label(head)
+                continue
+            limits, problem = limits_of(head)
+            out[head] = limits if limits is not None else "not checked for %s: %s" % (self._head_label(head), problem)
+        return out
+
+    def _tip_where(self, kind, key):
+        if kind == "slot":
+            unit, _sep, slot = key.rpartition(":")
+            return slot_label(self.store.unit_letters, unit, int(slot)) if slot.isdigit() else key
+        if kind == "head":
+            return self._head_label(key)
+        return key
+
+    def _tip_busy(self, name):
+        """Why profile `name` may not change now: it is running, or a print's swap is under way on a
+        head that would use it."""
+        coordinator = self.coordinator
+        running = coordinator.tip_running() if coordinator is not None else None
+        if running and running[1] == name:
+            return "tip profile %s is being used on %s right now; try again when it has finished" % (
+                name, self._head_label(running[0]))
+        if self.job_active and coordinator is not None:
+            for head in sorted(self.store.topology.heads):
+                if not coordinator.operation_manager.head_in_flight(head):
+                    continue
+                load = self.store.loaded.get(head)
+                d = load.destination
+                slot_key = "%s:%d" % (d.unit, d.slot) if d is not None and not d.is_direct else None
+                material = load.identity.material if load.identity else ""
+                try:
+                    chosen = self.tip_book.select(slot_key, head, material, 0).profile.name
+                except ValueError:
+                    continue
+                if chosen == name:
+                    return ("tip profile %s is in use by the filament change on %s; try again when it has "
+                            "finished" % (name, self._head_label(head)))
+        return ""
+
+    def cmd_TIP_PROFILE_SET(self, gcmd):
+        name = gcmd.get("NAME", "")
+        temp = gcmd.get_float("TEMP", None)
+        result = self._tip_editor().set_profile(name, gcmd.get("MOVES", None), gcmd.get("FROM", None), temp,
+                                                self._tip_limits(), busy=self._tip_busy(name))
+        self._apply(gcmd, result)
+
+    def cmd_TIP_PROFILE_DELETE(self, gcmd):
+        name = gcmd.get("NAME", "")
+        self._apply(gcmd, self._tip_editor().delete_profile(name, self._tip_where, busy=self._tip_busy(name)))
+
+    def cmd_TIP_PROFILE_GET(self, gcmd):
+        ok, text = self._tip_editor().get(gcmd.get("NAME", None), self._tip_where)
+        if not ok:
+            raise gcmd.error("openace: %s" % text)
+        gcmd.respond_raw(text)
+
+    def cmd_TIP_SELECT(self, gcmd):
+        from openace.binding.tip_commands import material_select_key
+        profile = gcmd.get("PROFILE", "")
+        material, unit, head = gcmd.get("MATERIAL", None), gcmd.get("UNIT", None), gcmd.get("HEAD", None)
+        if sum(x is not None for x in (material, unit, head)) != 1:
+            raise gcmd.error("openace: choose a tip profile for one MATERIAL=, SLOT= or HEAD=")
+        if material is not None:
+            key = material_select_key(material)
+            if not key:
+                raise gcmd.error("openace: MATERIAL= is empty")
+            result = self._tip_editor().select("material", key, profile, key, self._tip_limits())
+        elif unit is not None:
+            slot = gcmd.get_int("SLOT", None, minval=0)
+            if slot is None or unit not in self.store.topology.units:
+                raise gcmd.error("openace: SLOT= must name an ACE slot, for example SLOT=A2")
+            key = "%s:%d" % (unit, slot)
+            heads = [h for h in self.store.topology.heads
+                     if self.store.topology.head_for_slot(unit, slot) == h]
+            result = self._tip_editor().select("slot", key, profile, self._tip_where("slot", key),
+                                               self._tip_limits(heads))
+        else:
+            head_id = self._parse_head(head)
+            if head_id is None:
+                raise gcmd.error("openace: HEAD= must name a head, for example HEAD=3")
+            result = self._tip_editor().select("head", head_id, profile, self._head_label(head_id),
+                                               self._tip_limits([head_id]))
+        self._apply(gcmd, result)
+
+    def _parse_head(self, text):
+        """A head as a person types it: its id ("h2"), its number ("3") or its label ("Head 3")."""
+        import re
+        text = str(text or "").strip()
+        if text in self.store.topology.heads:
+            return text
+        match = re.match(r"(?i)^(?:head\s*)?(\d+)$", text)
+        if match:
+            number = int(match.group(1))
+            for head_id, head in self.store.topology.heads.items():
+                if head.extruder_index is not None and head.extruder_index + 1 == number:
+                    return head_id
+        return None
+
+    def cmd_TIP_CHECKPOINT(self, gcmd):
+        """Sent between the moves of a tip-shaping segment. A stop reaches openACE through the API at
+        once, but the segment's moves are already in the G-code script; this is where the script ends
+        when a stop is pending for the running tip shape. Raised as an openACE stop, never a fault."""
+        pending = getattr(self.coordinator, "tip_stop_pending", None)
+        why = pending() if pending is not None else ""
+        if why:
             exc = self.FilamentActionInterrupted("openace: stopped")
             exc.fault = OpenACEFault(SELECTION_FAILED, "stopped", retry=RETRY_AFTER_RECOVERY)
             raise exc
-        if why:
-            # WM+ review, 2026-09-27: pulling with no assist is exactly what buckles the filament and
-            # pops the cover. Stop the tip-shape macro here; the unload then fails safely and openACE
-            # pauses rather than pulling unassisted.
-            exc = self.FilamentActionInterrupted(
-                "openace: %s; stopping the tip shaping rather than pulling unassisted" % why)
-            exc.fault = OpenACEFault(SELECTION_FAILED, why, retry=RETRY_AFTER_RECOVERY)
-            raise exc
-        if getattr(self.coordinator, "unload_status", {}).get("tip_rollback_assist_armed"):
-            gcmd.respond_info("openace: rollback assist armed for the tip-shape pulls")
-        else:
-            gcmd.respond_info("openace: this unit lets filament pass when idle; no rollback assist needed")
+
+    # Cross-package coexistence (TIP-01 section 2.6): an older screen tip-shaping macro still calls these
+    # two hooks. openACE shapes its own tips now, so they are inert: they say so, arm nothing and never
+    # raise. They stay for at least one release, until the screen's guarded release is out.
+    COEXISTENCE_REPLY = "openACE shapes its own tips; ignored"
+
+    def cmd_ROLLBACK_ASSIST_ON(self, gcmd):
+        gcmd.respond_info("openace: %s" % self.COEXISTENCE_REPLY)
 
     def cmd_ROLLBACK_ASSIST_OFF(self, gcmd):
-        # Never raises: an error here would abort the vendor macro halfway. An assist-off that did not
-        # confirm leaves the owner uncertain, and the unload refuses before its next move.
-        if self.coordinator is None:
-            return
-        why = self.coordinator.rollback_assist_off()
-        if why:
-            gcmd.respond_info("openace: %s" % why)
+        gcmd.respond_info("openace: %s" % self.COEXISTENCE_REPLY)
 
     def _resume_is_paused(self):
         pr = self.printer.lookup_object("pause_resume", None)

@@ -29,7 +29,8 @@ def test_status_shape_is_json_and_matches_spec():
     # `feed` is still PUBLISHED -- a front end wants to know -- but it is now derived from the wiring
     # rather than declared, so it is a fact about the machine's state rather than about its config.
     assert st["heads"][0] == {"id": "h0", "extruder": "extruder", "extruder_index": 0,
-                              "feed": "unit", "toolhead_sensor": None, "hand_loaded": False, "sensor": None, "contents": "unknown"}
+                              "feed": "unit", "toolhead_sensor": None, "hand_loaded": False, "sensor": None, "contents": "unknown",
+                              "tip_profile": None}
     assert st["units"][0]["name"] == "Left" and st["units"][0]["slots"] == 4
     assert st["default_tool_map"]["0"] == {"head": "h0", "unit": "ace0", "slot": 0}
     assert st["default_tool_map"]["1"] == {"head": "h1", "unit": None, "slot": None}

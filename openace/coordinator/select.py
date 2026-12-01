@@ -26,6 +26,7 @@ from .edge_feed import (CaptureFeedPlan, CaptureFeedPorts, EdgeFeedPlan, EdgeFee
 from .unload import AutoUnloadMixin, UnloadFailure
 from .typed_failure import OutcomeClass as FC, TypedFailure, classes_of, shortfall, no_arrival_text
 from .unload_only import UnloadOnlyMixin
+from .tip_shaping import TipShapingMixin, default_tip_book
 from .adaptive import AdaptiveSwapMixin
 from .adaptive_flow import AdaptiveFlowMixin
 from .slot_distances import SlotDistanceMixin
@@ -96,6 +97,9 @@ class CoordinatorConfig:
     sensorless_load_mm: Dict[str, int] = field(default_factory=dict)
     select_timeout_s: float = 60.0
     heat_timeout_s: float = 300.0
+    # TIP-01: a tip shape that COOLS (PETG shapes at 235 after printing at 250) waits for the drop on a
+    # parked head with no fan help; that can take over a minute.
+    tip_cool_timeout_s: float = 180.0
     action_timeout_s: float = 120.0
     stop_confirm_s: float = 3.0
     assist_max_s: float = 180.0
@@ -184,7 +188,7 @@ FAST_LEG_MARGIN_MM = 150
 FAST_LEG_MIN_REMAINING_MM = 300
 
 
-class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, AutoUnloadMixin, UnloadOnlyMixin, BufferAssistMixin, RecoveryMixin):
+class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, TipShapingMixin, AutoUnloadMixin, UnloadOnlyMixin, BufferAssistMixin, RecoveryMixin):
     @property
     def paused(self):
         return self._pause_port.get_pause() if self._pause_port is not None else self._local_pause
@@ -216,6 +220,12 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
         self.clock = clock
         self.config = config
         self._feed_at = {}             # head -> the feed position a load has left it at (0 = purge position)
+        # TIP-01: the tip profiles and selections; the binding replaces this with its own book (the one
+        # its commands edit and its saved state restores). `tip_last` is the last tip shape, for status.
+        self.tip_book = default_tip_book()
+        self.tip_last = None
+        # head -> the last positive target the running print set for it, or None (binding-supplied)
+        self.last_print_target = None
         self.scheduler = Scheduler(clock)
         self.job = None  # type: Optional[JobMap]
         self.expectations = ExpectationSet()
@@ -389,7 +399,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                 operation_id=op)
             if not selected.ok:
                 return self._fail("select_head", "head %s selection failed: %s" % (head, selected.reason), op, head)
-            parked = self._action("park", head, op, lambda sub: self.printer.park(head, sub))
+            parked = self._park(head, op)
             if not parked.ok:
                 return self._fail("park", "park did not complete: %s" % parked.reason, op, head)
             heated = self.motion_executor.heater_ready(
@@ -501,7 +511,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             operation.begin_printer(self._printer_operation_horizon())
             if self.buffer_owners.get(head) is not None:
                 self._stop_buffer(head)
-            park = self._action("park", head, op, lambda sub: self.printer.park(head, sub))
+            park = self._park(head, op)
             if not park.ok:
                 reason = "could not reach the purge position%s" % (": %s" % park.reason if park.reason else "")
             elif total and temp and not self.motion_executor.heater_ready(
@@ -1026,8 +1036,6 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             actions = ["change_tool"]
             if needs_change:
                 actions += ["park", "purge", "wipe"]
-                if unloading:
-                    actions.append("unload_prep")
             problems += list(preflight(tuple(actions)))
         if needs_change and caps.toolhead_sensor:
             # Only a sensor-guided ACE load captures (D6). Direct heads and sensorless heads keep
@@ -1399,13 +1407,13 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
         # From here on filament may move. The disk says "unknown" for this head until the change
         # completes: a crash or shutdown midway cannot resurrect the old
         # load, and recovery does not depend on a successful save during the shutdown itself.
-        park = self._action("park", d.head, op, lambda sub: self.printer.park(d.head, sub))
+        park = self._park(d.head, op)
         if not park.ok:
             # The adapter's own evidence (D5: "no longer mounted after park: <dock/hall>") is the
             # reason the operator needs, when it gave one.
             why = park.reason
             return self._fail("park", "park did not complete%s" % (": %s" % why if why else ""), op, d.head)
-        # After selection and park, before unload_prep, retract and feed (R-runout): the vendor's
+        # After selection and park, before tip shaping, retract and feed (R-runout): the vendor's
         # sensor-enable effects are in place, and a quiet failure is a refusal before any motion.
         quiet_problem = self._quiet_sensor(d.head, op)
         if quiet_problem:
@@ -1787,7 +1795,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
         home = self._feed_home(d, op, "retry")
         if home:
             return home
-        park = self._action("park", d.head, op, lambda sub: self.printer.park(d.head, sub), sub=op + ":retry_park")
+        park = self._park(d.head, op, sub=op + ":retry_park")
         if not park.ok:
             return "the head could not be parked for the pull-back%s" % (": %s" % park.reason if park.reason else "")
         why = self._automatic_unload(recipe, op)
@@ -2551,6 +2559,18 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
         return self.motion_executor.action(
             name, head, op, issue, sub,
             self.config.action_timeout_s if timeout_s is None else timeout_s)
+
+    def _park(self, head: str, op: str, sub: Optional[str] = None):
+        """Park, after asking the printer target to home X and Y if they are not (owner, 2026-12-01:
+        the adapter calls the printer's own homing). A homing failure is the park's failure."""
+        home = getattr(self.printer, "home_axes", None)
+        if home is not None:
+            homed = self._action("home", head, op, lambda s: home(head, ("x", "y"), s),
+                                 sub=(sub or op + ":park") + ":home",
+                                 timeout_s=self.config.action_timeout_s + self.config.heat_timeout_s)
+            if not homed.ok:
+                return homed
+        return self._action("park", head, op, lambda s: self.printer.park(head, s), sub=sub)
 
     def _motion(self, unit: FilamentUnit, slot: int, sub: str, issue: Callable[[str], object], timeout_s: float,
                 wait_purpose: str = WaitPurpose.NORMAL):

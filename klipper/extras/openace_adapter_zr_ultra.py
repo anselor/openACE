@@ -102,8 +102,8 @@ class ZrUltraAdapter:
         `_check_hall_sensor` accepts within 3450..6000 (D3)."""
         from openace.binding.target import TargetDefaults
         return TargetDefaults(
-            macros={"change_tool": "_CHANGE_TOOL", "park": "_OPENACE_ZRU_PARK",
-                    "unload_prep": "_OPENACE_ZRU_UNLOAD_PREP", "purge": "_OPENACE_ZRU_PURGE",
+            macros={"change_tool": "_CHANGE_TOOL", "park": "_OPENACE_ZRU_PARK", "purge": "_OPENACE_ZRU_PURGE",
+                    "home": "_OPENACE_ZRU_HOME",
                     "wipe": "WIPE_NOZZLE"},
             mount_hall="custom_hall", mount_hall_band=(3450.0, 6000.0),
             dock_sensor=self.dock_sensor_default)

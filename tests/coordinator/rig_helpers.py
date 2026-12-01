@@ -47,7 +47,10 @@ def probe_rig(rig):
 def assist_ready(rig, telemetry=True, arrival=True):
     from openace.interfaces.types import ASSIST_BUFFER, AssistCaps
     c, p, u = probe_rig(rig)
-    u.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True))
+    u.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True, rollback=True))
+    # An ACE 2 pays filament out for the tip-shape pulls (rollback assist); the reverse after the
+    # tip shape keeps the paired steps these fixtures model.
+    pairs_unload(c)
     u.observed_assist = {'decoder_mm': 10, 'motor_length_mm': 10, 'motor_steps': 123}
     return c, p, u
 
@@ -61,3 +64,10 @@ def live_scope(c, head='h0', unit='ace0'):
         c.operation_manager.ensure(op, head)
         c.operation_manager.reservations.acquire(['head:%s' % head, 'printer:motion', 'unit:%s' % unit], op)
     return SimpleNamespace(op=op)
+
+
+def pairs_unload(c):
+    """Keep the paired-step reverse after the tip shape on every ace0 slot (the default for a unit
+    with rollback assist is the assisted reverse, which the route fixtures do not model)."""
+    for slot in range(4):
+        c.config.unload_modes["ace0:%d" % slot] = "pairs"

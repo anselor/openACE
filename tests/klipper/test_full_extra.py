@@ -32,12 +32,6 @@ variable_park_x: -13
 variable_park_y: 80
 gcode:
     RESPOND MSG="park"
-[gcode_macro _OPENACE_ZRU_UNLOAD_PREP]
-gcode:
-    RESPOND MSG="unload prep"
-[gcode_macro _OPENACE_ZRU_UNLOAD_CLEAR]
-gcode:
-    RESPOND MSG="unload clear"
 [gcode_macro _OPENACE_ZRU_PURGE]
 variable_load_mm: 100
 gcode:
@@ -51,6 +45,7 @@ gcode:
 [gcode_macro WIPE_NOZZLE]
 gcode:
     RESPOND MSG="wipe"
+# The screen's own tip-shaping macro is registered here on purpose: openACE never calls it (TIP-01, T9).
 [gcode_macro _TIP_SHAPE_RETRACT]
 variable_result: 'pla'
 gcode: RESPOND MSG="full tip shape"
@@ -61,9 +56,11 @@ gcode:
 [extruder]
 min_extrude_temp: 175
 max_extrude_only_distance: 1000
+max_temp: 300
 [extruder1]
 min_extrude_temp: 175
 max_extrude_only_distance: 1000
+max_temp: 300
 [gcode_macro RESPOND]
 gcode:
 
@@ -1183,44 +1180,28 @@ def test_an_ace1_never_uses_the_error_clearing_retract(rig):
         assert len(r.device.moves) == before                  # no retract was used to recover
 
 
-def test_the_assist_hook_stops_the_tip_shaping_when_it_cannot_arm(rig):
-    """WM+ review, 2026-09-27: an unassisted pull buckles the filament; a failed arm must stop the
-    macro so the unload fails safely, not continue."""
+@pytest.mark.parametrize("unload", [False, True])
+def test_t14_the_old_assist_hooks_are_inert_shims(rig, unload):
+    """TIP-01 section 2.6: an older screen macro still calling the hooks, with openACE installed, gets
+    "openACE shapes its own tips; ignored": nothing is armed, nothing raises, inside an openACE unload
+    or not."""
     r = rig()
     c = r.obj.coordinator
-    c._unload_in_progress = (Destination("h0", "ace0", 0), "unload-x")
-    c.rollback_assist_on = lambda: "rollback assist could not be armed: unit busy"
-    try:
-        with pytest.raises(FakeCommandError, match="rather than pulling unassisted"):
-            r.run("_OPENACE_ROLLBACK_ASSIST_ON")
-    finally:
-        c._unload_in_progress = None
-
-
-def test_the_assist_hook_is_inert_on_a_unit_that_lets_go_when_idle(rig):
-    """Review 2026-11-28: on an ACE 1 the hook raised "rather than pulling unassisted", so every unload
-    failed at tip shaping. An idle ACE 1 lets filament pass (it has no rollback assist to arm); the
-    tip-shape pulls run against the idle unit, as in every other ACE 1 driver."""
-    r = rig(generation="ace")
-    c = r.obj.coordinator
-    c._unload_in_progress = (Destination("h0", "ace0", 0), "unload-x")
+    c._unload_in_progress = (Destination("h0", "ace0", 0), "unload-x") if unload else None
     c.unload_status = {}
+    gcode = r.printer.lookup_object("gcode")
+    start = len(gcode.responses)
     sent = len(r.device.requests) if hasattr(r.device, "requests") else None
     try:
-        r.run("_OPENACE_ROLLBACK_ASSIST_ON")              # no error: the macro carries on
-        assert c.unload_status.get("tip_rollback_assist_armed") is False
-        assert "h0" not in c.buffer_owners
+        r.run("_OPENACE_ROLLBACK_ASSIST_ON")
         r.run("_OPENACE_ROLLBACK_ASSIST_OFF")
     finally:
         c._unload_in_progress = None
+    replies = gcode.responses[start:]
+    assert not c.buffer_owners and not c.unload_status
     if sent is not None:
         assert len(r.device.requests) == sent
-
-
-def test_the_assist_hook_is_silent_outside_an_openace_unload(rig):
-    r = rig()
-    r.obj.coordinator._unload_in_progress = None
-    r.run("_OPENACE_ROLLBACK_ASSIST_ON")                 # no error: the vendor's own unload is untouched
+    assert any("openACE shapes its own tips; ignored" in m for m in replies), replies
 
 
 def test_a_confirmed_stop_survives_an_unacknowledged_stop_to_an_idle_slot(rig):

@@ -186,8 +186,8 @@ def test_a_precheck_pause_in_a_new_job_is_keyed_on_the_new_job(rig):
 
 def _count_tip_shaping(rig):
     printer, shapes = rig['printer'], []
-    original = printer.unload_prep
-    printer.unload_prep = lambda head, material, op_id: (shapes.append(head), original(head, material, op_id))[1]
+    original = printer.save_tip_state
+    printer.save_tip_state = lambda head, op_id: (shapes.append(head), original(head, op_id))[1]
     return shapes
 
 

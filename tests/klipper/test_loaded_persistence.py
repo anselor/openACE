@@ -101,13 +101,6 @@ def test_openace_unload_command_empties_the_head_and_persists_it(rig):
             sensor.set(False)        # the reverse clears the inlet, as on the machine
         return out
     r.device._start_move = motion
-    tip = r.printer.lookup_object('gcode_macro _TIP_SHAPE_RETRACT')
-    prep = r.printer.lookup_object('gcode_macro _OPENACE_ZRU_UNLOAD_PREP')
-    def tip_call(gcmd):
-        tip.variables['result'] = 'pla'
-        h = r.printer.lookup_object('heaters').heater('extruder')
-        h.current = h.target = 250
-    prep.on_call = tip_call
     r.run('OPENACE_UNLOAD HEAD=h0')
     load = r.obj.store.loaded.get('h0')
     assert load.state == 'empty' and load.verified_empty
@@ -415,13 +408,6 @@ def test_vendor_unload_macro_routes_through_openace_on_an_ace_head(rig):
             sensor.set(False)
         return out
     r.device._start_move = motion
-    tip = r.printer.lookup_object('gcode_macro _TIP_SHAPE_RETRACT')
-    prep = r.printer.lookup_object('gcode_macro _OPENACE_ZRU_UNLOAD_PREP')
-    def tip_call(gcmd):
-        tip.variables['result'] = 'pla'
-        h = r.printer.lookup_object('heaters').heater('extruder')
-        h.current = h.target = 250
-    prep.on_call = tip_call
     r.run('UNLOAD_FILAMENT T=0')
     assert vendor == [] and r.obj.store.loaded.get('h0').state == 'empty'
     r.run('UNLOAD_FILAMENT T=3')                          # no head at extruder index 3: vendor handler

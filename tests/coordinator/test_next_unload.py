@@ -47,14 +47,13 @@ def test_tip_or_barrier_uncertainty_holds_printer_and_never_feeds_new_source(rig
     p = rig['printer']
     if case == 'tip_timeout':
         c.config.action_timeout_s = 2
-        c.config.heat_timeout_s = .1
-        p.unload_prep = lambda h, m, op: OpResult(True, op)
+        p.run_tip_segment = lambda h, m, op: OpResult(True, op)       # accepted, never completes
     elif case == 'tip_raise':
         def fail(*a):
             raise RuntimeError('submitted then lost')
-        p.unload_prep = fail
+        p.run_tip_segment = fail
     elif case == 'tip_silent_fail':
-        p.fail_next('unload_prep')
+        p.fail_next('tip_segment')
     else:
         def fail():
             raise RuntimeError('barrier broke')
@@ -109,15 +108,16 @@ def test_clearance_failure_never_feeds_new_source(rig, failure):
 def test_tip_clear_edge_skips_pairs_and_does_not_require_heat_for_ace_clearance(rig):
     c = loaded(rig)
     p = rig['printer']
-    real = p.unload_prep
+    real = p.restore_tip_state
     def tip(*args):
         r = real(*args)
         p.set_sensor('h0', False)
         def idle():
             p._temps['h0'][:] = [25, 0]
+            p._heat_start.pop('h0', None)
         rig['clock'].schedule(rig['clock'].now()+1.01, idle)
         return r
-    p.unload_prep = tip
+    p.restore_tip_state = tip
     out = c.select_tool(1)
     assert out.ok, out
     assert not p.retracts

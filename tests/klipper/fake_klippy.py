@@ -795,6 +795,11 @@ class FakeGCodeMove:
         self.gcode_position = [0.0, 0.0, 0.0, 0.0]
         self.base_position = [0.0, 0.0, 0.0, 0.0]
         self.homing_position = [0.0, 0.0, 0.0, 0.0]
+        # The E axis as upstream keeps it: `e_last` is last_position[3] (toolhead E), `e_base`
+        # base_position[3]. G-code E = (e_last - e_base) / extrude_factor; RESTORE_GCODE_STATE keeps the
+        # G-code E position by shifting the base (upstream's e_diff), which is what an M82 print needs.
+        self.e_last = 0.0
+        self.e_base = 0.0
         gcode = printer.lookup_object("gcode")
         for cmd, func in (("G90", self.cmd_G90), ("G91", self.cmd_G91), ("M82", self.cmd_M82),
                           ("M83", self.cmd_M83), ("M220", self.cmd_M220), ("M221", self.cmd_M221),
@@ -807,6 +812,7 @@ class FakeGCodeMove:
         return {"speed_factor": self.speed_factor * 60.0, "extrude_factor": self.extrude_factor,
                 "absolute_coordinates": self.absolute_coord, "absolute_extrude": self.absolute_extrude,
                 "gcode_position": tuple(self.gcode_position),
+                "e_gcode": round((self.e_last - self.e_base) / self.extrude_factor, 6),
                 "position": tuple(self.gcode_position[i] + self.base_position[i] for i in range(4))}
 
     def _note(self, gcmd):
@@ -838,6 +844,9 @@ class FakeGCodeMove:
 
     def cmd_G92(self, gcmd):
         self._note(gcmd)
+        e = gcmd.get_float("E", None)
+        if e is not None:
+            self.e_base = self.e_last - e * self.extrude_factor
 
     def cmd_G1(self, gcmd):
         self._note(gcmd)
@@ -845,6 +854,11 @@ class FakeGCodeMove:
         move.update({"absolute_extrude": self.absolute_extrude, "absolute_coord": self.absolute_coord,
                      "speed_factor": self.speed_factor * 60.0, "extrude_factor": self.extrude_factor})
         self.moves.append(move)
+        if "E" in move:
+            if self.absolute_extrude:
+                self.e_last = move["E"] * self.extrude_factor + self.e_base
+            else:
+                self.e_last += move["E"] * self.extrude_factor
         for index, axis in enumerate("XYZ"):
             if axis in move:
                 self.gcode_position[index] = move[axis] if self.absolute_coord else self.gcode_position[index] + move[axis]
@@ -862,7 +876,8 @@ class FakeGCodeMove:
                                    "base_position": list(self.base_position),
                                    "homing_position": list(self.homing_position),
                                    "last_position": tuple(self.gcode_position[i] + self.base_position[i]
-                                                          for i in range(4))}
+                                                          for i in range(4)),
+                                   "e_last": self.e_last, "e_base": self.e_base}
 
     def cmd_RESTORE_GCODE_STATE(self, gcmd):
         self._note(gcmd)
@@ -876,6 +891,8 @@ class FakeGCodeMove:
         self.extrude_factor = state["extrude_factor"]
         self.base_position = list(state.get("base_position", self.base_position))
         self.homing_position = list(state.get("homing_position", self.homing_position))
+        if "e_last" in state:
+            self.e_base = state["e_base"] + (self.e_last - state["e_last"])
         if gcmd.get_int('MOVE', 0):
             self.gcode_position[:3] = [state["last_position"][i] - self.base_position[i] for i in range(3)]
 
@@ -895,6 +912,13 @@ class FakeExtruder:
 
     def get_name(self):
         return self.name
+
+    @property
+    def max_e_velocity(self):
+        """Upstream stores max_extrude_only_velocity here (default: max_velocity x 4 nozzle^2 / filament
+        area; 80 mm/s stands in for a 0.4 mm nozzle at 300 mm/s)."""
+        settings = self.printer.lookup_object("configfile").get_status(0)["settings"]
+        return float(settings.get(self.name, {}).get("max_extrude_only_velocity", 80.0))
 
     def get_heater(self):
         return self.printer.lookup_object("heaters").heater(self.name)
@@ -1106,7 +1130,6 @@ def make_printer(config_text, extended_parser="v0.12", extruders=("extruder",)):
     # Minimal unloaded-class contract for adapter-only tests. Rendered fixture tests execute the
     # captured vendor body itself (classification, variables, M109 and nested tip moves).
     tip = printer.lookup_object("gcode_macro _TIP_SHAPE_RETRACT", None)
-    prep = printer.lookup_object("gcode_macro _OPENACE_ZRU_UNLOAD_PREP", None)
     if tip is not None:
         def tip_contract(gcmd):
             mat = gcmd.get("MATERIAL", "").upper()
@@ -1115,7 +1138,5 @@ def make_printer(config_text, extended_parser="v0.12", extruders=("extruder",)):
                    "abs" if mat.startswith(("ABS", "ASA", "HIPS")) or mat == "WOOD" else "pla")
             tip.variables["result"] = cls
         tip.on_call = tip_contract
-    if prep is not None and tip is not None:
-        prep.on_call = lambda gcmd: gcode.run('_TIP_SHAPE_RETRACT MATERIAL="%s"' % gcmd.get("MATERIAL"))
     config = FakeConfig(printer, "openace", sections.get("openace", {}), sections)
     return printer, config

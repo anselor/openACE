@@ -16,6 +16,32 @@ def configured(rig):
     return c, u, rig['printer']
 
 
+def on_segments(p, fn):
+    """Call `fn(index, moves)` as each tip-shaping segment is issued (TIP-01: openACE runs its own
+    tip shape, arming the rollback assist before the first pull and ending it after the last)."""
+    real = p.run_tip_segment
+    count = {'n': 0}
+    def segment(head, moves, op):
+        result = real(head, moves, op)
+        fn(count['n'], moves)
+        count['n'] += 1
+        return result
+    p.run_tip_segment = segment
+
+
+def after_tip(p, fn):
+    """Call `fn()` when the tip shape restores the print's state: the tip shape is over."""
+    real = p.restore_tip_state
+    def restore(head, op):
+        result = real(head, op)
+        fn()
+        return result
+    p.restore_tip_state = restore
+
+
+LAST = 1          # the PLA tip shape has two segments; the second (armed) holds the final pull
+
+
 def edge_on_retract(rig, p):
     real = p.retract
     def retract(*args):
@@ -28,11 +54,11 @@ def edge_on_retract(rig, p):
 def test_explicit_reverse_arms_after_tip_stops_on_edge_before_clearance(rig):
     c, u, p = configured(rig)
     edge_on_retract(rig, p)
-    real_tip = p.unload_prep
-    def tip(*args):
+    real_save = p.save_tip_state
+    def start(*args):
         assert not c.buffer_owners
-        return real_tip(*args)
-    p.unload_prep = tip
+        return real_save(*args)
+    p.save_tip_state = start
     real_retract = u.retract
     def clearance(slot, mm, timeout, op):
         assert ':path:' in op  # no paired ACE retracts
@@ -44,7 +70,8 @@ def test_explicit_reverse_arms_after_tip_stops_on_edge_before_clearance(rig):
     assert out.ok, out
     assert c.unload_status['mode'] == 'rollback_assist'
     assert len(p.retracts) == 1
-    assert len([x for x in u.calls if x[0] == 'rollback_assist_on']) == 1
+    # the tip shape's pulls, then the reverse
+    assert len([x for x in u.calls if x[0] == 'rollback_assist_on']) == 2
 
 
 @pytest.mark.parametrize('missing', ['capability'])
@@ -98,16 +125,14 @@ def test_reverse_stop_failure_prevents_clearance_and_keeps_unknown(rig):
 
 def test_tip_clear_then_present_refuses_before_reverse_arm(rig):
     c, u, p = configured(rig)
-    real = p.unload_prep
-    def tip(*args):
-        result = real(*args)
+    def flicker():
         p.set_sensor('h0', False)
         p.set_sensor('h0', True)
-        return result
-    p.unload_prep = tip
+    after_tip(p, flicker)
     out = c.select_tool(1)
     assert not out.ok and 'changed back' in out.reason
-    assert not any(x[0] == 'rollback_assist_on' for x in u.calls)
+    # only the tip shape's own assist; the reverse never arms
+    assert len([x for x in u.calls if x[0] == 'rollback_assist_on']) == 1
     assert not u.moves
 
 
@@ -127,22 +152,19 @@ def test_inlet_edge_during_assist_start_never_commands_extruder(rig):
     assert [x[2] for x in u.moves if x[0] == 'retract'] == [50]
 
 
-def test_the_macro_ends_the_pull_assist_before_its_cooling_pause(rig):
+def test_the_tip_shape_ends_the_pull_assist_after_its_last_pull(rig):
     """Live 2026-09-26: the assist armed for the tip-shape pulls ran on through the macro's cooling
     pause and wipe; the ACE 2 errors about 1 s after the extruder stops pulling while an assist runs,
-    and h2's slot latched assist_error. The macro's OFF hook ends it after the last pull; the reverse
-    that follows arms its own."""
+    and h2's slot latched assist_error. The tip shape ends it after the last pull; the reverse that
+    follows arms its own."""
     c, u, p = configured(rig)
     edge_on_retract(rig, p)
-    real_tip = p.unload_prep
     seen = {}
-    def tip(*args):
-        assert c.rollback_assist_on() == ""                   # hook before the fast pulls
-        seen['armed_during_pulls'] = bool(c.buffer_owners)
-        assert c.rollback_assist_off() == ""                  # hook after the last pull
-        seen['armed_after_pulls'] = bool(c.buffer_owners)
-        return real_tip(*args)
-    p.unload_prep = tip
+    def during(n, moves):
+        if n == LAST:
+            seen['armed_during_pulls'] = bool(c.buffer_owners)
+    on_segments(p, during)
+    after_tip(p, lambda: seen.__setitem__('armed_after_pulls', bool(c.buffer_owners)))
     out = c.select_tool(1)
     assert out.ok, out
     assert seen == {'armed_during_pulls': True, 'armed_after_pulls': False}
@@ -160,19 +182,18 @@ def test_an_inlet_edge_during_the_pulls_is_not_stopped_twice_by_the_off_hook(rig
     """Codex, 2026-09-26: the inlet can clear during the pulls; its callback sends an immediate stop.
     The OFF hook must not send a second stop over it before that one is acknowledged."""
     c, u, p = configured(rig)
-    real_tip = p.unload_prep
     seen = {}
-    def tip(*args):
-        assert c.rollback_assist_on() == ""
+    def during(n, moves):
+        if n != LAST:
+            return
         p.set_sensor('h0', False)                               # the edge arrives mid-pull
         p.set_sensor('h0', False)                               # repeated clear is not another stop
         owner = next(iter(c.buffer_owners.values()), None)
         seen['edge_stop'] = bool(owner and owner.get('edge_stop'))
-        stops_before = len([x for x in u.calls if x[0] in ('stop', 'assist_off')])
-        assert c.rollback_assist_off() == ""
-        seen['extra_stops'] = len([x for x in u.calls if x[0] in ('stop', 'assist_off')]) - stops_before
-        return real_tip(*args)
-    p.unload_prep = tip
+        seen['stops_before'] = len([x for x in u.calls if x[0] in ('stop', 'assist_off')])
+    on_segments(p, during)
+    after_tip(p, lambda: seen.__setitem__('extra_stops', len(
+        [x for x in u.calls if x[0] in ('stop', 'assist_off')]) - seen.pop('stops_before')))
     out = c.select_tool(1)
     assert out.ok, out
     assert seen == {'edge_stop': True, 'extra_stops': 0}
@@ -198,18 +219,15 @@ def test_a_slow_inlet_edge_stop_is_waited_for_not_stopped_over(rig):
             return OpResult(True, op_id)
         return real_stop(slot, op_id)
     u.stop = stop
-    real_tip = p.unload_prep
-    def tip(*args):
-        import json
-        assert c.rollback_assist_on() == ""
-        p.set_sensor('h0', False)                               # edge mid-pull: slow stop goes out
-        # Live 2026-09-27: this is exactly when a Waiter sat on the published owner record and
-        # Klipper's status JSON encoding shut the printer down mid-print.
-        json.dumps(c.buffer_status())
-        assert c.rollback_assist_off() == ""
-        json.dumps(c.buffer_status())
-        return real_tip(*args)
-    p.unload_prep = tip
+    import json
+    def during(n, moves):
+        if n == LAST:
+            p.set_sensor('h0', False)                           # edge mid-pull: slow stop goes out
+            # Live 2026-09-27: this is exactly when a Waiter sat on the published owner record and
+            # Klipper's status JSON encoding shut the printer down mid-print.
+            json.dumps(c.buffer_status())
+    on_segments(p, during)
+    after_tip(p, lambda: json.dumps(c.buffer_status()))
     out = c.select_tool(1)
     assert out.ok, out
     assert len(pending) == 1
@@ -250,12 +268,10 @@ def test_the_hooks_are_inert_again_once_the_openace_unload_is_over(rig):
     looked like an openACE one to the hooks."""
     c, u, p = configured(rig)
     edge_on_retract(rig, p)
-    real_tip = p.unload_prep
-    def tip(*args):
-        assert c._unload_in_progress                       # inside the macro: the hooks are live
-        return real_tip(*args)
-    p.unload_prep = tip
+    seen = []
+    on_segments(p, lambda n, moves: seen.append(bool(c._unload_in_progress)))
     assert c.select_tool(1).ok
+    assert seen and all(seen)                               # inside the tip shape: the unload is marked
     assert not c._unload_in_progress
     assert c.rollback_assist_on() == "no openACE unload in progress; rollback assist not armed"
     assert c.rollback_assist_off() == ""
@@ -269,17 +285,18 @@ def test_the_unload_status_records_the_tip_phase_and_its_inlet_edge_in_both_mode
     import json
     c, u, p = configured(rig)
     c.config.unload_modes['ace0:0'] = mode
-    real_tip = p.unload_prep
     seen = {}
-    def tip(*args):
+    real_save = p.save_tip_state
+    def start(*args):
         seen['before'] = dict(c.unload_status)
-        assert c.rollback_assist_on() == ""
-        seen['armed'] = c.unload_status['tip_rollback_assist_armed']
-        p.set_sensor('h0', False)                               # the edge arrives mid-pull
-        seen['edge_phase'] = c.unload_status['inlet_clear_edge_phase']
-        assert c.rollback_assist_off() == ""
-        return real_tip(*args)
-    p.unload_prep = tip
+        return real_save(*args)
+    p.save_tip_state = start
+    def during(n, moves):
+        if n == LAST:
+            seen['armed'] = c.unload_status['tip_rollback_assist_armed']
+            p.set_sensor('h0', False)                           # the edge arrives mid-pull
+            seen['edge_phase'] = c.unload_status['inlet_clear_edge_phase']
+    on_segments(p, during)
     out = c.select_tool(1)
     assert out.ok, out
     assert seen['before']['phase'] == 'tip_shape'
@@ -291,7 +308,7 @@ def test_the_unload_status_records_the_tip_phase_and_its_inlet_edge_in_both_mode
     assert status['tip_rollback_assist_armed'] is True
     assert status['inlet_clear_edge_phase'] == 'tip_shape'      # a later phase does not overwrite it
     assert json.loads(json.dumps(status))['phase'] == 'clearing'
-    # The hook armed the tip assist in both modes, exactly once (no reverse assist: the edge came first).
+    # The tip shape armed its assist in both modes, exactly once (no reverse assist: the edge came first).
     assert len([x for x in u.calls if x[0] == 'rollback_assist_on']) == 1
 
 
@@ -301,5 +318,5 @@ def test_an_inlet_edge_after_the_tip_macro_is_recorded_as_the_clearing_phase(rig
     out = c.select_tool(1)
     assert out.ok, out
     assert c.unload_status['phase'] == 'clearing'
-    assert c.unload_status['tip_rollback_assist_armed'] is False
+    assert c.unload_status['tip_rollback_assist_armed'] is True       # the tip shape's own pulls
     assert c.unload_status['inlet_clear_edge_phase'] == 'clearing'

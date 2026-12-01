@@ -11,7 +11,7 @@ def test_a_failed_purge_is_pulled_back_and_retried_then_loads(rig):
     assert out.ok, out
     methods = [m for m, _h, _o in printer.calls]
     assert methods.count("finish_load") == 2                 # the failed one and the retry
-    assert "unload_prep" in methods                          # the pull-back between them
+    assert "tip_segment" in methods                          # the pull-back between them
     load = coord.loaded.get("h0")
     assert load.state == "loaded" and load.verified
     assert "attempt 2 of 3" in coord.last_note

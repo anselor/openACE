@@ -83,19 +83,23 @@ class AutoUnloadMixin:
         if not self._whole(distance) or not (0 if adaptive else 1) <= distance <= 5000:
             problems.append("[openace_path %s] path_clear_mm must be measured (1..5000)" % key)
         material = load.identity.material if load.identity else ""
+        # TIP-01: openACE chooses the tip shape first (slot override, material map, class rules) and
+        # freezes it, with its unload temperature and this head's limits, before anything heats.
+        tip, errors = self.choose_tip(old, material)
+        problems.extend(errors)
+        recipe = None
         preflight = getattr(self.printer, "auto_unload_recipe", None)
         if preflight is None:
             problems.append("printer adapter has no qualified automatic unload recipe")
-            recipe = None
-        else:
-            recipe, errors = preflight(old.head, material)
+        elif tip is not None:
+            recipe, errors = preflight(old.head, tip["profile"])
             problems.extend(errors)
             if recipe is not None:
                 for amount in recipe.get("remainders", {}).values():
                     if not isinstance(amount, (int, float)) or not math.isfinite(amount) or not 1 <= amount <= 200:
                         problems.append("automatic reverse envelope must be finite and 1..200 mm before tip shaping")
                 if not recipe.get("remainders"):
-                    problems.append("automatic reverse recipe has no class envelopes")
+                    problems.append("automatic reverse recipe has no tip-shape envelope")
         if problems:
             return None, problems
         # Freeze the source, config, identity and session before selection/heating.
@@ -103,7 +107,7 @@ class AutoUnloadMixin:
                 "material": material, "identity": self.identities.get(identity_key(old)),
                 "session": self.units[old.unit].snapshot().session,
                 "unit_identity": self._unit_identity(self.units[old.unit]),
-                "printer_session": self.printer.snapshot().session, "recipe": recipe,
+                "printer_session": self.printer.snapshot().session, "recipe": recipe, "tip": tip,
                 "adaptive": adaptive, "clearance_observed_mm": 0.0}, []
 
     def _auto_guard(self, recipe, op, target=None, require_clear=False):
@@ -437,7 +441,7 @@ class AutoUnloadMixin:
             return UnloadFailure({C.STOP_UNCONFIRMED},
                                  "feed assist could not be confirmed off before unload; %s" % retry_words(self))
         self.unload_status["assist_off_before_unload"] = True
-        self._unload_in_progress = (old, op)   # for _OPENACE_ROLLBACK_ASSIST_ON from inside the tip macro
+        self._unload_in_progress = (old, op)   # the unload the tip shape's rollback assist belongs to
         ps = self.printer.snapshot()
         # Arm before the vendor macro; the edge may arrive during its own retraction.
         edge_stop = {"issued": False, "error": ""}
@@ -487,45 +491,23 @@ class AutoUnloadMixin:
                     return UnloadFailure({C.TARGET_ACTION_FAILED},
                                          "no frozen reverse temperature for the unload retry")
             else:
-                sub = op + ":unload_prep"
-                issued = {}
-                def tip_issue(s):
-                    issued["called"] = True
-                    r = self.printer.unload_prep(old.head, recipe["material"], s)
-                    issued["ok"] = r.ok
-                    return r
+                # TIP-01: openACE's own tip shaping. `_unload_in_progress` and the operation's
+                # printer:motion lease are held across the whole run (heating through restore).
                 try:
-                    done = self._action("unload_prep", old.head, op, tip_issue,
-                                        timeout_s=self.config.action_timeout_s + self.config.heat_timeout_s)
-                except Exception:
-                    if issued.get("called"):
-                        self.operation_manager.hold_extruder(op, sub, "tip shaping raised after submission")
-                    raise
+                    why = self.run_tip_shape(recipe, op)
                 finally:
-                    # The hooks belong to THIS macro run only; a later vendor-only tip shape must find
-                    # them inert (Codex, 2026-09-27: the marker used to outlive the unload).
                     self._unload_in_progress = None
                     self.unload_status["phase"] = "clearing"
-                if not done.ok:
-                    if (not self._nothing_submitted(issued)
-                            and not self.operation_manager.submission_stopped(sub)):
-                        self.operation_manager.hold_extruder(op, sub, "tip shaping has no completed motion barrier")
-                    return UnloadFailure({C.TARGET_ACTION_FAILED}, "tip shaping failed: " + done.reason)
-                data = done.data
-                target, remainder, cls = data.get("target"), data.get("remainder"), data.get("class")
-                expected = recipe["recipe"]["remainders"].get(cls)
-                if (not isinstance(target, (int, float)) or not math.isfinite(target) or target <= 0
-                        or not isinstance(remainder, (int, float)) or not math.isfinite(remainder)
-                        or remainder != expected or not 0 < remainder <= 200):
+                if why:
+                    return why
+                target = recipe["reverse_target"]
+                remainder = recipe["recipe"]["remainders"].get(recipe["tip"]["profile"].name)
+                if (not isinstance(remainder, (int, float)) or not math.isfinite(remainder)
+                        or not 0 < remainder <= 200):
                     return UnloadFailure({C.TARGET_ACTION_FAILED},
                                          "tip shaping returned invalid/unqualified reverse recipe")
                 # Floor conservatively: never command more than the frozen maximum recipe.
                 bound = int(remainder)
-                recipe["reverse_target"] = target
-                net = data.get("net")
-                if isinstance(net, (int, float)) and not isinstance(net, bool) and math.isfinite(net) \
-                        and 0 < net <= 200:
-                    recipe["tip_net_mm"] = float(net)     # the tip shaping's own net pull (RB-25)
                 # Remembered until this filament is out of the head, so a later attempt does not
                 # shape it a second time. In memory only: after a restart the tip is shaped again.
                 self.__dict__.setdefault("_tip_shaped", {})[old.head] = (old, target)
@@ -594,7 +576,7 @@ class AutoUnloadMixin:
                                         self._unload_travel(),
                                         "filament retained at the head, or the head sensor" if present is not False
                                         else "a missed sensor edge, or the head sensor"))
-            # A rollback assist armed from inside the tip macro (hook) must not outlive the reverse.
+            # A rollback assist armed for the tip-shape pulls must not outlive the reverse.
             if old.head in self.buffer_owners and not self._stop_buffer(old.head):
                 return UnloadFailure({C.STOP_UNCONFIRMED},
                                      "rollback assist stop unconfirmed after the reverse; recovery required")
@@ -731,10 +713,10 @@ class AutoUnloadMixin:
         return ""
 
     def rollback_assist_on(self):
-        """Called by the vendor tip-shape macro (hook `_OPENACE_ROLLBACK_ASSIST_ON`) right before its
-        fast pulls: the ACE switches to assisted unload so it pays filament out while the extruder
-        pulls, instead of the pull loading the head's intake fitting (operator, 2026-09-20). Outside
-        an openACE unload it does nothing and says so."""
+        """Called by openACE's own tip shaping (TIP-01) after the barrier before its first pull: the ACE
+        switches to assisted unload so it pays filament out while the extruder pulls, instead of the
+        pull loading the head's intake fitting (operator, 2026-09-20). A non-empty reason means the
+        pull is never sent. Outside an openACE unload it does nothing and says so."""
         pending = getattr(self, "_unload_in_progress", None)
         if not pending:
             return "no openACE unload in progress; rollback assist not armed"
@@ -754,7 +736,7 @@ class AutoUnloadMixin:
         return ""
 
     def rollback_assist_off(self):
-        """Called by the tip-shape macro (hook `_OPENACE_ROLLBACK_ASSIST_OFF`) right after its last pull.
+        """Called by openACE's own tip shaping after its last segment, on every exit (TIP-01).
 
         Live 2026-09-26: the assist armed for the pulls stayed on through the macro's cooling pause and
         wipe. The ACE 2 raises `assist_error` about 1 s after the extruder stops pulling while an assist

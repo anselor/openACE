@@ -453,13 +453,13 @@ def test_a_quiet_that_fails_stops_the_operation_before_any_feed_and_still_restor
     assert rig["loaded"].get("h0").state == "empty"   # nothing moved filament: the record is kept
 
 
-@pytest.mark.parametrize("break_it", ["feed", "extrude", "finish_load", "abort", "unload_prep"])
+@pytest.mark.parametrize("break_it", ["feed", "extrude", "finish_load", "abort", "tip_segment"])
 def test_restore_runs_on_every_failure_path(rig, monkeypatch, break_it):
     coord, printer, unit, clock = rig["coord"], rig["printer"], rig["unit"], rig["clock"]
-    if break_it == "unload_prep":
+    if break_it == "tip_segment":
         assert coord.select_tool(0).ok
         printer.sensor_calls.clear()
-        printer.fail_next("unload_prep")
+        printer.fail_next("tip_segment")
         out = coord.select_tool(1)                                       # same-head swap: unload first
     else:
         if break_it == "feed":
@@ -542,16 +542,15 @@ def test_capture_events_are_correlated_by_their_own_submission_ids(rig):
     assert [e.data["mm"] for e in seen] == [5, 5, 5, 5, 3]
 
 
-def test_unload_vendor_heater_wait_has_heat_budget_and_next_load_restores_target(rig, monkeypatch):
+def test_unload_heat_wait_has_heat_budget_and_next_load_restores_target(rig, monkeypatch):
     c, printer, clock = rig["coord"], rig["printer"], rig["clock"]
     assert c.select_tool(0).ok
-    original = printer.unload_prep
-    def slow_unload(head, material, op):
-        # A synchronous vendor M109 yields to the reactor beyond the old action-only deadline.
+    original = printer.heat_and_settle
+    def slow_heat(head, target, op, **kwargs):
+        # A synchronous heater wait yields to the reactor beyond the old action-only deadline.
         clock.advance(c.config.action_timeout_s + 1)
-        printer._temps[head] = [250., 250.]
-        return original(head, material, op)
-    monkeypatch.setattr(printer, "unload_prep", slow_unload)
+        return original(head, target, op, **kwargs)
+    monkeypatch.setattr(printer, "heat_and_settle", slow_heat)
     out = c.select_tool(1)
     assert out.ok, out.reason
     assert printer.snapshot().temps["h0"][1] == 210.

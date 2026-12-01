@@ -34,8 +34,9 @@ def test_vendor_macro_names_are_unset_in_the_general_model_and_come_from_the_tar
     blank is an error rather than a silent fallback (Codex)."""
     from openace.binding.target import TargetDefaults, resolve_target
     cfg, _, _ = parse_config(*base())
-    assert (cfg.change_tool_macro, cfg.park_macro, cfg.unload_prep_macro, cfg.purge_macro,
-            cfg.wipe_macro, cfg.mount_hall, cfg.mount_hall_band) == (None,) * 7
+    assert (cfg.change_tool_macro, cfg.park_macro, cfg.purge_macro,
+            cfg.wipe_macro, cfg.mount_hall, cfg.mount_hall_band) == (None,) * 6
+    assert not hasattr(cfg, "unload_prep_macro")           # TIP-01: tip shaping is openACE's own
     target = TargetDefaults(macros={"park": "MY_PARK", "wipe": "MY_WIPE"}, mount_hall="hall",
                             mount_hall_band=(1.0, 2.0))
     resolved = resolve_target(cfg, target)

@@ -7,6 +7,7 @@ slot's hub point while the other slot's filament is past its own; a feed arrives
 at the slot's head point; every retract moves the filament back, and a slot pulled far below rest reads
 empty (its filament came out of the unit).
 """
+from tests.coordinator.rig_helpers import pairs_unload
 import ast
 import logging
 
@@ -82,7 +83,10 @@ def tube_rig(rig, head_at=None, hub_at=None, store=None, under_read=UNDER_READ, 
     """h0 fed by ace0 slots 0 and 1 through one hub; the unit measures every move; nothing configured."""
     c, u, p = rig["coord"], rig["unit"], rig["printer"]
     observed_unit(u, rig["clock"])
-    u.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True))
+    u.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True, rollback=True))
+    # An ACE 2 pays filament out for the tip-shape pulls (rollback assist); the reverse after the
+    # tip shape keeps the paired steps these fixtures model.
+    pairs_unload(c)
     c.config.path_clear_mm.clear()           # no [openace_path] sections (as on the printer)
     c.config.print_active = lambda: False    # idle, at the screen
     c.config.adaptive_probe_mode = "feed"    # 50 mm measured chunks, modelled by the tube
@@ -112,15 +116,18 @@ def tube_rig(rig, head_at=None, hub_at=None, store=None, under_read=UNDER_READ, 
                 return
             p.set_sensor(head, present)
     u._printer = Sensors()
-    shape = p.unload_prep
+    shape = p.save_tip_state
 
-    def unload_prep(head, material, op_id):
-        # The tip-shaping macro's net pull takes the filament in the head back that far.
+    def tip_shape(head, op_id):
+        # The tip shape's net pull takes the filament in the head back that far (the profile's own
+        # net, which the coordinator also credits).
+        net = c.tip_book.builtins["recipe:pla"]
+        from openace.domain.tip_recipe import totals
         for slot in tube.pos:
             if tube.pos[slot] >= tube.head_at[slot] - 0.5:
-                tube.pos[slot] -= 57.0
-        return shape(head, material, op_id)
-    p.unload_prep = unload_prep
+                tube.pos[slot] -= float(totals(net).net_retract_mm)
+        return shape(head, op_id)
+    p.save_tip_state = tip_shape
     store = store or store_for(rig)
     wire_store(c, store)
     rig["tube"], rig["store"] = tube, store
@@ -355,7 +362,8 @@ def test_swap_unknown_unknown_keeps_adaptive_rollback(rig):
 def test_short_hub_corrects_by_25mm_steps_and_saves(rig, caplog):
     c, u, p, tube, store = tube_rig(rig)
     load_a(c, tube)
-    seed(c, store, A, hub=1400, head=1650)          # wrong: A stops 1350 out, still in the hub
+    # wrong: after the 110 mm PLA tip shape and the withdrawal, A stops ~1300 out, still in the hub
+    seed(c, store, A, hub=1460, head=1650)
     seed(c, store, B, hub=950, head=1400)
     u.moves.clear()
     with caplog.at_level(logging.INFO):
@@ -364,8 +372,8 @@ def test_short_hub_corrects_by_25mm_steps_and_saves(rig, caplog):
     extensions = c.adaptive_status.get("extensions") or []
     assert extensions and all(e["mm"] == 25 for e in extensions), extensions
     hub_a, _head = distances(c, store, A)
-    assert hub_a < 1400, hub_a
-    assert "hub corrected 1400 ->" in caplog.text
+    assert hub_a < 1460, hub_a
+    assert "hub corrected 1460 ->" in caplog.text
     assert c.loaded.parked(A)["exact"] and tube.pos[0] <= HUB_AT[0] <= c.loaded.parked(A)["out_mm"] + 10
     # next swap back and forth needs no correction
     assert c.select_tool(0).ok
@@ -557,7 +565,7 @@ def test_slot_distances_persist_and_validate(rig):
     fp = "f" * 64
     candidate = store.slot_distance_candidate(A, fp, hub_mm=1200, head_mm=1650)
     doc = to_document(candidate)
-    assert doc["features"] == 5
+    assert doc["features"] == 6
     assert doc["slot_distances"]["h0<-ace0:0"] == {"head": "h0", "unit": "ace0", "slot": 0, "hub_mm": 1200,
                                                    "head_mm": 1650, "fingerprint": fp}
     store.apply_slot_distances(candidate)

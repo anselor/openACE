@@ -38,6 +38,7 @@ class StateStore:
         self.unit_letters = assign_unit_letters({}, topology.units)  # type: Dict[str, str]
         self.unit_identities = {}  # type: Dict[str, Dict[str, Optional[str]]]
         self.slot_distances = {}  # type: Dict[str, dict]
+        self.tip_profiles = {}  # type: Dict[str, object]   # TipProfileBook.to_state() as saved (TIP-01)
         self.loaded = LoadedRegistry(list(topology.heads))
         self.layout = "head_major"
         self.config_revision = 0
@@ -315,6 +316,7 @@ class StateStore:
             else:
                 warnings.append("dropped parked record %s (that slot no longer feeds that head)" % key)
         self.loaded.restore_parked(parked)
+        self.tip_profiles = dict(st.tip_profiles)
         self.loaded.demote_to_persisted()
         self.layout = st.layout
         self.document_status = "ok"
@@ -331,7 +333,7 @@ class StateStore:
                             dict(self.unit_identities),
                             copy.deepcopy(self.registrations), copy.deepcopy(self.source_settings),
                             dict(self.unit_letters), copy.deepcopy(self.slot_distances),
-                            self.loaded.parked_records())
+                            self.loaded.parked_records(), copy.deepcopy(self.tip_profiles))
 
     # ----- learned slot distances (RB-25; persist first, then cache-only apply) -----
     @staticmethod
@@ -382,6 +384,19 @@ class StateStore:
         self.slot_distances = updated
         self.document_status = "ok"
 
+    # ----- tip profiles (TIP-01; persist first, then apply) -----
+    def tip_profiles_candidate(self, state) -> RuntimeState:
+        if self.document_status in ("corrupt", "incompatible"):
+            raise PersistenceError("cannot save tip profiles while openace_state is %s" % self.document_status)
+        candidate = self.snapshot()
+        candidate.tip_profiles = copy.deepcopy(state)
+        return candidate
+
+    def apply_tip_profiles(self, candidate: RuntimeState) -> None:
+        """Apply only after successful persistence."""
+        self.tip_profiles = copy.deepcopy(candidate.tip_profiles)
+        self.document_status = "ok"
+
     # ----- observed unit identity (phase 3, R9) -----
     def unit_identity(self, unit_id):
         return dict(self.unit_identities.get(unit_id, {}))
@@ -409,7 +424,7 @@ class StateStore:
                                              dict(self.unit_identities),
                                              copy.deepcopy(self.registrations), copy.deepcopy(self.source_settings),
                                              assign_unit_letters(self.unit_letters, topology.units),
-                                             distances, parked)))
+                                             distances, parked, copy.deepcopy(self.tip_profiles))))
 
     def apply(self, topology, default_map, identities, unit_names, layout, revision: int) -> None:
         topology.rebuild_routes(default_map.assigned().values())

@@ -42,4 +42,4 @@ def test_new_driver_obligation_during_reread_blocks_tip_pulls(rig, monkeypatch):
     out = c.select_tool(1)
     assert obligations == [1], state
     assert not out.ok, out
-    assert not any(name == 'unload_prep' for name, _, _ in p.calls), p.calls
+    assert not any(name in ('tip_heat', 'tip_segment') for name, _, _ in p.calls), p.calls

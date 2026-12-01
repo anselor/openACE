@@ -1,4 +1,5 @@
 """JSON document form of openACE runtime state, stored via Klipper save_variables in phase 2."""
+import copy
 from dataclasses import dataclass, field
 import math
 from typing import Any, Dict, Tuple
@@ -23,11 +24,13 @@ SCHEMA_VERSION = 1
 # 4 (2026-11-28): `unit_letters`, the stable display letter of each registered unit.
 # 5 (2026-11-30): `slot_distances` (each slot's learned hub and head distances, RB-25) and `parked`
 # (where openACE left a slot's filament out of rest). Both optional on read and additive on write.
-FEATURE_LEVEL = 5
+# 6 (2026-11-30): `tip_profiles` (TIP-01): the user's tip profiles, their material map entries and the
+# per-slot / per-hand-fed-head overrides. Optional on read and additive on write.
+FEATURE_LEVEL = 6
 
 _ROOT_KEYS = {"schema", "features", "layout", "wiring", "default_map", "identities", "loads",
               "units", "unit_identities", "registrations", "source_settings",
-              "unit_letters", "slot_distances", "parked"}
+              "unit_letters", "slot_distances", "parked", "tip_profiles"}
 _DEST_KEYS = {"head", "unit", "slot"}
 _IDENTITY_KEYS = {"material", "color", "nozzle_temp", "bed_temp", "name", "spool_id", "weight", "source",
                   "vendor", "line", "color_name"}
@@ -68,6 +71,26 @@ class RuntimeState:
     # None when the position is not known; `exact` when it was measured). A record of filament, not a
     # cache: a slot with no entry is at rest. Malformed entries read as an unknown position.
     parked: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # TIP-01: the user's tip profiles and selections (model/tip_profiles.py `TipProfileBook.to_state`).
+    # Saved state is their only home (owner rule: zero-config, no config sections).
+    tip_profiles: Dict[str, Any] = field(default_factory=dict)
+
+
+def tip_profiles_from(records):
+    """The saved tip-profile document, structurally: a mapping with only the known sections, each a
+    mapping. The book checks every profile and choice when it loads them, and names what it drops."""
+    from .tip_profiles import STATE_KEYS
+    if not isinstance(records, dict):
+        return {}
+    out = {}
+    for key in STATE_KEYS:
+        value = records.get(key)
+        if key == "revision":
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                out[key] = value
+        elif isinstance(value, dict):
+            out[key] = copy.deepcopy(value)
+    return out
 
 
 def _route_fields(key, entry, what):
@@ -324,6 +347,7 @@ def to_document(state: RuntimeState) -> Dict[str, Any]:
         "unit_letters": _unit_letters_from(state.unit_letters),
         "slot_distances": _slot_distances_from(state.slot_distances),
         "parked": _parked_from(state.parked),
+        "tip_profiles": tip_profiles_from(state.tip_profiles),
     }
 
 
@@ -372,7 +396,8 @@ def from_document(doc: Dict[str, Any]) -> RuntimeState:
                             _authority_from(doc, "source_settings", SOURCE_KEYS, validated_sources),
                             _unit_letters_from(doc.get("unit_letters")),
                             _slot_distances_from(doc.get("slot_distances")),
-                            _parked_from(doc.get("parked")))
+                            _parked_from(doc.get("parked")),
+                            tip_profiles_from(doc.get("tip_profiles")))
     except PersistenceError:
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as e:

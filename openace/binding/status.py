@@ -115,7 +115,9 @@ def build_status(store: StateStore, config: OpenACEConfig, ownership: Ownership,
                    "hand_loaded": h.id in hand,
                    # the head sensor read now: True filament, False none, None no presence sensor or unreadable
                    "sensor": (sensors or {}).get(h.id),
-                   "contents": head_contents(store.loaded.get(h.id), (sensors or {}).get(h.id))}
+                   "contents": head_contents(store.loaded.get(h.id), (sensors or {}).get(h.id)),
+                   # TIP-01: the tip profile chosen for this hand-fed head, or null (override only)
+                   "tip_profile": (getattr(store, "tip_profiles", None) or {}).get("heads", {}).get(h.id)}
                   for h in topo.heads.values()],
         "units": [{"id": u.id, "generation": u.generation, "binding": u.binding, "slots": u.slots,
                    "name": store.unit_names.get(u.id, u.id),

@@ -1,0 +1,252 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "RB-28: openACE never asks what is in a head (proposed)",
+    "quality_profile": "showcase"
+  },
+  "lanes": [
+    {
+      "id": "trigger",
+      "label": "Load, swap or Resume"
+    },
+    {
+      "id": "identify",
+      "label": "P1 identify the occupant"
+    },
+    {
+      "id": "unload",
+      "label": "Unload the occupant"
+    },
+    {
+      "id": "clear",
+      "label": "P2 stuck filament"
+    },
+    {
+      "id": "done",
+      "label": "Carry on"
+    },
+    {
+      "id": "alerts",
+      "label": "Pause with an alert",
+      "variant": "exception"
+    }
+  ],
+  "mainPath": [
+    "request",
+    "known",
+    "unloadocc",
+    "sensorclear",
+    "loadnew"
+  ],
+  "nodes": [
+    {
+      "id": "request",
+      "lane": "trigger",
+      "col": 0,
+      "type": "frontend",
+      "label": "Request",
+      "sublabel": "head has filament",
+      "width": 150
+    },
+    {
+      "id": "known",
+      "lane": "trigger",
+      "col": 1,
+      "type": "security",
+      "label": "Source known?",
+      "sublabel": "record names a slot",
+      "width": 150
+    },
+    {
+      "id": "probe",
+      "lane": "identify",
+      "col": 1,
+      "type": "backend",
+      "label": "Push 20, pull 20",
+      "sublabel": "each slot, before heat",
+      "width": 150
+    },
+    {
+      "id": "classify",
+      "lane": "identify",
+      "col": 2,
+      "type": "security",
+      "label": "One stalls both ways?",
+      "sublabel": "others free or wedged",
+      "width": 150
+    },
+    {
+      "id": "unloadocc",
+      "lane": "unload",
+      "col": 3,
+      "type": "backend",
+      "label": "Inlet-clear pull-back",
+      "sublabel": "at most 50 mm",
+      "width": 150
+    },
+    {
+      "id": "sensorclear",
+      "lane": "unload",
+      "col": 4,
+      "type": "security",
+      "label": "Sensor clears?",
+      "sublabel": "head filament sensor",
+      "width": 150
+    },
+    {
+      "id": "purge",
+      "lane": "clear",
+      "col": 4,
+      "type": "backend",
+      "label": "Runout purge",
+      "sublabel": "push the piece through",
+      "width": 150
+    },
+    {
+      "id": "purgeclear",
+      "lane": "clear",
+      "col": 5,
+      "type": "security",
+      "label": "Sensor clears?",
+      "sublabel": "extra runout purge",
+      "width": 150
+    },
+    {
+      "id": "localize",
+      "lane": "done",
+      "col": 4,
+      "type": "backend",
+      "label": "Localize broken slot",
+      "sublabel": "before the next load",
+      "width": 150
+    },
+    {
+      "id": "loadnew",
+      "lane": "done",
+      "col": 5,
+      "type": "cloud",
+      "label": "Load requested slot",
+      "sublabel": "or Resume",
+      "width": 150
+    },
+    {
+      "id": "alertid",
+      "lane": "alerts",
+      "col": 2,
+      "type": "external",
+      "label": "Could not identify",
+      "sublabel": "next press retries",
+      "width": 150
+    },
+    {
+      "id": "alertbroken",
+      "lane": "alerts",
+      "col": 5,
+      "type": "external",
+      "label": "Broken filament",
+      "sublabel": "or faulty sensor",
+      "width": 150
+    }
+  ],
+  "edges": [
+    {
+      "from": "request",
+      "to": "known",
+      "variant": "emphasis"
+    },
+    {
+      "from": "known",
+      "to": "unloadocc",
+      "label": "yes",
+      "variant": "emphasis"
+    },
+    {
+      "from": "known",
+      "to": "probe",
+      "label": "no"
+    },
+    {
+      "from": "probe",
+      "to": "classify"
+    },
+    {
+      "from": "classify",
+      "to": "unloadocc",
+      "label": "yes"
+    },
+    {
+      "from": "classify",
+      "to": "alertid",
+      "label": "no",
+      "variant": "security",
+      "role": "error"
+    },
+    {
+      "from": "unloadocc",
+      "to": "sensorclear",
+      "variant": "emphasis"
+    },
+    {
+      "from": "sensorclear",
+      "to": "loadnew",
+      "label": "yes",
+      "variant": "emphasis"
+    },
+    {
+      "from": "sensorclear",
+      "to": "purge",
+      "label": "no"
+    },
+    {
+      "from": "purge",
+      "to": "purgeclear"
+    },
+    {
+      "from": "purgeclear",
+      "to": "localize",
+      "label": "yes"
+    },
+    {
+      "from": "localize",
+      "to": "loadnew"
+    },
+    {
+      "from": "purgeclear",
+      "to": "alertbroken",
+      "label": "no",
+      "variant": "security",
+      "role": "error"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "P1 classification",
+      "items": [
+        "Moves forward and back: free slot",
+        "Stalls forward, moves back: wedged at a hub, now cleared",
+        "Stalls both ways: the occupant",
+        "Anything else: alert"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Never ask",
+      "items": [
+        "Records keep their source through every interruption",
+        "Alerts say what openACE saw, never ask what is in the head",
+        "Every outcome is a pause, never a cancel"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Bounds",
+      "items": [
+        "P1 is net zero per slot (20 mm)",
+        "P2 pulls back at most 50 mm",
+        "Purge at most 2 x runout_purge_mm"
+      ]
+    }
+  ]
+}

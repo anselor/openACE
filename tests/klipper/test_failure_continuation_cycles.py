@@ -92,14 +92,13 @@ def test_public_paused_unload_failure_keeps_required_tool_and_resume_reloads(rig
     # move so unload's real fresh park verification can reach tip shaping.
     park = r.printer.lookup_object('gcode_macro _OPENACE_ZRU_PARK')
     park.on_call = lambda command: gcode.run_script_from_command('G1 X-13 Y80')
-    original = actions.unload_prep
-    monkeypatch.setattr(actions, 'unload_prep', lambda head, material, op:
-                        OpResult(False, op, 'injected tip-shape refusal'))
+    original = actions.save_tip_state
+    monkeypatch.setattr(actions, 'save_tip_state', lambda head, op: (False, 'injected tip-shape refusal'))
     with pytest.raises(FakeCommandError, match='injected tip-shape refusal'):
         r.run('OPENACE_UNLOAD HEAD=h0')
     assert pr.is_paused and r.obj.resume_transaction.pending.required_tool == 0
     assert r.obj.store.loaded.get('h0').state == 'unknown'
-    monkeypatch.setattr(actions, 'unload_prep', original)
+    monkeypatch.setattr(actions, 'save_tip_state', original)
     # Person removes the interrupted strand; no inferred automatic park.
     r.printer.lookup_object('filament_switch_sensor filament0').set(False)
     r.run('OPENACE_RECOVER HEAD=h0')

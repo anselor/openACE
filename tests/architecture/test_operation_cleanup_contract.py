@@ -1,3 +1,4 @@
+from tests.coordinator.rig_helpers import pairs_unload
 import pytest
 
 from openace.interfaces.types import ASSIST_BUFFER, AssistCaps, Event, EventKind, OpResult
@@ -52,7 +53,10 @@ def _abort_during_feed(rig, monkeypatch, unresolved=False):
 
 def test_successful_swap_releases_selection_but_keeps_distinct_assist_lease(rig, monkeypatch):
     c, unit = rig["coord"], rig["unit"]
-    unit.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True))
+    unit.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True, rollback=True))
+    # An ACE 2 pays filament out for the tip-shape pulls (rollback assist); the reverse after the
+    # tip shape keeps the paired steps these fixtures model.
+    pairs_unload(c)
     counts = _count_printer_operations(rig["printer"], monkeypatch)
     first = c.select_tool(0)
     assert first.ok, first.reason
@@ -132,7 +136,10 @@ def test_failed_recovery_keeps_original_hold_and_question_without_partial_releas
 
 def test_failed_persistent_assist_stop_keeps_uncertain_owner_lease_and_obligation(rig, monkeypatch):
     c, unit = rig["coord"], rig["unit"]
-    unit.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True))
+    unit.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True, rollback=True))
+    # An ACE 2 pays filament out for the tip-shape pulls (rollback assist); the reverse after the
+    # tip shape keeps the paired steps these fixtures model.
+    pairs_unload(c)
     assert c.select_tool(0).ok
     owner = c.buffer_owners["h0"]["id"]
     monkeypatch.setattr(unit, "assist", lambda slot, enabled, op: OpResult(False, op, "refused"))

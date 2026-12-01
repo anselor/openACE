@@ -41,10 +41,10 @@ the labels ("ACE A is disconnected", "Slot A2 is not feeding").
 | `retired_warnings` | list of strings | Up to 8 exact console error texts (without the leading `!! `) that openACE raised for conditions since resolved: the print resumed, the job ended, or an idle load succeeded. Remove a warning from your list when its text equals one of these; leave every other warning alone. A text raised again for a live problem leaves this list at once. |
 | `unclaimed_candidates` | int | Number of unclaimed USB candidates with a serial or path. Show Adopt when positive. Full candidates stay in the on-demand editor lookup. |
 | `editor_revision` | int | Moves when anything an editor shows changes (filament identities, unit names, discovery candidates, wiring, the configured map). An open editor re-reads its lookup when it moves; progress and busy changes never move it. |
-| `features` | list of strings | What this build supports beyond the base contract: `"slot_position"` (`units[].slots[].position`), `"jog"` (`OPENACE_JOG`), `"unit_remove_unmap"` (`OPENACE_UNIT_REMOVE UNIT= UNMAP=1`), `"labels"` (unit letters and slot labels: `units[].label`, `units[].slots[].label`, `heads[].source_label`, and `label` on `openace_editor` units and candidates), `"feed_unit"` (a head's `feed` and `contents` say `unit`, not `ace`, and the maintenance commands are `OPENACE_UNIT_RETRACT` / `OPENACE_UNIT_FEED`; a screen built for this must not pair with a build that lacks it), `"adopt_unit"` (`tool_maps.adopt_unit`, `OPENACE_UNIT_ADOPT` and `slots` on `openace_editor.candidates[]`). Show a control only when its name is present; an absent key or name means not supported. |
+| `features` | list of strings | What this build supports beyond the base contract: `"slot_position"` (`units[].slots[].position`), `"jog"` (`OPENACE_JOG`), `"unit_remove_unmap"` (`OPENACE_UNIT_REMOVE UNIT= UNMAP=1`), `"labels"` (unit letters and slot labels: `units[].label`, `units[].slots[].label`, `heads[].source_label`, and `label` on `openace_editor` units and candidates), `"feed_unit"` (a head's `feed` and `contents` say `unit`, not `ace`, and the maintenance commands are `OPENACE_UNIT_RETRACT` / `OPENACE_UNIT_FEED`; a screen built for this must not pair with a build that lacks it), `"adopt_unit"` (`tool_maps.adopt_unit`, `OPENACE_UNIT_ADOPT` and `slots` on `openace_editor.candidates[]`). `"tip_profiles"` (openACE shapes its own tips: `units[].slots[].tip_profile`, `heads[].tip_profile`, `printer.openace.tip_shaping` and the `OPENACE_TIP_*` commands; see "Tip shaping" below). Show a control only when its name is present; an absent key or name means not supported. |
 | `job` | object | `active`: a print owns routing. `paused_tool`: the tool RESUME will retry, or null. `resuming`: null, or where an accepted RESUME is: `"filament"` while openACE retries or re-selects filament, then `"printer"` while the printer's own resume heats and returns to the print; null again when the file is running or the resume failed (feature `job_resuming`). `tools`: the ACTIVE print's map (same row shape as `tools`), present only while a job is active; it can differ from the configured map. |
 | `units[]` | list | `id`, `label` (the unit's display letter, `"A"`), `name`, `connected`, `dryer` (has one), `slots[]`. |
-| `units[].slots[]` | list | `index`, `label` (`"A2"`: the unit's letter and the 1-based slot number), `present` (true / false / null = unknown or unit disconnected), `head` (the physical head this slot's tube goes to, or null; independent of any tool), `position` (feature `slot_position`, see below), and the filament summary `material`, `color`, `name`, `vendor`, `temp`. |
+| `units[].slots[]` | list | `index`, `label` (`"A2"`: the unit's letter and the 1-based slot number), `present` (true / false / null = unknown or unit disconnected), `head` (the physical head this slot's tube goes to, or null; independent of any tool), `position` (feature `slot_position`, see below), `tip_profile` (feature `tip_profiles`: the tip profile chosen for this slot, or null), and the filament summary `material`, `color`, `name`, `vendor`, `temp`. |
 | `heads[]` | list | `id`, `feed` (`unit` when a filament unit slot is assigned to the head, `direct` when it is fed by hand; was `ace` before 2026-11-28), `state`, `source`, `source_label` (`"A2"` when `source` is a unit slot; null for a hand-fed head or no source), `sensor` (head filament sensor: true / false / null), `can`, and the filament summary of what it holds. |
 | `heads[].state` | string | `loaded`, `empty`, `in_transit` (a change is under way or was interrupted; `source` names the only filament that can be in the head), `unknown`. |
 | `heads[].can` | list | Actions the backend will accept for this head now. `["load", "unload"]` for an ACE-fed `in_transit` head (a Load of the same slot feeds it on; a Load of any other slot of the head first brings the interrupted filament back and withdraws it clear of the hub, then loads; Unload withdraws it); `["unload"]` for a `loaded` one whose sensor does not read clear; else `[]`. An `empty` head accepts a load as before (not listed here). This is the admission fact for a screen: do not also gate on the legacy `openace.loaded[].verified`. A load remembered across a restart is corroborated against the head sensor by openACE when the operation starts. |
@@ -65,6 +65,30 @@ Fixtures: `openace_ui.idle.json`, `openace_ui.running.json` (a select in progres
 `openace_ui.paused.json` (feed failed after retries, RESUME available), `openace_ui.disconnected.json`
 (the delta from idle when the unit drops: `connected` false, every `present` null, tools blocked,
 attention set).
+
+## Tip shaping (feature `tip_profiles`)
+
+openACE shapes the tip itself before every ACE unload, from the shared recipe
+(`docs/reference/tip-shaping-recipe.md`). The existence of `printer.openace.tip_shaping` means exactly
+that: a screen does not run its own tip-shaping macro on an openACE-managed head. The old hooks
+`_OPENACE_ROLLBACK_ASSIST_ON` / `_OFF` are inert ("openACE shapes its own tips; ignored") for at least one
+release; a screen guards its calls on the command being registered.
+
+- `openace_ui`: `units[].slots[].tip_profile` and `heads[].tip_profile`: the profile chosen for that slot
+  or hand-fed head, or null (the choice only; what an unload would use also depends on the material).
+- `printer.openace.tip_shaping` (example: `openace.tip_shaping.json`): `recipe_version`,
+  `profiles_revision` (bumped by any profile or choice change: re-read the moves then),
+  `available` / `unavailable_reason`, `profiles[]` (`name`, `label`, `builtin`, `net_retract_mm`,
+  `forward_mm`, `reverse_mm`, `unload_temp_c`, `fan` (null), `duration_s`, `in_use_by[]` of
+  `{kind: "material"|"slot"|"head", id, label}`; no move lists), `material_map` (material key → profile),
+  `last` (`head`, `head_label`, `profile`, `net_mm`, `target_c`, `result` `running`|`done`|`stopped`|`failed`,
+  `reason` in plain words) or null.
+- Commands: `OPENACE_TIP_PROFILE_SET NAME= [FROM=] [MOVES=] [TEMP=]`, `OPENACE_TIP_PROFILE_DELETE NAME=`,
+  `OPENACE_TIP_PROFILE_GET [NAME=]` (one JSON line, with the moves as `"E@F,...,|,..."`),
+  `OPENACE_TIP_SELECT MATERIAL=|SLOT=|HEAD= PROFILE=<name>|DEFAULT` (see docs/commands.md). A refusal
+  is a plain sentence naming the head ("Head 2: move 1 (50 mm/s) is faster than ...").
+- While a stop is being obeyed during a tip shape, the screen can say "Stopping after the current
+  move": it takes effect at the next move boundary (up to about 12 s on the slow PLA pull).
 
 ## `openace_progress` — the running operation
 

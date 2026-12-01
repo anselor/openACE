@@ -34,8 +34,8 @@ def test_same_head_swap_unloads_at_old_temp_then_loads(rig):
     rig["printer"].subscribe(lambda e: seen.append((e.kind, e.op_id, e.data.get("op"), dict(rig["printer"].snapshot().temps))))
     out = rig["coord"].select_tool(1)     # T1 -> h0<-ace0:1 (PETG 240)
     assert out.ok, out.reason
-    unload = [x for x in seen if x[2] == "unload_prep"][0]
-    assert abs(unload[3]["h0"][0] - 210) < 1.0                # unload happened at PLA temperature
+    unload = [x for x in seen if x[2] == "tip_segment"][0]
+    assert abs(unload[3]["h0"][0] - 250) < 1.0                # tip shaped at the recipe's PLA unload temperature
     assert rig["loaded"].get("h0").destination == Destination("h0", "ace0", 1)
     assert abs(rig["printer"].snapshot().temps["h0"][0] - 240) < 1.0
 

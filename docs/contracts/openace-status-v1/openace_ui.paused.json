@@ -18,7 +18,8 @@
     "job_resuming",
     "labels",
     "adopt_unit",
-    "slot_position"
+    "slot_position",
+    "tip_profiles"
   ],
   "heads": [
     {
@@ -33,6 +34,7 @@
       "source_label": null,
       "state": "loaded",
       "temp": 220,
+      "tip_profile": null,
       "vendor": "IC3D"
     },
     {
@@ -50,6 +52,7 @@
       "source_label": "A2",
       "state": "in_transit",
       "temp": 220,
+      "tip_profile": null,
       "vendor": "ELEGOO"
     }
   ],
@@ -93,6 +96,7 @@
           "position": "rest",
           "present": true,
           "temp": 220,
+          "tip_profile": null,
           "vendor": "eSUN"
         },
         {
@@ -105,6 +109,7 @@
           "position": "rest",
           "present": true,
           "temp": 220,
+          "tip_profile": null,
           "vendor": "ELEGOO"
         },
         {
@@ -117,6 +122,7 @@
           "position": "rest",
           "present": false,
           "temp": 0,
+          "tip_profile": null,
           "vendor": ""
         },
         {
@@ -129,6 +135,7 @@
           "position": "rest",
           "present": null,
           "temp": 0,
+          "tip_profile": null,
           "vendor": ""
         }
       ]

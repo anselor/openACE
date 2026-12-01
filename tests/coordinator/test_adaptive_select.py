@@ -1,3 +1,4 @@
+from tests.coordinator.rig_helpers import pairs_unload
 from openace.interfaces.types import ASSIST_BUFFER, AssistCaps
 """Adaptive decisions are integrated into real select/capture/load, not a separate trial."""
 from types import SimpleNamespace
@@ -10,7 +11,10 @@ def setup(rig):
     observed_unit(u,rig['clock'])
     u.observed_reverse=dict(decoder_mm=-5,motor_length_mm=5,motor_steps=60)
     u.observed_feed=dict(decoder_mm=5,motor_length_mm=5,motor_steps=60)
-    u.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True))
+    u.declare(assist=AssistCaps(kind=ASSIST_BUFFER, required_while_loading=True, rollback=True))
+    # An ACE 2 pays filament out for the tip-shape pulls (rollback assist); the reverse after the
+    # tip shape keeps the paired steps these fixtures model.
+    pairs_unload(c)
     calls,probes = [],[]
     def probe(d,op,serial,time_s,frozen,**kw):
         calls.append(('probe',d.slot))
@@ -196,7 +200,7 @@ def test_unknown_head_with_present_inlet_pauses_for_attribution_before_anything_
     # Operator decision 2026-10-04: a head emptied by hand is settled by a plain RECOVER (sensor clear).
     assert all(x in out.reason for x in ('head h0','CONFIRM=1','FORGET=1','by hand and run OPENACE_RECOVER HEAD=h0;')),out
     assert calls==[]
-    assert not [name for name,_,_ in p.calls if name in ('park','unload_prep','extrude','finish_load')],p.calls
+    assert not [name for name,_,_ in p.calls if name in ('park','tip_heat','tip_segment','extrude','finish_load')],p.calls
     assert c.paused and c.paused['stage']=='attribution' and c.paused['tool']==1
     assert c.loaded.get('h0').state=='unknown'
     assert c.adaptive_status['state']=='unattributed'

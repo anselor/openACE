@@ -26,14 +26,6 @@ def test_another_slots_stranded_feed_is_withdrawn_before_the_requested_slot_feed
             sensor.set(True)
         return out
     r.device._start_move = motion
-    tip = r.printer.lookup_object('gcode_macro _TIP_SHAPE_RETRACT')
-    prep = r.printer.lookup_object('gcode_macro _OPENACE_ZRU_UNLOAD_PREP')
-
-    def tip_call(gcmd):
-        tip.variables['result'] = 'pla'
-        h = r.printer.lookup_object('heaters').heater('extruder')
-        h.current = h.target = 250
-    prep.on_call = tip_call
     # What a Stop during slot 2's feed leaves on disk: slot 2 incoming, sensor clear.
     r.obj.store.loaded.mark_in_transit('h0', Destination('h0', 'ace0', 1),
                                        FilamentIdentity('PLA', '', 210, 60))

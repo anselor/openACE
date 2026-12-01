@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-11-30T18:45:42-05:00",
+  "updated_at": "2026-11-30T20:07:01-05:00",
   "readiness": "R0: core works on hardware; remaining work is learned slot distances (RB-25), audit batch 2 and the owner's hand tests",
   "focus": [
     "2026-11-30: RB-25 passed its Head 4 hardware run without the owner (hub learned, Waiting at hub, swaps first try, stop during unload); GEN-04 dry-run pause/resume passed; WM+ dc-3 walked.",
@@ -7,7 +7,7 @@
   ],
   "facts": {
     "Code line": "Branch `rebuild`, based on the 2026-10-19 code that printed 15 swaps. About 28k lines against the abandoned candidate's 63k. Worktree: .worktrees/rebuild. The previous tracker is kept as status.codex-20261126.json.",
-    "Installed on the printer": "~/openace-rebuild revision a481e3a (rebuild + RB-25 + GEN-04 + RB-27 + RB-29 + PLA tip-net fix). WM+ dc-3 (r5/rebuild 8fe71b3). Heads 1 and 3 hand-fed and loaded; Head 2 empty (A2 just past the hub); Head 4 empty (A3 near rest, B1 behind the hub). ACE B dryer running (owner).",
+    "Installed on the printer": "~/openace-rebuild revision 25f401a (rebuild + RB-25 + GEN-04 + RB-27 + RB-29 + PLA tip-net fix + AUD-04). WM+ dc-3 (r5/rebuild 8fe71b3). Heads 1 and 3 hand-fed and loaded; Head 2 empty (A2 just past the hub); Head 4 empty (A3 near rest, B1 behind the hub). ACE B dryer running (owner).",
     "Test suite": "3,192 tests passing (2 xfail, 1 non-strict xpass) on the integration branch wip/r0-int (about 7 minutes).",
     "Printer layout": "Head 2: A1, A2, A4 through a hub. Head 4: A3 and B1. Heads 1 and 3 hand-fed. Labels: units ACE A/B, slots A1..B4, heads 1-4.",
     "Test setting": "Load extrusion is 100 mm (openace.cfg `variable_load_mm`). Do NOT lower it to save filament: about 80 mm of it is travel from the gears to the nozzle, and the unload arithmetic depends on it (15 mm caused the Head 2 failure on 2026-11-27).",
@@ -464,11 +464,11 @@
     },
     {
       "id": "AUD-04",
-      "state": "todo",
+      "state": "done",
       "area": "Core",
       "title": "Remove the qualification/measurement leftover",
       "detail": "A development bench tool still in the product: nothing reads its results, but an open or aborted trial blocks tool changes, edits and RESUME. Size: 2,200 lines in qualify.py/measure.py, 32 test files, and the probe tests use trials as fixtures. Not done unattended.",
-      "next": "Daytime refactor: remove the feature or cut every hold it places on normal operation.",
+      "next": "Removed (qualify.py, measure.py, OPENACE_QUALIFY, trial holds, assist_pull/preflight interfaces; ~8,700 lines), reviewed, merged and deployed as 25f401a on 2026-11-30. WM+ confirmed nothing reads the removed fields.",
       "evidence": [
         "docs/analysis/2026-11-28-refusal-audit/editing-and-qualify.md"
       ],
@@ -507,11 +507,11 @@
     },
     {
       "id": "REL-04",
-      "state": "todo",
+      "state": "working",
       "area": "Release",
       "title": "openACE config must not hard-depend on WM+ macros",
       "detail": "openace-zr_ultra.cfg references wmp_recovery, _WMP_HOME_Z_BOTTOM and _TIP_SHAPE_RETRACT, which blocks removing WM+ while openACE stays. Tip shaping needs porting with hardware qualification (a wrong tip jams a head).",
-      "next": "openACE-owned fallback, tested on hardware.",
+      "next": "Covered by the TIP-01 design: only two WM+-only dependencies (tip-shape macros, unhomed park homing); both become openACE-owned or refused without WM+.",
       "evidence": [],
       "accept": [],
       "epic": "EP-13",
@@ -1543,7 +1543,7 @@
       "area": "Recovery",
       "title": "openACE never asks the person what is in a head",
       "detail": "Owner 2026-11-30: 'We should never be asking the user what happened. We're managing filaments and if we've lost track of what we've done that's a serious problem.' The CONFIRM=1 / FORGET=1 / EMPTY=1 head-attribution questions (adaptive_flow.py:41, select.py ~580-610/1312-1322/1427/2734, unload_only.py:51/53) must be replaced by evidence: records kept through every interruption, sensors, and probes (as RB-25 localisation does).",
-      "next": "Design passed seven adversarial review rounds (wip/rb28, docs/design/2026-11-30-never-ask-head-contents.md). Waiting for the owner's answers to Q1-Q10, then implementation plan, review, build.",
+      "next": "Design signed off 2026-12-01 after owner answers (docs/design/2026-11-30-never-ask-head-contents.md; flowchart docs/diagrams/openace-head-contents.html). Implementation plan §8 (14 steps) starts after TIP-01 merges.",
       "accept": [
         "No openACE text asks which filament is in a head; each former case resolves itself on the next press."
       ],
@@ -1567,11 +1567,11 @@
     },
     {
       "id": "TIP-01",
-      "state": "todo",
+      "state": "working",
       "area": "Roadmap",
       "title": "Per-material and user-defined tip shaping",
       "detail": "Owner 2026-11-30: R1. Tip shaping per material, and user-defined profiles; ships with openACE (no WM+ macro dependency, see REL-04). Owner 2026-11-30: WM+ and openACE keep parallel implementations (WM+ standalone; openACE when active, no _TIP_SHAPE_* calls), but refinement must give one shared recipe: a versioned recipe document, a machine-readable table in each repo with the version, and a drift test each side. WM+ research: Wondermaker_plus-archive/research-20261130/tip-shaping-and-purge.md.",
-      "next": "Design.",
+      "next": "Design approved after two review rounds (docs/design/2026-11-30-tip-shaping-and-wmplus-independence.md); implementation in progress on wip/tip01-impl. WM+ coexistence guard done (r5/rebuild e86b1bc).",
       "accept": [],
       "evidence": [
         "2026-11-30: recipe v1 published (docs/reference/tip-shaping-recipe.md, 13f0364); WM+ mirrors it with a drift test (12/12). Found openACE PLA tip net 57 -> 110 (the 57 was the abs branch); confirmed on the printer's installed macro; fixed and deployed as a481e3a."
@@ -2038,10 +2038,6 @@
     }
   ],
   "owner": [
-    {
-      "task": "RB-28",
-      "text": "Answer Q1-Q10 for 'never ask what is in a head' (in the conversation)."
-    },
     {
       "task": "RB-25",
       "text": "Reload B1's spool (run it out until the ACE shows B1 empty, let it load again) so B1 learns its distances; or approve the relative-rest option."

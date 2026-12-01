@@ -43,13 +43,15 @@ REQUIRED_PRINTER_METHODS = (
     "read_presence", "mounted",
 )
 OPTIONAL_PRINTER_METHODS = (
-    "unload_prep", "finish_load", "auto_unload_recipe", "preflight_auto_unload", "preflight_load",
+    "finish_load", "auto_unload_recipe", "preflight_load",
     "extrude", "retract", "at_park",
     "quiet_sensor", "restore_sensor", "mount_evidence", "sensor_modes", "sensor_notes",
     "capture_resume_state", "restore_resume_state", "verify_print_ready", "prepare_resume_handoff",
     "is_safety_exception", "prepare_return_state", "capture_interrupt_state", "capture_print_intent",
     "bind_interrupt_state", "restore_wait_target",
     "run_checked_temperature_wait", "wait_for_physical_heater", "min_extrude_temp",
+    "tip_limits", "heat_and_settle", "save_tip_state", "run_tip_segment", "restore_tip_state",
+    "is_shutdown", "home_axes",
 )
 
 
@@ -141,7 +143,7 @@ class Printer(Protocol):
         ...
 
     def preflight(self, actions) -> List[str]:
-        """Every reason the named actions (change_tool, park, unload_prep, purge, wipe) could not be
+        """Every reason the named actions (change_tool, park, purge, wipe) could not be
         carried out, found BEFORE anything moves: a missing macro, an unqualified token, an unchecked
         unit. Empty = nothing wrong. Each problem names what to fix."""
         ...
@@ -156,6 +158,13 @@ class Printer(Protocol):
 
     def park(self, head: str, op_id: str) -> OpResult:
         """Move the mounted head to the target's filament-change position; never unmount it."""
+        ...
+
+    def home_axes(self, head: str, axes, op_id: str) -> OpResult:
+        """Home whichever of `axes` are not homed, with the printer's own homing routine (which routine
+        is the target's business). ACTION_DONE / ACTION_FAILED with `op` "home"; done at once when
+        nothing needs homing. Refused (failed, never raised) inside a print. Called before every park;
+        absent: the park itself decides what an unhomed printer means."""
         ...
 
     def feed_positions(self, head: str) -> int:
@@ -193,28 +202,52 @@ class Printer(Protocol):
 
     # ------------------------------------------------------------------ capability-gated
     # The coordinator looks each of these up with `getattr(..., None)`. Absence means one of two
-    # things, stated per method below: the OPERATION that needs it refuses by name (unload_prep,
+    # things, stated per method below: the OPERATION that needs it refuses by name (tip shaping,
     # finish_load, extrude, retract, auto_unload_recipe, at_park,
     # ...), or the CHECK it would add is simply not made (preflight_load, quiet_sensor /
     # restore_sensor, mount_evidence, sensor_modes / sensor_notes). A target without a runout sensor
     # to quiet is therefore fine; a target that has one but omits quiet_sensor will have it fire
     # mid-change.
 
-    def unload_prep(self, head: str, material: str, op_id: str) -> OpResult:
-        """Tip shaping / the vendor's unload preparation for `material`. Without it no ACE unload."""
+    # ---- tip shaping (TIP-01): openACE's coordinator runs the sequence; the target only runs moves.
+    def tip_limits(self, head: str):
+        """`(HeadLimits, "")` (openace/domain/tip_recipe.py): the head's extrude-only distance and
+        speed limits, load and capture distances and heater range; or `(None, why not readable)`."""
+        ...
+
+    def heat_and_settle(self, head: str, target_c: float, op_id: str, abort_check: Callable = None,
+                        timeout_s: float = 300.0, settle_s: float = 3.0, band_c: float = 2.0) -> OpResult:
+        """Heat or cool the head to `target_c` through the physical heater, and settle within `band_c`
+        for `settle_s`. Polls `abort_check`; ACTION_DONE / ACTION_FAILED with `op` "tip_heat"
+        (`stopped` True in the data when a stop ended it)."""
+        ...
+
+    def save_tip_state(self, head: str, op_id: str) -> Tuple[bool, str]:
+        """Save the print's G-code state once, before the first segment."""
+        ...
+
+    def run_tip_segment(self, head: str, moves, op_id: str) -> OpResult:
+        """Run `moves` ((E mm, F mm/min, dwell s), ...) back to back at 100 % speed and flow, relative
+        E, with a stop checkpoint between moves, then a barrier. ACTION_DONE / ACTION_FAILED with `op`
+        "tip_segment". Never saves or restores state itself."""
+        ...
+
+    def restore_tip_state(self, head: str, op_id: str) -> Tuple[bool, str]:
+        """Restore the state `save_tip_state` saved (no move), on every exit; not after a shutdown."""
         ...
 
     def finish_load(self, head: str, purge_mm3: float, op_id: str) -> OpResult:
         """Purge `purge_mm3` and wipe after a load. Without it no load completes."""
         ...
 
-    def auto_unload_recipe(self, head: str, material: str):
-        """The target's unload recipe for `material` (remainders, classes) for the automatic ACE
-        retract, or a reason it has none."""
+    def auto_unload_recipe(self, head: str, profile):
+        """`({"remainders": {profile name: mm}, "profile": name}, problems)`: what the extruder still
+        retracts after `profile`'s tip shape on this head (`load_mm + capture_mm + margin - net`), and
+        every target prerequisite of the automatic unload that is missing."""
         ...
 
-    def preflight_auto_unload(self, head: str, material: str) -> List[str]:
-        """Every reason the automatic unload could not run for `material`, before it begins."""
+    def is_shutdown(self) -> bool:
+        """Whether the printer has shut down (no G-code may be sent: tip shaping restores nothing)."""
         ...
 
     def extrude(self, head: str, mm: int, op_id: str) -> OpResult:
