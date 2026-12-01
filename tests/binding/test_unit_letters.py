@@ -91,7 +91,7 @@ def test_a_malformed_saved_letter_never_makes_the_document_unreadable():
 
 def test_config_declared_units_have_letters_too():
     from openace.binding.config_model import build_topology, parse_config
-    cfg, heads, units = parse_config({"printer_adapter": "zr_ultra"}, {"h0": {"extruder": "extruder"}},
+    cfg, heads, units = parse_config({"printer_adapter": "zr_ultra"}, {"h0": {"extruder": "extruder", "toolhead_sensor": "filament_switch_sensor filament0"}},
                                      {"ace1": {"generation": "ace2", "usb_serial": "Y"},
                                       "ace0": {"generation": "ace2", "usb_serial": "X"}})
     store = StateStore(build_topology(heads, units), cfg.max_virtual_tools)
@@ -118,7 +118,7 @@ def ui(store, **over):
 def test_the_screen_status_publishes_the_labels():
     store = two_units()
     store.loaded.set("h1", HeadLoad.loaded(Destination("h1", "ace0", 1), FilamentIdentity("PLA"), Evidence.BOTH))
-    store.loaded.set("h0", HeadLoad.loaded(Destination("h0"), FilamentIdentity("PLA"), Evidence.USER_CONFIRMED))
+    store.loaded.set("h0", HeadLoad.loaded(Destination("h0"), FilamentIdentity("PLA"), Evidence.TOOLHEAD_SENSOR))
     doc = ui(store)
     json.dumps(doc)
     assert "labels" in FEATURES and "labels" in doc["features"]
@@ -129,7 +129,7 @@ def test_the_screen_status_publishes_the_labels():
     heads = {h["id"]: h for h in doc["heads"]}
     assert heads["h1"]["source"] == "ace0:1" and heads["h1"]["source_label"] == "B2"
     assert heads["h0"]["source"] == "external:h0" and heads["h0"]["source_label"] is None
-    store.loaded.set("h0", HeadLoad.empty(Evidence.USER_CONFIRMED))
+    store.loaded.set("h0", HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
     assert {h["id"]: h for h in ui(store)["heads"]}["h0"]["source_label"] is None
 
 

@@ -206,7 +206,7 @@ def test_a_held_stop_waits_for_one_pull_back_and_never_for_a_retry(rig):
     assert answers == [True]                                   # it was held
     assert not out.ok and reseats == []                        # and no retry, no forward re-seat
     assert not c.unload_status.get('retries')
-    assert c.paused['stage'] == 'unload'                       # the real failure, not "stopped"
+    assert c.paused['stage'] == 'retained'                     # the real failure (P2's alert), not "stopped"
     assert 'stopped' not in c.paused['reason'].lower()
     assert c.operator_stop is False
     assert not c.stop_deferred()

@@ -1,6 +1,7 @@
 """Track 1 I9 (M16): an assist-off stop that stays unconfirmed puts one top-severity alert in printer
 status, logged once, whatever print_stats says (review F9). The ACE 2 feeds without bound
 when nothing pulls (2026-09-19 incident), so the alert tells the operator to power the unit off."""
+from tests.klipper.klipper_helpers import remembered
 import json
 
 import pytest
@@ -110,7 +111,8 @@ def test_a_confirmed_stop_clears_the_alert(rig):
     r = assisted(rig)
     unconfirmed_assist_off(r)
     assert len(r.obj.get_status(0)['alerts']) == 1
-    r.run('OPENACE_RECOVER HEAD=h0 UNIT=ace0 SLOT=0 CONFIRM=1')
+    remembered(r.obj, 'h0', 'ace0', 0)
+    r.run('OPENACE_RECOVER HEAD=h0')
     assert 'h0' not in r.obj.coordinator.buffer_owners
     assert r.obj.get_status(0)['alerts'] == []
     assert len(alert_lines(r)) == 1

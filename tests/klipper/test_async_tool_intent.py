@@ -53,7 +53,7 @@ def test_async_fault_replays_requested_tool_without_reloading_previous_tool(rig,
         return SimpleNamespace(ok=True, stage='done', reason='')
     monkeypatch.setattr(host.routing, 'select', select)
     monkeypatch.setattr(host.coordinator, 'recover',
-                        lambda head=None: SimpleNamespace(ok=True, applied=[], questions=[]))
+                        lambda head=None: SimpleNamespace(ok=True, applied=[], waiting=[]))
     monkeypatch.setattr(host.coordinator, 'resume_destination_problems',
                         lambda d, **kwargs: ([] if host.store.loaded.get(d.head).destination == d
                                               else ['wrong filament source']))
@@ -150,7 +150,7 @@ def test_start_default_is_established_by_completion_not_previous_tool(
         return SimpleNamespace(ok=True, stage='done', reason='')
     monkeypatch.setattr(host.routing, 'select', select)
     monkeypatch.setattr(host.coordinator, 'recover',
-                        lambda head=None: SimpleNamespace(ok=True, applied=[], questions=[]))
+                        lambda head=None: SimpleNamespace(ok=True, applied=[], waiting=[]))
     monkeypatch.setattr(host.coordinator, 'resume_destination_problems',
                         lambda d, **kwargs: ([] if host.store.loaded.get(d.head).destination == d
                                               else ['wrong filament source']))

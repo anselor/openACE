@@ -164,14 +164,14 @@ def test_mount_hall_options_reach_the_adapter(rig):
 def test_a_malformed_mount_hall_band_is_a_config_error(band):
     with pytest.raises(ConfigError):
         parse_config({"printer_adapter": "zr_ultra", "mount_hall_band": band},
-                     {"h0": {"extruder": "extruder"}}, {})
+                     {"h0": {"extruder": "extruder", "toolhead_sensor": "filament_switch_sensor filament0"}}, {})
 
 
 def test_mount_hall_defaults_come_from_the_zr_ultra_target_not_the_config_model():
     """Separation batch A: the general model leaves them unset; the ZR-Ultra adapter supplies them."""
     from openace.binding.target import resolve_target
     from tests.klipper.loader import load_extra
-    cfg, _, _ = parse_config({"printer_adapter": "zr_ultra"}, {"h0": {"extruder": "extruder"}}, {})
+    cfg, _, _ = parse_config({"printer_adapter": "zr_ultra"}, {"h0": {"extruder": "extruder", "toolhead_sensor": "filament_switch_sensor filament0"}}, {})
     assert cfg.mount_hall is None and cfg.mount_hall_band is None
     adapter = load_extra("openace_adapter_zr_ultra").load_adapter()
     resolved = resolve_target(cfg, adapter.target_defaults())

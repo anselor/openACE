@@ -601,6 +601,9 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
                                hub_spring_mm=host.config.hub_spring_mm, preclear_mm=host.config.preclear_mm,
                                retract_mm=host.config.retract_mm,
                                runout_purge_mm=host.config.runout_purge_mm,
+                               tip_identify_push_mm=host.config.tip_identify_push_mm,
+                               tip_identify_moved_mm=host.config.tip_identify_moved_mm,
+                               tip_identify_step_mm=host.config.tip_identify_step_mm,
                                assisted_reverse_step_mm=host.config.assisted_reverse_step_mm,
                                fast_load_speed=host.config.fast_load_speed,
                                fast_load_fraction=host.config.fast_load_fraction,
@@ -610,7 +613,8 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
                                temp_tolerance=host.config.temp_tolerance,
                                ready_band_c=host.config.ready_band_c,
                                pump=bridge.pump,
-                               assist_fault=host._assist_fault, spool_spent=host.note_spool_spent)
+                               assist_fault=host._assist_fault, spool_spent=host.note_spool_spent,
+                               console=host.console_line)
     loaded = host.store.loaded if isinstance(getattr(host.store, "loaded", None), LoadedRegistry) \
         else LoadedRegistry(host.store.topology.heads)
     coordinator = Coordinator(host.store.topology, host.store.default_map, loaded, host.store.identities,
@@ -661,10 +665,10 @@ class RoutingAdapter:
         return self.coordinator.preheat_destination(self.selection_for(tool, destination),
                                                     float(target))
 
-    def recover(self, head, confirm):
+    def recover(self, head):
         """Recovery reads the same live state a selection does (R26)."""
         self.refresh()
-        return self.coordinator.recover(head, confirm)
+        return self.coordinator.recover(head)
 
     def refresh(self):
         """Re-point the coordinator at the store's LIVE objects.

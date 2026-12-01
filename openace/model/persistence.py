@@ -26,11 +26,18 @@ SCHEMA_VERSION = 1
 # (where openACE left a slot's filament out of rest). Both optional on read and additive on write.
 # 6 (2026-11-30): `tip_profiles` (TIP-01): the user's tip profiles, their material map entries and the
 # per-slot / per-hand-fed-head overrides. Optional on read and additive on write.
-FEATURE_LEVEL = 6
+# 7 (2026-12-01): `strands` (RB-28 P3: per head, the slot whose loose strand may still be in that head's
+# tube). Optional on read and additive on write.
+# 8 (2026-12-01): `dryer_derated` (per unit, the dryer target a person had set before openACE lowered it
+# for a print, and the lowered target), so it comes back after a restart too. Optional and additive.
+FEATURE_LEVEL = 8
 
 _ROOT_KEYS = {"schema", "features", "layout", "wiring", "default_map", "identities", "loads",
               "units", "unit_identities", "registrations", "source_settings",
-              "unit_letters", "slot_distances", "parked", "tip_profiles"}
+              "unit_letters", "slot_distances", "parked", "tip_profiles", "strands",
+              "dryer_derated"}
+_STRAND_KEYS = {"unit", "slot"}
+_DRYER_DERATED_KEYS = {"nominal", "cap"}
 _DEST_KEYS = {"head", "unit", "slot"}
 _IDENTITY_KEYS = {"material", "color", "nozzle_temp", "bed_temp", "name", "spool_id", "weight", "source",
                   "vendor", "line", "color_name"}
@@ -74,6 +81,11 @@ class RuntimeState:
     # TIP-01: the user's tip profiles and selections (model/tip_profiles.py `TipProfileBook.to_state`).
     # Saved state is their only home (owner rule: zero-config, no config sections).
     tip_profiles: Dict[str, Any] = field(default_factory=dict)
+    # RB-28 P3: per head, {"unit", "slot"} of a strand no slot grips that may still be in its tube.
+    strands: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # Per unit: {"nominal", "cap"} -- the dryer target a person had set, and the lower one openACE set
+    # while a print fed from that unit. Restored when no print feeds from it (dryer restore).
+    dryer_derated: Dict[str, Dict[str, int]] = field(default_factory=dict)
 
 
 def tip_profiles_from(records):
@@ -161,6 +173,8 @@ def validated_parked(key, entry):
     out, low = number(entry.get("out_mm"), "out_mm"), number(entry.get("low_mm"), "low_mm")
     back, start = number(entry.get("back_mm"), "back_mm"), number(entry.get("from_mm"), "from_mm")
     command = number(entry.get("cmd_mm"), "cmd_mm")
+    # RB-28 P1: how far occupant identification has left this slot behind where it started, capped.
+    net_back = number(entry.get("p1_net_back"), "p1_net_back")
     if command is not None and not (exact_at_rest(entry, out) and back is not None):
         raise PersistenceError("cmd_mm belongs with back_mm on an at-rest record")
     flags = {}
@@ -188,7 +202,8 @@ def validated_parked(key, entry):
         if out is None or low > out or (exact and not flags["approx"]):
             raise PersistenceError("low_mm needs an upper bound or an approximate position above it")
     record = {"head": head, "unit": unit, "slot": slot, "out_mm": out, "exact": exact}
-    for name, value in (("low_mm", low), ("back_mm", back), ("from_mm", start), ("cmd_mm", command)):
+    for name, value in (("low_mm", low), ("back_mm", back), ("from_mm", start), ("cmd_mm", command),
+                        ("p1_net_back", net_back)):
         if value is not None:
             record[name] = value
     for name in ("approx", "clean", "clear"):
@@ -268,7 +283,8 @@ def unrecognized_document_paths(doc):
     if isinstance(identities, dict):
         for key, value in identities.items():
             unknown(value, _UNIT_IDENTITY_KEYS, "unit_identities.%s." % key)
-    for section, keys in (("slot_distances", _SLOT_DISTANCE_KEYS), ("parked", _PARKED_KEYS)):
+    for section, keys in (("slot_distances", _SLOT_DISTANCE_KEYS), ("parked", _PARKED_KEYS),
+                          ("strands", _STRAND_KEYS), ("dryer_derated", _DRYER_DERATED_KEYS)):
         records = doc.get(section)
         if isinstance(records, dict):
             for key, value in records.items():
@@ -348,7 +364,40 @@ def to_document(state: RuntimeState) -> Dict[str, Any]:
         "slot_distances": _slot_distances_from(state.slot_distances),
         "parked": _parked_from(state.parked),
         "tip_profiles": tip_profiles_from(state.tip_profiles),
+        "strands": strands_from(state.strands),
+        "dryer_derated": dryer_derated_from(state.dryer_derated),
     }
+
+
+def strands_from(records):
+    """Canonical loose-strand markers. A malformed entry on a named head is KEPT as a marker (the safe
+    direction: the next load on that head probes first); one with no head is dropped."""
+    result = {}
+    if isinstance(records, dict):
+        for head, entry in sorted(records.items(), key=lambda item: str(item[0])):
+            if not isinstance(head, str):
+                continue
+            unit = entry.get("unit") if isinstance(entry, dict) else None
+            slot = entry.get("slot") if isinstance(entry, dict) else None
+            valid = isinstance(unit, str) and isinstance(slot, int) and not isinstance(slot, bool) and slot >= 0
+            result[head] = {"unit": unit, "slot": slot} if valid else {"unit": "", "slot": 0}
+    return result
+
+
+def dryer_derated_from(records):
+    """Canonical dryer-derate records: whole degrees, nominal above cap, both in 1..150. A malformed
+    entry is dropped (a dryer simply stays where it is), never a corrupt document."""
+    result = {}
+    if isinstance(records, dict):
+        for unit_id, entry in sorted(records.items(), key=lambda item: str(item[0])):
+            if not isinstance(unit_id, str) or not isinstance(entry, dict):
+                continue
+            nominal, cap = entry.get("nominal"), entry.get("cap")
+            if any(isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 150 for v in (nominal, cap)):
+                continue
+            if nominal > cap:
+                result[unit_id] = {"nominal": nominal, "cap": cap}
+    return result
 
 
 def _authority_from(doc, section, keys, validator):
@@ -397,7 +446,9 @@ def from_document(doc: Dict[str, Any]) -> RuntimeState:
                             _unit_letters_from(doc.get("unit_letters")),
                             _slot_distances_from(doc.get("slot_distances")),
                             _parked_from(doc.get("parked")),
-                            tip_profiles_from(doc.get("tip_profiles")))
+                            tip_profiles_from(doc.get("tip_profiles")),
+                            strands_from(doc.get("strands")),
+                            dryer_derated_from(doc.get("dryer_derated")))
     except PersistenceError:
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as e:

@@ -107,7 +107,7 @@ def test_unmeasured_recovery_after_device_fault(rig):
 
     report = coord.recover("h0")
 
-    assert report.ok, report.questions
+    assert report.ok, report.waiting
     assert any(call[0] == "stop" for call in unit.calls)
 
 

@@ -4,6 +4,7 @@ The failing target port publishes an accepted ACTION_FAILED/unknown-motion recei
 no Python/native exception is relabeled as that receipt. Source recovery and printer
 holds use public workflows. No coordinator, recovery result, or hold is fabricated.
 """
+from tests.klipper.klipper_helpers import remembered
 import json
 
 import pytest
@@ -75,7 +76,8 @@ def test_paused_manual_prime_unknown_motion_corrected_then_same_job_continues(
     monkeypatch.setattr(actions, 'extrude', original_extrude)
     r.printer.lookup_object('filament_switch_sensor filament2').set(True)
     waits = toolhead.waits
-    r.run('OPENACE_RECOVER HEAD=h2 CONFIRM=1')
+    remembered(r.obj, 'h2')
+    r.run('OPENACE_RECOVER HEAD=h2')
     assert toolhead.waits > waits, 'source confirmation bypassed fresh motion-stop verification'
     assert not r.obj.coordinator.operation_manager.motion_holds()
     assert r.obj.store.loaded.get('h2').verified

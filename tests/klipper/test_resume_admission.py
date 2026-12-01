@@ -66,7 +66,7 @@ def test_native_release_cannot_skip_absent_source_and_start_replay(rig, tmp_path
     assert r.wait(lambda: r.obj.units['ace0'].driver.snapshot().slots[0].present is True)
     r.run('OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=0 MATERIAL=PLA TEMP=210')
     r.run('RESUME')
-    assert not pr.is_paused and r.obj.resume_transaction.pending is None, ('\n'.join(gcode.responses[-10:]), r.obj.coordinator.buffer_status(), r.obj._assist_off_for_pause)
+    assert not pr.is_paused and r.obj.resume_transaction.pending is None, ('\n'.join(gcode.responses[-10:]), r.obj.coordinator.buffer_status())
     assert r.obj.store.loaded.get('h0').verified
     assert r.obj.get_status(0)['assist']['h0']['state'] == 'enabled'
     assert events.count('vendor_resume') == 1
@@ -327,11 +327,10 @@ def test_failed_preparation_retains_stop_failure_then_corrected_resume_continues
     monkeypatch.setattr(driver, 'stop', real_stop)
     monkeypatch.setattr(coordinator, 'stop_buffers', real_stop_buffers)
     record.resume_states['PAUSE_STATE']['base_position'] = value
-    with pytest.raises(FakeCommandError, match='filament present but source unverified'):
-        r.run('OPENACE_RECOVER HEAD=h0')
+    # RB-28 (Invariant S): the uncertain assist kept its slot as the head's source, so recovery settles
+    # the head by its sensor; nobody is asked what is in it.
+    r.run('OPENACE_RECOVER HEAD=h0')
     assert not coordinator.stop_pending.get('ace0')
-    # Explicitly re-establish source attribution after uncertain assist.
-    r.run('OPENACE_RECOVER HEAD=h0 UNIT=ace0 SLOT=0 CONFIRM=1')
     r.run('RESUME')
     assert not pr.is_paused and r.obj.resume_transaction.pending is None, '\n'.join(r.printer.lookup_object('gcode').responses[-8:])
     assert r.obj.store.loaded.get('h0').verified

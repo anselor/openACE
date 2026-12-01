@@ -22,7 +22,7 @@ def paused_job(rig, tmp_path, validate_tool=False):
     gcode = r.printer.lookup_object("gcode")
     gcmd = gcode.create_gcode_command("PAUSE", "PAUSE", {})
     assert r.obj._verified_pause(gcmd, native_first=True)
-    r.obj.coordinator.recover = lambda head=None: SimpleNamespace(ok=True, applied=[], questions=[])
+    r.obj.coordinator.recover = lambda head=None: SimpleNamespace(ok=True, applied=[], waiting=[])
     r.obj.routing.select = lambda tool, destination: SimpleNamespace(ok=True, stage="done", reason="")
     if not validate_tool:
         # Ordering tests isolate the final-evidence port. Dedicated validation tests below and
@@ -75,13 +75,13 @@ def test_new_fault_during_recovery_blocks_vendor_resume(rig, tmp_path):
     def recover(head=None):
         r.obj._latch_fault(OpenACEFault(UNIT_COMMUNICATION, "new interruption during recovery",
                                       retry=RETRY_AFTER_FIX, unit="ace0"))
-        return SimpleNamespace(ok=True, applied=[], questions=[])
+        return SimpleNamespace(ok=True, applied=[], waiting=[])
     r.obj.coordinator.recover = recover
     r.run("RESUME")
     assert "vendor_resume" not in events
     assert pr.is_paused
     assert r.obj._pending_fault is not None
-    r.obj.coordinator.recover = lambda head=None: SimpleNamespace(ok=True, applied=[], questions=[])
+    r.obj.coordinator.recover = lambda head=None: SimpleNamespace(ok=True, applied=[], waiting=[])
     r.run("RESUME")
     assert events.count("vendor_resume") == 1
     assert not pr.is_paused
@@ -94,7 +94,7 @@ def test_duplicate_resume_during_recovery_does_not_open_another_transaction(rig,
     def recover(head=None):
         calls.append(head)
         r.run("RESUME")  # simulate another callback while recovery yields
-        return SimpleNamespace(ok=True, applied=[], questions=[])
+        return SimpleNamespace(ok=True, applied=[], waiting=[])
     r.obj.coordinator.recover = recover
     r.run("RESUME")
     assert calls == ["h0"]
@@ -108,7 +108,7 @@ def test_another_fault_merged_into_the_latch_during_recovery_is_not_acknowledged
     first = r.obj._pending_fault
     def recover(head=None):
         r.obj._latch_fault(OpenACEFault(UNIT_COMMUNICATION, "second interruption", unit="ace0"))
-        return SimpleNamespace(ok=True, applied=[], questions=[])
+        return SimpleNamespace(ok=True, applied=[], waiting=[])
     r.obj.coordinator.recover = recover
     r.run("RESUME")
     assert r.obj._pending_fault is first
@@ -505,7 +505,7 @@ def test_recovery_cannot_mutate_replacement_record_or_select_after_job_clear(rig
         else:
             r.obj.job_active = False
             r.obj.resume_transaction.clear()
-        return SimpleNamespace(ok=True, applied=[], questions=[])
+        return SimpleNamespace(ok=True, applied=[], waiting=[])
     r.obj.coordinator.recover = recover
     r.obj._select = lambda *args, **kwargs: selections.append(True) or True
     r.run("RESUME")
@@ -705,7 +705,7 @@ def test_deferred_filament_pause_rechecks_job_after_buffer_stop_yields(rig, tmp_
     callbacks = []
     r.printer.get_reactor().register_async_callback = lambda callback: callbacks.append(callback)
     r.obj._assist_fault("old job's buffer failed")
-    def replace_job(reason):
+    def replace_job(reason, **kwargs):
         r.obj._job_generation += 1
         r.obj.resume_transaction.clear()
         r.obj.last_error = None
@@ -869,13 +869,8 @@ def test_status_admission_failure_pauses_then_real_recovery_continues_file(rig, 
     monkeypatch.setattr(driver.session, "send", send)
     sequence = driver.snapshot().seq
     assert r.wait(lambda: driver.snapshot().seq > sequence)
-    r.run("RESUME")
-    # Returning communication cannot identify the strand after the uncertain assist.
-    # The first RESUME establishes stops but correctly asks for source confirmation.
-    assert events.count("vendor_resume") == 0 and pr.is_paused
-    assert any("filament present but source unverified" in line
-               for line in r.printer.lookup_object("gcode").responses)
-    r.run("OPENACE_RECOVER HEAD=h0 UNIT=ace0 SLOT=0 CONFIRM=1")
+    # RB-28 (Invariant S): the uncertain assist kept its slot as the head's source, so the RESUME
+    # establishes the stops and settles the head by its sensor; nobody is asked what is in it.
     r.run("RESUME")
     assert events.count("vendor_resume") == 1, "\n".join(r.printer.lookup_object("gcode").responses[-8:])
     assert not pr.is_paused and not pr.suspended

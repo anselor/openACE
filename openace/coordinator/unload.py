@@ -159,6 +159,11 @@ class AutoUnloadMixin:
                                      % (old.unit, old.slot, retry_words(self), self._unload_travel(),
                                         SLOT_UNREADABLE_CAUSES))
         why = self._source_slot_empty(snap, old)
+        if why and self._presence(old.head, self.printer.capabilities().heads[old.head]) is True:
+            # RB-28 P2 (runout tail): the slot no longer holds the filament still at the head, so
+            # nothing upstream can pull it back; the runout purge takes it out.
+            return UnloadFailure({C.RETAINED}, "%s; filament still at head %s" % (why, old.head),
+                                 {"released": True})
         if why:
             return UnloadFailure({C.INSPECT}, "%s (reads empty mid-retract after %s; %s; possible causes: %s)" % (
                 why, self._unload_travel(), slot_reading(snap.slots[old.slot]), SLOT_EMPTY_CAUSES))
@@ -536,7 +541,7 @@ class AutoUnloadMixin:
                         break
                     if reversed_mm >= clear_limit:
                         return UnloadFailure(
-                            {C.INSPECT}, "%s inlet sensor still reads present after %d mm of observed paired "
+                            {C.RETAINED}, "%s inlet sensor still reads present after %d mm of observed paired "
                             "reverse (limit %d mm = 2x inlet-to-nip); sensor stuck or the filament tip sits deeper "
                             "than a normal load; inspect the head before any further motion (%s; possible causes: "
                             "filament retained at the head, or the head sensor)"
@@ -567,6 +572,8 @@ class AutoUnloadMixin:
                 # that reads CLEAR is trusted whether or not this code saw the edge itself (operator,
                 # 2026-10-04: trust the head sensor; live 2026-11-27: the tip-shaping macro alone took
                 # the filament past the sensor and the unload then failed for want of a "fresh edge").
+                # Present after the whole envelope: the re-seat-and-retry case first (NO_PROGRESS); once
+                # the retries are spent it is filament the slot does not pull back (RB-28 P2).
                 cls = (C.NO_PROGRESS if present is True else
                        C.SENSOR_UNREADABLE if present is None else C.INSPECT)
                 return UnloadFailure({cls}, "inlet did not provide a fresh clear edge within reverse envelope "
@@ -575,7 +582,8 @@ class AutoUnloadMixin:
                                         "unreadable" if present is None else "reads clear with no clear edge seen",
                                         self._unload_travel(),
                                         "filament retained at the head, or the head sensor" if present is not False
-                                        else "a missed sensor edge, or the head sensor"))
+                                        else "a missed sensor edge, or the head sensor"),
+                                     {"retained": present is True})
             # A rollback assist armed for the tip-shape pulls must not outlive the reverse.
             if old.head in self.buffer_owners and not self._stop_buffer(old.head):
                 return UnloadFailure({C.STOP_UNCONFIRMED},
@@ -721,6 +729,9 @@ class AutoUnloadMixin:
         if not pending:
             return "no openACE unload in progress; rollback assist not armed"
         old, op = pending
+        if old.is_direct:
+            # RB-28 P4: hand-fed filament has no ACE behind it; the tip shape pulls it alone.
+            return ""
         unit = self.units[old.unit]
         if not unit.capabilities().assist.rollback and not holds_filament_when_idle(unit):
             # A unit with no rollback assist that lets go when idle (ACE 1): the extruder pushes the

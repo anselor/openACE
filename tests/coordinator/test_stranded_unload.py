@@ -56,21 +56,6 @@ def test_incoming_filament_with_a_clear_sensor_is_withdrawn_not_recorded_empty(r
     assert rig['loaded'].get('h0').verified_empty
 
 
-def test_stranded_filament_whose_slot_lost_it_is_refused_and_kept(rig):
-    """Changed 2026-11-29 (owner: never lose track of filament in a shared path). This used to record
-    the head empty. Nothing can pull the strand back, so nothing moves, the record stays, and the
-    person is told to clear it by hand; RECOVER (or the next press, 2026-11-29 "no recovery
-    ceremony") then records empty, since the slot no longer grips."""
-    c = _strand(rig, outgoing=True)
-    rig['unit']._present[0] = None
-    before = len(rig['unit'].moves)
-    out = c.unload_head('h0')
-    assert not out.ok and "ace0:0's filament may still be in head h0's path" in out.reason, out
-    assert len(rig['unit'].moves) == before
-    load = rig['loaded'].get('h0')
-    assert load.moving and load.destination == D0
-    c.recover('h0')
-    assert rig['loaded'].get('h0').verified_empty
 
 
 def test_selecting_the_stranded_source_feeds_it_on_without_an_unload(rig):

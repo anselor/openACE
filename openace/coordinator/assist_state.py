@@ -55,6 +55,8 @@ class AssistOwner(MutableMapping):
     regulation: str = "device buffer; no length bound or USB-loss guarantee"
     edge_stop_issued: bool = False
     abort_scope: Optional[str] = None
+    # A selection that borrowed this (persistent) owner's lease drives it until it hands it back.
+    borrowed_by: Optional[str] = None
     # The slot ran out while feeding a loaded head: the print continues to the head sensor.
     spent: bool = False
 
@@ -147,3 +149,4 @@ class AssistOwners(MutableMapping):
         owner = self._owners.get(head)
         if owner is not None:
             owner.abort_scope = None
+            owner.borrowed_by = None

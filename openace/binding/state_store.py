@@ -39,6 +39,9 @@ class StateStore:
         self.unit_identities = {}  # type: Dict[str, Dict[str, Optional[str]]]
         self.slot_distances = {}  # type: Dict[str, dict]
         self.tip_profiles = {}  # type: Dict[str, object]   # TipProfileBook.to_state() as saved (TIP-01)
+        # Per unit: the dryer target a person had set before openACE lowered it for a print (see
+        # persistence.RuntimeState.dryer_derated).
+        self.dryer_derated = {}  # type: Dict[str, dict]
         self.loaded = LoadedRegistry(list(topology.heads))
         self.layout = "head_major"
         self.config_revision = 0
@@ -317,6 +320,8 @@ class StateStore:
                 warnings.append("dropped parked record %s (that slot no longer feeds that head)" % key)
         self.loaded.restore_parked(parked)
         self.tip_profiles = dict(st.tip_profiles)
+        self.loaded.restore_strands(st.strands)
+        self.dryer_derated = {u: dict(v) for u, v in st.dryer_derated.items() if u in self.topology.units}
         self.loaded.demote_to_persisted()
         self.layout = st.layout
         self.document_status = "ok"
@@ -333,7 +338,8 @@ class StateStore:
                             dict(self.unit_identities),
                             copy.deepcopy(self.registrations), copy.deepcopy(self.source_settings),
                             dict(self.unit_letters), copy.deepcopy(self.slot_distances),
-                            self.loaded.parked_records(), copy.deepcopy(self.tip_profiles))
+                            self.loaded.parked_records(), copy.deepcopy(self.tip_profiles),
+                            self.loaded.strand_records(), copy.deepcopy(self.dryer_derated))
 
     # ----- learned slot distances (RB-25; persist first, then cache-only apply) -----
     @staticmethod
@@ -424,7 +430,8 @@ class StateStore:
                                              dict(self.unit_identities),
                                              copy.deepcopy(self.registrations), copy.deepcopy(self.source_settings),
                                              assign_unit_letters(self.unit_letters, topology.units),
-                                             distances, parked, copy.deepcopy(self.tip_profiles))))
+                                             distances, parked, copy.deepcopy(self.tip_profiles),
+                                             self.loaded.strand_records(), copy.deepcopy(self.dryer_derated))))
 
     def apply(self, topology, default_map, identities, unit_names, layout, revision: int) -> None:
         topology.rebuild_routes(default_map.assigned().values())

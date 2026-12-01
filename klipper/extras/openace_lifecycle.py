@@ -60,6 +60,9 @@ class _StagedJob:
 class Lifecycle:
     def __init__(self, host):
         self.host = host
+        # Assist owners this pause has already announced switching off: only the log line is latched,
+        # the stop itself is re-evaluated on every paused poll (see `_reconcile_print_state`).
+        self._pause_assist_logged = set()
 
     # ----------------------------------------------------------------- print lifecycle
     # Copied verbatim from the plan (docs/superpowers/plans/2026-09-16-openace-phase2-binding.md, the
@@ -126,19 +129,30 @@ class Lifecycle:
                 self.host._job_seen_busy = True
             if state == "paused":
                 # Nothing pulls while the print is paused (vendor runout pause, the screen, a swap
-                # failure): the unbounded feed assist goes off; the RESUME wrapper restores it.
+                # failure): the print's unbounded feed assist goes off; the RESUME wrapper restores it.
+                # Only the assist no live operation owns: a load or unload a person starts while paused
+                # owns its own assist (and switches it off itself when it finishes), and this poll can
+                # land in any of its yields -- stopping it there refused the person's unload
+                # (TEST-01). Re-evaluated on every paused poll, so an assist an operation leaves on
+                # when it ends goes off at the next poll instead of feeding without bound.
                 coordinator = self.host.coordinator
-                if coordinator is not None and getattr(coordinator, "buffer_owners", None) \
-                        and not getattr(self.host, "_assist_off_for_pause", False) \
+                pause_ids = getattr(coordinator, "pause_assist_ids", None)
+                if pause_ids is not None \
                         and not getattr(self.host, "_resuming", False) \
                         and not self.host.resume_transaction.running:
-                    self.host._assist_off_for_pause = True
-                    try:
-                        coordinator.stop_buffers("print paused")
-                    except Exception as exc:
-                        logging.warning("openace: assist-off for the pause raised: %s", exc)
-            elif state == "printing":
-                self.host._assist_off_for_pause = False
+                    owner_ids = pause_ids()
+                    if owner_ids:
+                        if not owner_ids <= self._pause_assist_logged:
+                            logging.info("openace: print paused: switching off feed assist %s",
+                                         ", ".join(sorted(owner_ids)))
+                            self._pause_assist_logged |= owner_ids
+                        try:
+                            coordinator.stop_buffers("print paused", owner_ids=owner_ids)
+                        except Exception as exc:
+                            logging.warning("openace: assist-off for the pause raised: %s", exc)
+            else:
+                # Any state but paused ends the pause these log lines belonged to.
+                self._pause_assist_logged = set()
             if state == "standby" and not getattr(self.host, "_job_seen_busy", True):
                 # Live 2026-09-20 (ZR-Ultra, Moonraker print/start): the wrapper activated the job and
                 # returned while the vendor's start still had print_stats in standby; a reconcile 50 ms
@@ -190,6 +204,12 @@ class Lifecycle:
         self.host._reconcile_print_state()
         if self.host._poll_stopped:                # stopped while reconciliation was yielding
             return self.host.reactor.NEVER
+        restore = getattr(self.host, "restore_dryers_after_print", None)
+        if restore is not None:
+            try:
+                restore()                           # a dryer lowered for a print that no longer feeds
+            except Exception:
+                logging.exception("openace: restoring a lowered dryer failed")
         return eventtime + self.host.config.job_poll_interval
 
     def _mark_unestablished(self, print_state, detail=None):

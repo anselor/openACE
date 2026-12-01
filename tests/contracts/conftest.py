@@ -7,7 +7,7 @@ from openace.binding.state_store import StateStore
 @pytest.fixture
 def ui_rig():
     cfg, heads, units = parse_config({"printer_adapter": "zr_ultra"},
-                                     {"h0": {"extruder": "extruder"}, "h1": {"extruder": "extruder1"}},
+                                     {"h0": {"extruder": "extruder", "toolhead_sensor": "filament_switch_sensor filament0"}, "h1": {"extruder": "extruder1", "toolhead_sensor": "filament_switch_sensor filament1"}},
                                      {"ace0": {"generation": "ace2", "usb_serial": "X"}})
     store = StateStore(build_topology(heads, units), cfg.max_virtual_tools)
     warnings = store.load_document({

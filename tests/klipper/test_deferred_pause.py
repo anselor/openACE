@@ -10,7 +10,7 @@ def test_deferred_pause_does_not_swallow_native_safety_in_helpers(rig, tmp_path,
     r, pr, events = paused_job(rig, tmp_path)
     pr.cmd_RESUME(r.printer.lookup_object('gcode')._make_command('RESUME'))
     safety = FakeCommandError('native safety during ' + phase)
-    def fail(*args): raise safety
+    def fail(*args, **kwargs): raise safety
     callbacks = []
     monkeypatch.setattr(r.printer.get_reactor(), 'register_async_callback', callbacks.append)
     r.obj._assist_fault('original filament notification')
@@ -98,7 +98,7 @@ def test_deferred_pause_never_dispatches_or_waits_while_gcode_mutex_is_busy(rig,
     pr.cmd_RESUME(gcode._make_command('RESUME'))
     callbacks, stopped = [], []
     monkeypatch.setattr(r.printer.get_reactor(), 'register_async_callback', callbacks.append)
-    monkeypatch.setattr(r.obj.coordinator, 'stop_buffers', lambda reason: stopped.append(reason))
+    monkeypatch.setattr(r.obj.coordinator, 'stop_buffers', lambda reason, **kwargs: stopped.append(reason))
     class Mutex:
         busy = True
         acquisitions = 0

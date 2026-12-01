@@ -5,6 +5,7 @@ sensor/ramp, M140 setter, reactor pacing, SD ingress and pause macro are emulato
 ports; WM template is a captured local reference, not installed qualification.
 No runtime source/handler mutation attacks.
 """
+from tests.klipper.klipper_helpers import remembered
 from pathlib import Path
 import jinja2
 from tests.klipper.test_full_extra import rig
@@ -48,7 +49,8 @@ def test_standalone_file_wm_m190_disconnect_is_resumable(rig, tmp_path):
     assert pr.is_paused and r.obj.resume_transaction.pending is not None
     assert r.printer.get_reactor().monotonic() - start <= 2.
     assert r.obj.resume_transaction.pending.replay['macro'] == 'M190'
-    r.run('OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0')
+    remembered(r.obj, 'h0', 'ace0', 0)
+    r.run('OPENACE_RECOVER HEAD=h0')
     r.run('RESUME')
     assert not pr.is_paused and r.obj.resume_transaction.pending is None
     assert base.target == 60.
@@ -75,7 +77,8 @@ def test_fault_before_bed_macro_retains_completed_bed_intent_only(rig, tmp_path,
     assert record.print_intent['heaters']['heater_bed'] == 0.
     original_nozzle = record.print_intent['heaters']['extruder']
     assert base.target == 0., 'the refused command heated before replay'
-    r.run('OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0')
+    remembered(r.obj, 'h0', 'ace0', 0)
+    r.run('OPENACE_RECOVER HEAD=h0')
     r.run('RESUME')
     assert not pr.is_paused and r.obj.resume_transaction.pending is None
     assert base.target == target
@@ -104,7 +107,8 @@ def test_bed_wait_inside_start_retains_start_replay_and_no_purge_until_corrected
     assert losses and pr.is_paused
     assert r.obj.resume_transaction.pending.replay['macro'] == 'START_PRINT'
     assert 'G1 E20' not in r.printer.lookup_object('gcode_move').log
-    r.run('OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0')
+    remembered(r.obj, 'h0', 'ace0', 0)
+    r.run('OPENACE_RECOVER HEAD=h0')
     r.run('RESUME')
     assert not pr.is_paused and r.obj.resume_transaction.pending is None
     assert base.target == 60.

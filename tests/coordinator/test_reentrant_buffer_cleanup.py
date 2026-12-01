@@ -24,7 +24,7 @@ def test_parallel_batch_cleanup_leaves_result_to_original_stop(buffer,monkeypatc
         assert not c.buffer_owners and not any(c.stop_pending.values())
         assert not c.operation_manager.reservations.all()
     else:
-        assert c.loaded.get('h0').state=='unknown'
+        assert not c.loaded.get('h0').verified and c.loaded.get('h0').destination is not None   # RB-28: source kept
         assert c.buffer_owners['h0'] is owner and owner.state==ASSIST_UNCERTAIN
         assert c.stop_pending['ace0'] and c.operation_manager.reservations.all()
 
@@ -39,7 +39,7 @@ def test_shutdown_does_not_skip_an_already_stopping_owner(buffer,monkeypatch):
     monkeypatch.setattr(buffer['unit'],'cancel_pending',cancel)
     c.stop_buffers('shutdown',uncertain=True)
     assert cancellations==[owner.owner_id]
-    assert c.loaded.get('h0').state=='unknown'
+    assert not c.loaded.get('h0').verified and c.loaded.get('h0').destination is not None   # RB-28: source kept
     assert c.buffer_owners['h0'] is owner and owner.state==ASSIST_UNCERTAIN
     assert c.stop_pending['ace0'] and c.operation_manager.reservations.all()
 

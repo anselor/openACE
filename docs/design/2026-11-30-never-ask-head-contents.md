@@ -209,10 +209,20 @@ gone or replaced).
    or replaced-unit triggers, where nothing upstream grips a piece.
 
 ### P3. A strand short of the head that no slot grips (sensor clear)
-The incoming slot localizes forward (RB-25 N10). Arrival: the path is clear, the change carries on, and
-the stranded slot keeps an unknown-position record. Contact: backed off (hub-jam rule), **alert**:
-"Something blocks Head 2's tube about 420 mm from B1's spool. Check Head 2's feed tube, then press
-Resume." The second-press-as-the-person's-word rule (`STRANDED_WARNED`) is removed.
+The head is recorded empty and gets a **saved head-level marker**: "a strand no slot grips may be in this
+head's tube, from <slot>" (`strands` in saved state). While the marker stands, every incoming load on
+that head first probes its slot forward with the RB-25 localization (measured chunks; on contact it backs
+off margin + spring) -- never the normal edge feed with its re-pushes against a loose strand at the hub,
+on any press and across a restart. Contact: **alert** "Something blocks Head 2's tube about 420 mm from
+B1's spool. Check Head 2's feed tube, then press Resume", and no feed retries. Arrival at the head's
+sensor (the probe's, or a load's) clears the marker; a clear path without arrival lets the load go on, and
+its own arrival clears it. The second-press-as-the-person's-word rule (`STRANDED_WARNED`) is removed.
+
+The marker replaces the stranded slot's unknown-position record (revision 9.4, review): with that record
+RB-25's hub-jam rule tried to localize a slot that reads empty and refused the load, and nothing grips the
+strand anyway, so nothing could move it to look for it; a spool put back in that slot starts at rest. What
+has to be remembered is about the head's tube, not the slot, and it must outlive the press that found it:
+an in-memory flag consumed by the first probe let the second press run the normal load into the strand.
 
 ### P4. Hand-fed / ACE kind changes (sensor-equipped heads only)
 Recorded hand load, ACE tool wanted: heat, tip-shape, one extruder reverse out of the gears; alert "Head 2
@@ -335,6 +345,33 @@ Hardware (ZR-Ultra, a two-route hub head; not run until approved):
   slots behind their hub skip P1; section 2.3 wording.
 - Revision 9.3: P1's cumulative pull-back capped at 20 mm per slot (`p1_net_back` in the parked record,
   reset on the next forward move).
+- Implementation (wip/rb28-impl, 2026-12-01), deviations accepted by the team lead:
+  - **R-b/R-c on a loaded head stay PERSISTED, not IN_TRANSIT (§2.1).** A buffer assist pushes from
+    behind; it never moves the filament the extruder grips. So an assist fault, an unconfirmed assist
+    stop or a purge whose motion did not settle, on a head LOADED from the assisting slot, keeps that
+    record as PERSISTED history, corroborated by the head sensor at the next press. IN_TRANSIT is used
+    only when the assist was cut short during a load. Reason: with IN_TRANSIT, the next RESUME treated an
+    uncertain assist on a printing head as an interrupted change and pulled the filament out and loaded
+    it again mid-pause. A printing head's filament is never recycled because of an assist fault.
+  - The Evidence values are removed in the steps that drop their last users (LENGTH_ONLY step 2,
+    STRANDED_WARNED step 8, CONTINUITY_UNESTABLISHED step 10, USER_CONFIRMED step 11), so every step
+    lands green.
+  - Known gaps: after a unit replacement (Q6) the pull-back trigger cannot tell the new spool from a
+    broken strand across a restart, so it also localizes the new spool forward and home (one harmless
+    move); the parked-record note that keeps RB-25 from learning `head_mm` from that start is not built.
+    P2's broken-strand localization runs only on RB-25 routes. P3's contact alert is the feed's own
+    "stopped about N mm from the unit" text.
+  - Revision 9.4 (review of the implementation): P3's loose strand is a saved head-level marker
+    rather than the slot's unknown record (see P3); a fixed-path broken strand (P2) is fed to the sensor
+    and withdrawn its configured clearance, never rolled back blind; pause stages `retained` and
+    `sensor_unreadable` key the screen's message.
+  - `_p3_probe` is skipped for a unit that cannot measure its moves (ACE 1): without measured travel a
+    probe cannot tell contact from progress, so the load's own checks apply on that head (the marker
+    stays until filament reaches the sensor). A malformed saved marker (no unit) is kept on its head, and
+    its contact alert says "a loose strand may still be in it". A marker that cannot be saved is said on
+    the console, not only in the log.
+  - P4 additions found in review: a second press before the hand-loaded filament is pulled out moves
+    nothing more (it is freed once), and an unreadable sensor frees nothing (P5's alert instead).
 
 ---
 

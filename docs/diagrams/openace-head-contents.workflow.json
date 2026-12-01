@@ -2,7 +2,7 @@
   "schema_version": 2,
   "diagram_type": "workflow",
   "meta": {
-    "title": "RB-28: openACE never asks what is in a head (proposed)",
+    "title": "RB-28: openACE never asks what is in a head (accepted; built, hardware checks pending)",
     "quality_profile": "showcase"
   },
   "lanes": [

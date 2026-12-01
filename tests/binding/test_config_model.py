@@ -5,8 +5,23 @@ from openace.binding.config_model import ConfigError, OpenACEConfig, build_topol
 def base():
     return ({"printer_adapter": "zr_ultra"},
             {"h0": {"extruder": "extruder", "toolhead_sensor": "filament_switch_sensor filament0"},
-             "h1": {"extruder": "extruder1"}},
+             "h1": {"extruder": "extruder1", "toolhead_sensor": "filament_switch_sensor filament1"}},
             {"ace0": {"generation": "ace2", "usb_serial": "ABC"}})
+
+
+def test_a_head_without_a_filament_sensor_is_a_config_error_naming_it():
+    """RB-28 T-Cfg (owner, Q3): heads without a filament sensor are not supported."""
+    main, heads, units = base()
+    del heads["h1"]["toolhead_sensor"]
+    with pytest.raises(ConfigError, match=r"\[openace_head h1\] toolhead_sensor is required"):
+        parse_config(main, heads, units)
+
+
+def test_a_motion_sensor_is_accepted_as_the_heads_sensor():
+    """The U1 configures motion sensors; the config check accepts any configured sensor."""
+    main, heads, units = base()
+    heads["h1"]["toolhead_sensor"] = "filament_motion_sensor e1_filament"
+    parse_config(main, heads, units)
 
 
 def test_defaults_and_parsing():
@@ -142,20 +157,20 @@ def test_physical_extruder_index_is_declared_or_derived_and_must_be_a_permutatio
     cfg, heads, units = parse_config(*base())
     topo = build_topology(heads, units)
     assert [topo.heads[h].extruder_index for h in ("h0", "h1")] == [0, 1]
-    heads_cfg = {"h0": {"extruder": "left_hotend", "extruder_index": "1"},
-                 "h1": {"extruder": "right_hotend", "extruder_index": "0"}}
+    heads_cfg = {"h0": {"extruder": "left_hotend", "extruder_index": "1", "toolhead_sensor": "filament_switch_sensor x"},
+                 "h1": {"extruder": "right_hotend", "extruder_index": "0", "toolhead_sensor": "filament_switch_sensor x"}}
     _, heads, units = parse_config({"printer_adapter": "zr_ultra"}, heads_cfg, base()[2])
     topo = build_topology(heads, units)
     assert topo.heads["h0"].extruder_index == 1 and topo.heads["h1"].extruder_index == 0
     assert topo.head_for_extruder("right_hotend") == "h1"
     with pytest.raises(ConfigError, match="extruder_index"):
-        parse_config({"printer_adapter": "zr_ultra"}, {"h0": {"extruder": "left_hotend"}}, base()[2])
+        parse_config({"printer_adapter": "zr_ultra"}, {"h0": {"extruder": "left_hotend", "toolhead_sensor": "filament_switch_sensor x"}}, base()[2])
     with pytest.raises(ConfigError, match="already used"):
         parse_config({"printer_adapter": "zr_ultra"},
-                     {"h0": {"extruder": "extruder"}, "h1": {"extruder": "extruder1", "extruder_index": "0"}}, base()[2])
+                     {"h0": {"extruder": "extruder", "toolhead_sensor": "filament_switch_sensor x"}, "h1": {"extruder": "extruder1", "extruder_index": "0", "toolhead_sensor": "filament_switch_sensor x"}}, base()[2])
     with pytest.raises(ConfigError, match="exactly 0..1"):
         parse_config({"printer_adapter": "zr_ultra"},
-                     {"h0": {"extruder": "extruder"}, "h1": {"extruder": "extruder3"}}, base()[2])
+                     {"h0": {"extruder": "extruder", "toolhead_sensor": "filament_switch_sensor x"}, "h1": {"extruder": "extruder3", "toolhead_sensor": "filament_switch_sensor x"}}, base()[2])
 
 
 def test_declaring_how_a_head_is_fed_is_refused_by_name():

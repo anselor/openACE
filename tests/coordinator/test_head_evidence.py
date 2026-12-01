@@ -49,7 +49,7 @@ def test_inlet_clears_during_finish_load_is_not_committed_verified(rig):
     inlet_during_finish_load(rig, False)
     out = coord.select_tool(0)
     assert not out.ok and out.stage == "finish_load", out
-    assert "h0" in out.reason and "continuity" in out.reason
+    assert "h0" in out.reason and "not confirmed" in out.reason and "CONFIRM" not in out.reason
     load = loaded.get("h0")
     assert load.state == "unknown" and not load.verified
     assert load.evidence is Evidence.IN_TRANSIT
@@ -83,7 +83,7 @@ def test_inlet_unreadable_at_commit_is_not_committed_verified(rig):
     inlet_during_finish_load(rig, None)
     out = coord.select_tool(0)
     assert not out.ok and out.stage == "finish_load", out
-    assert "unreadable" in out.reason
+    assert "cannot be read" in out.reason and "CONFIRM" not in out.reason
     load = loaded.get("h0")
     assert load.state == "unknown" and load.evidence is Evidence.IN_TRANSIT
     assert load.destination == D0
@@ -120,15 +120,14 @@ def test_declared_purge_clear_still_refuses_an_unreadable_inlet(rig):
     assert not out.ok and not loaded.get("h0").verified
 
 
-def test_sensorless_head_load_unchanged(rig):
-    """Declared sensorless heads keep their own length-based evidence; no inlet read is required."""
+def test_a_head_whose_sensor_cannot_report_presence_refuses_the_load(rig):
+    """RB-28 (Q3): no sensorless load path. A head that cannot report presence refuses by name."""
     coord, printer, loaded = rig["coord"], rig["printer"], rig["loaded"]
     printer._caps.heads["h0"] = HeadCapabilities(False, True, True, 0.4)
     printer._sensors["h0"] = None
-    coord.config.sensorless_load_mm["h0"] = 300
     out = coord.select_tool(0)
-    assert out.ok, out
-    assert loaded.get("h0").verified and loaded.get("h0").evidence is Evidence.LENGTH_ONLY
+    assert not out.ok and "filament sensor" in out.reason and "cannot report" in out.reason, out
+    assert not loaded.get("h0").verified
 
 
 # ----- I7 -----
@@ -144,17 +143,14 @@ def test_recover_verified_loaded_with_unreadable_sensor_is_not_accepted(rig):
     coord, printer, loaded = verified_loaded(rig)
     unreadable(printer, "h0")
     report = coord.recover("h0")
+    # RB-28 P5: the record stays (neither demoted nor waived), and the report says what to check.
     assert not report.ok
     load = loaded.get("h0")
-    assert not load.verified and load.state != "empty"
-    assert load.destination == D0                        # kept as history
-    q = " ".join(report.questions)
-    assert "h0" in q and "unreadable" in q
-    assert "CONFIRM=1" in q and "FORGET=1" in q
-    # Operator decision 2026-10-04: an emptied head is settled by a plain RECOVER once the sensor reads clear.
-    assert "OPENACE_RECOVER HEAD=h0 once the head sensor reads clear" in q
+    assert load.verified and load.destination == D0
+    q = " ".join(report.waiting)
+    assert "h0" in q and "cannot be read" in q and "CONFIRM" not in q and "FORGET" not in q
     report = coord.recover("h0")                         # still unreadable: still not settled
-    assert not report.ok and loaded.get("h0").state == "unknown"
+    assert not report.ok and loaded.get("h0").destination == D0
 
 
 def test_recover_verified_loaded_with_clear_sensor_is_recorded_empty(rig):
@@ -163,7 +159,7 @@ def test_recover_verified_loaded_with_clear_sensor_is_recorded_empty(rig):
     coord, printer, loaded = verified_loaded(rig)
     printer.set_sensor("h0", False)
     report = coord.recover("h0")
-    assert report.ok, report.questions
+    assert report.ok, report.waiting
     load = loaded.get("h0")
     assert load.verified_empty and load.evidence is Evidence.TOOLHEAD_SENSOR
     assert "h0 recorded empty: head sensor reads clear (was recorded loaded from %s)" % D0 in report.applied
@@ -176,15 +172,15 @@ def test_recover_verified_empty_with_present_sensor_is_a_contradiction(rig):
     report = coord.recover("h0")
     assert not report.ok
     assert not loaded.get("h0").verified_empty
-    q = " ".join(report.questions)
-    assert "h0" in q and "contradict" in q and "CONFIRM=1" in q
+    q = " ".join(report.waiting)
+    assert "h0" in q and "did not load" in q and "CONFIRM" not in q     # RB-28 R-j: no question
 
 
 def test_recover_verified_empty_with_unreadable_sensor_is_not_accepted(rig):
     coord, printer, loaded = rig["coord"], rig["printer"], rig["loaded"]
     unreadable(printer, "h0")
     report = coord.recover("h0")
-    assert not report.ok and "unreadable" in " ".join(report.questions)
+    assert not report.ok and "cannot be read" in " ".join(report.waiting)
 
 
 def test_recover_verified_records_with_agreeing_sensor_are_kept(rig):
@@ -200,43 +196,26 @@ def test_interrupted_unknown_with_clear_sensor_is_settled_empty(rig):
     """Operator decision 2026-10-04 (supersedes "unknown laundering"): loaded -> interrupted (held)
     unknown -> clear sensor -> RECOVER records the head empty."""
     coord, printer, loaded = verified_loaded(rig)
-    loaded.mark_unknown("h0", interrupted=True)          # what an aborted change records
+    loaded.mark_unknown("h0", interrupted=True)          # a sourceless unknown is never held (RB-28)
     printer.set_sensor("h0", False)
     report = coord.recover("h0")
-    assert report.ok, report.questions
+    assert report.ok, report.waiting
     assert loaded.get("h0").verified_empty and not loaded.is_held_unknown("h0")
-    assert "h0 recorded empty: head sensor reads clear (was held unknown)" in report.applied
+    assert "h0: sensor clear -> empty" in report.applied
 
 
-def test_forgotten_unknown_with_clear_sensor_is_settled_empty(rig):
-    """Operator decision 2026-10-04: FORGET leaves a held unknown; a clear sensor settles it."""
-    coord, printer, loaded = verified_loaded(rig)
-    assert coord.forget_head("h0") == ""
-    printer.set_sensor("h0", False)
-    report = coord.recover("h0")
-    assert report.ok and loaded.get("h0").verified_empty
 
 
-def test_continuity_unestablished_with_clear_sensor_is_settled_empty(rig):
-    """Operator decision 2026-10-04: continuity-unestablished (I6) is a held unknown with a historical
-    source; a clear sensor settles it to empty and the report names the source it replaced."""
-    coord, printer, loaded = rig["coord"], rig["printer"], rig["loaded"]
-    loaded.mark_continuity_unestablished("h0", D0, FilamentIdentity())
-    printer.set_sensor("h0", False)
-    report = coord.recover("h0")
-    assert report.ok and loaded.get("h0").verified_empty
-    assert ("h0 recorded empty: head sensor reads clear (was held unknown; last source %s)" % D0
-            in report.applied)
 
 
 def test_held_unknown_with_unreadable_sensor_is_not_settled(rig):
     """Unreadable is not a reading: a held unknown stays held, and the report asks."""
     coord, printer, loaded = verified_loaded(rig)
-    loaded.mark_unknown("h0", interrupted=True)
+    loaded.mark_in_transit("h0", D0, None)               # a change cut short, its source on record
     unreadable(printer, "h0")
     report = coord.recover("h0")
     assert not report.ok and loaded.is_held_unknown("h0")
-    assert "could not be read" in " ".join(report.questions)
+    assert "cannot be read" in " ".join(report.waiting)
 
 
 def test_restored_load_with_unreadable_sensor_is_not_settled(rig):
@@ -257,11 +236,11 @@ def test_held_unknown_with_present_sensor_is_not_relabelled_by_a_manual_tool(rig
     loaded.mark_unknown("h0", interrupted=True)
     printer.set_sensor("h0", True)
     report = coord.recover("h0")
-    assert not report.ok and loaded.is_held_unknown("h0")
+    assert not report.ok and loaded.get("h0").state == "unknown" and loaded.get("h0").destination is None
     calls = len(unit.calls)
     out = coord.select_tool(5)
-    assert not out.ok and out.stage == "preflight" and "CONFIRM=1" in out.reason, out
-    assert unit.calls[calls:] == [] and loaded.is_held_unknown("h0")
+    assert not out.ok and out.stage in ("identify", "preflight"), out
+    assert loaded.get("h0").destination is None
 
 
 def test_clear_sensor_never_clears_a_stop_obligation(rig, monkeypatch):
@@ -274,23 +253,11 @@ def test_clear_sensor_never_clears_a_stop_obligation(rig, monkeypatch):
     monkeypatch.setattr(unit, "stop", lambda slot, op: OpResult(False, op, "nak"))
     printer.set_sensor("h0", False)
     report = coord.recover("h0")
-    assert not report.ok and "unit ace0: could not confirm stop" in report.questions
+    assert not report.ok and "unit ace0: could not confirm stop" in report.waiting
     assert coord.operation_manager.unit_pending("ace0")
     assert loaded.get("h0").verified_empty
 
 
-def test_held_unknown_can_be_settled_by_the_operator_empty(rig):
-    """EMPTY=1 still settles a held unknown (a sensor that reads filament, or cannot be read, still
-    overrules the operator)."""
-    coord, printer, loaded = verified_loaded(rig)
-    loaded.mark_unknown("h0", interrupted=True)
-    printer.set_sensor("h0", True)
-    assert "sensor still sees filament" in coord.confirm_empty("h0")
-    unreadable(printer, "h0")
-    assert "cannot be read" in coord.confirm_empty("h0")
-    printer.set_sensor("h0", False)
-    assert coord.confirm_empty("h0") == ""
-    assert loaded.get("h0").verified_empty
 
 
 def test_never_recorded_unknown_with_clear_sensor_keeps_the_empty_policy(rig):
@@ -311,17 +278,6 @@ def test_never_recorded_unknown_with_unreadable_sensor_is_a_question(rig):
     assert not report.ok and loaded.get("h0").state == "unknown"
 
 
-def test_sensorless_head_recovery_unchanged(rig):
-    """Declared sensorless heads: a verified record is kept, an unknown is a question."""
-    coord, printer, loaded = rig["coord"], rig["printer"], rig["loaded"]
-    printer._caps.heads["h0"] = HeadCapabilities(False, True, True, 0.4)
-    printer._sensors["h0"] = None
-    loaded.set("h0", HeadLoad.loaded(D0, FilamentIdentity(), Evidence.USER_CONFIRMED))
-    report = coord.recover("h0")
-    assert report.ok and loaded.get("h0").verified
-    loaded.set("h0", HeadLoad.empty(Evidence.USER_CONFIRMED))
-    report = coord.recover("h0")
-    assert report.ok and loaded.get("h0").verified_empty
 
 
 # ----- review group B: F3 (restart), F4 (CONFIRM), F5 (provenance) -----
@@ -333,7 +289,7 @@ def test_restored_load_with_clear_sensor_is_recorded_empty(rig):
     printer.set_sensor("h0", False)
     loaded.demote_to_persisted()
     report = coord.recover("h0")
-    assert report.ok, report.questions
+    assert report.ok, report.waiting
     assert loaded.get("h0").verified_empty and loaded.get("h0").evidence is Evidence.TOOLHEAD_SENSOR
     assert "h0 recorded empty: head sensor reads clear (was recorded loaded from %s)" % D0 in report.applied
 
@@ -349,91 +305,17 @@ def test_restored_empty_with_clear_sensor_keeps_the_empty_policy(rig):
     assert report.ok and loaded.get("h0").verified_empty
 
 
-def test_confirm_on_unreadable_qualified_sensor_is_refused_for_an_unknown_head(rig):
-    """F4: CONFIRM names WHICH filament; it never stands in for a declared sensor that cannot answer
-    WHETHER filament is there. Nothing is recorded and the operator is told why."""
-    coord, printer, loaded = rig["coord"], rig["printer"], rig["loaded"]
-    loaded.mark_unknown("h0")
-    unreadable(printer, "h0")
-    report = coord.recover("h0", confirm=D0)
-    assert not report.ok and loaded.get("h0").state == "unknown"
-    q = " ".join(report.questions)
-    assert "head h0" in q and "confirmation of %s rejected" % D0 in q and "could not be read" in q
-    printer.set_sensor("h0", True)                       # the sensor answers again: CONFIRM works
-    report = coord.recover("h0", confirm=D0)
-    assert report.ok and loaded.get("h0").verified
 
 
-def test_ace_tool_cannot_relabel_continuity_unestablished_hand_fed_filament(rig):
-    """F5, the mirror case: a hand-fed load whose continuity was lost is still hand-fed history; an
-    ACE tool is refused before any unit motion."""
-    coord, printer, loaded, unit = rig["coord"], rig["printer"], rig["loaded"], rig["unit"]
-    direct = Destination("h0")
-    rig["default"].assign(5, direct, rig["topo"])
-    loaded.mark_continuity_unestablished("h0", direct, FilamentIdentity())
-    printer.set_sensor("h0", False)
-    calls = len(unit.calls)
-    out = coord.select_tool(0)
-    assert not out.ok and out.stage == "preflight"
-    assert "head h0" in out.reason and "EMPTY=1" in out.reason and "FORGET=1" in out.reason
-    assert unit.calls[calls:] == []
-    assert loaded.get("h0").destination == direct
 
 
-def test_forget_disposes_the_historical_source_before_a_manual_tool(rig):
-    """F5: the explicit disposal (FORGET) resolves the old ACE source. Re-review round 3: FORGET leaves a
-    deliberate unknown and does not say which filament is in the head, so the manual tool still needs the
-    operator's explicit CONFIRM before it is recorded loaded."""
-    coord, printer, loaded = rig["coord"], rig["printer"], rig["loaded"]
-    direct = Destination("h0")
-    rig["default"].assign(5, direct, rig["topo"])
-    loaded.mark_continuity_unestablished("h0", D0, rig["identities"]["ace0:0"])
-    printer.set_sensor("h0", True)
-    out = coord.select_tool(5)
-    assert not out.ok and str(D0) in out.reason and "FORGET=1" in out.reason
-    assert coord.forget_head("h0") == ""
-    assert loaded.get("h0").destination is None
-    out = coord.select_tool(5)
-    assert not out.ok and out.stage == "preflight" and "CONFIRM=1" in out.reason, out
-    assert loaded.is_held_unknown("h0")
-    report = coord.recover("h0", confirm=direct)
-    assert report.ok and loaded.get("h0").verified
-    out = coord.select_tool(5)
-    assert out.ok, out
-    assert loaded.get("h0").verified and loaded.get("h0").destination == direct
 
 
-def test_same_manual_tool_is_refused_in_preflight_and_select_until_resolved(rig):
-    """R1 (track 1 re-review): a hand-fed tool selecting its OWN continuity-unestablished record does not
-    promote a returning presence to a verified load, in the selection or in the job preflight. The
-    operator's explicit CONFIRM resolves it; a manual tool then selects normally."""
-    coord, printer, loaded, unit = rig["coord"], rig["printer"], rig["loaded"], rig["unit"]
-    direct = Destination("h0")
-    rig["default"].assign(5, direct, rig["topo"])
-    loaded.mark_continuity_unestablished("h0", direct, FilamentIdentity())
-    printer.set_sensor("h0", True)
-    problems = coord.preflight_destination(direct, 0)
-    assert len(problems) == 1 and "head h0" in problems[0]
-    for option in ("CONFIRM=1", "EMPTY=1", "FORGET=1"):
-        assert option in problems[0]
-    calls = len(unit.calls)
-    out = coord.select_tool(5)
-    assert not out.ok and out.stage == "preflight" and "CONFIRM=1" in out.reason
-    assert unit.calls[calls:] == [] and loaded.get("h0").evidence == Evidence.CONTINUITY_UNESTABLISHED
-    report = coord.recover("h0", confirm=direct)
-    assert report.ok and loaded.get("h0").verified
-    # Resolving provenance permits selection; printing independently requires a
-    # declared material and temperature, even for a hand-fed source.
-    assert any("material is not set" in p for p in coord.preflight_destination(direct, 0))
-    coord.identities["h0"] = FilamentIdentity("PLA", "", 210, 55)
-    assert coord.preflight_destination(direct, 210) == []
-    out = coord.select_tool(5)
-    assert out.ok, out
 
 
 def test_never_recorded_and_verified_manual_loads_still_select(rig):
-    """R1 boundary: a never-recorded head is still established by the qualified sensor, and an
-    already-verified hand load reselects as before."""
+    """RB-28: a never-recorded head with other routes is not recorded hand-fed from presence alone
+    (P1 identifies it); an already-verified hand load reselects as before."""
     coord, printer, loaded = rig["coord"], rig["printer"], rig["loaded"]
     direct = Destination("h0")
     rig["default"].assign(5, direct, rig["topo"])
@@ -441,23 +323,18 @@ def test_never_recorded_and_verified_manual_loads_still_select(rig):
     assert loaded.get("h0").state == "unknown" and not loaded.is_held_unknown("h0")
     printer.set_sensor("h0", True)
     out = coord.select_tool(5)
-    assert out.ok and loaded.get("h0").verified, out
+    assert not out.ok and "did not load" in out.reason, out
+    loaded.set("h0", HeadLoad.loaded(direct, rig["identities"]["ace0:0"], Evidence.TOOLHEAD_SENSOR))
     out = coord.select_tool(5)
     assert out.ok and loaded.get("h0").verified and loaded.get("h0").destination == direct, out
 
 
-def test_confirm_on_an_unqualified_unreadable_sensor_is_operator_evidence_not_sensorless(rig):
-    """Review narrowing 2 (I7 exception): an intentionally unqualified sensor that cannot be read does
-    not refuse CONFIRM -- the operator's word is the evidence -- and the record says so: operator
-    confirmation, never sensor corroboration, and the configured sensor is never called sensorless."""
-    from openace.interfaces.types import SENSOR_UNQUALIFIED
-    coord, printer, loaded = rig["coord"], rig["printer"], rig["loaded"]
-    printer._caps.heads["h0"] = replace(printer._caps.heads["h0"], toolhead_sensor=False,
-                                        sensor_state=SENSOR_UNQUALIFIED, sensor_name="inlet0")
-    loaded.mark_unknown("h0")
+
+
+def test_t_ri_resume_refuses_with_the_unreadable_sensor_alert_and_keeps_the_record(rig):
+    """RB-28 P5: an unreadable sensor blocks RESUME with what to check; the load record is kept."""
+    coord, printer, loaded = verified_loaded(rig)
     unreadable(printer, "h0")
-    report = coord.recover("h0", confirm=D0)
-    assert report.ok and loaded.get("h0").evidence == Evidence.USER_CONFIRMED
-    applied = " ".join(report.applied)
-    assert "operator confirmation (not sensor corroboration)" in applied
-    assert "inlet0 could not be read" in applied and "sensorless" not in applied
+    problems = coord.resume_destination_problems(D0, check_thermal=False)
+    assert any("filament sensor cannot be read. Check it" in p for p in problems), problems
+    assert loaded.get("h0").verified and loaded.get("h0").destination == D0

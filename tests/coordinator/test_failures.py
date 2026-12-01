@@ -24,7 +24,7 @@ def test_persisted_empty_not_verified_is_not_fed_into(rig):
     out = coord.select_tool(0)
     assert not out.ok
     assert out.stage == "unload"
-    assert "OPENACE_RECOVER HEAD=h0" in out.reason
+    assert "not confirmed" in out.reason and "OPENACE_" not in out.reason
     assert unit.calls[calls_before:] == []          # no feed (or any other) call was issued on the unit
 
 
@@ -55,7 +55,7 @@ def test_disconnect_mid_feed_keeps_reservation_until_confirmed_stop(rig):
     assert coord.stop_pending.get("ace0") is True
     assert "unit:ace0" in coord.operation_manager.reservations.held_by(out.op_id)
     report = coord.recover("h0")
-    assert not report.ok and "disconnected" in report.questions[0]
+    assert not report.ok and "disconnected" in report.waiting[0]
     unit.reconnect()
     report = coord.recover("h0")
     assert coord.stop_pending.get("ace0") is False
@@ -159,24 +159,14 @@ def test_recover_trusts_a_persisted_load_only_when_the_sensor_corroborates_it(ri
     assert report.ok and loaded.get("h0").state == "empty"
 
 
-def test_recover_still_asks_when_a_persisted_record_says_empty_but_filament_is_present(rig):
+def test_recover_reports_sourceless_filament_without_asking(rig):
     coord, printer, loaded = rig["coord"], rig["printer"], rig["loaded"]
     loaded.mark_unknown("h0"); printer.set_sensor("h0", True)
     report = coord.recover("h0")
-    assert not report.ok and "OPENACE_RECOVER HEAD=h0 UNIT=ace0 SLOT=" in report.questions[0]
-    report = coord.recover("h0", confirm=Destination("h0", "ace0", 0))
-    assert report.ok and loaded.get("h0").verified and loaded.get("h0").evidence is Evidence.USER_CONFIRMED
+    assert not report.ok and "did not load" in report.waiting[0]
+    assert "CONFIRM" not in report.waiting[0]
 
 
-def test_recover_rejects_confirmation_of_empty_slot_or_wrong_head(rig):
-    coord, printer, loaded, unit = rig["coord"], rig["printer"], rig["loaded"], rig["unit"]
-    loaded.mark_unknown("h0"); printer.set_sensor("h0", True)
-    unit.remove(1)
-    report = coord.recover("h0", confirm=Destination("h0", "ace0", 1))
-    assert not report.ok and "is empty" in report.questions[0]
-    report = coord.recover("h0", confirm=Destination("h1", "ace0", 2))
-    assert not report.ok and "not a destination of h0" in report.questions[0]
-    assert loaded.get("h0").state == "unknown"
 
 
 def test_multi_unit_abort_releases_only_when_every_unit_confirms(rig2, monkeypatch):
@@ -292,31 +282,8 @@ def test_assist_expiry_confirmed_by_abort_releases_reservations(rig, monkeypatch
     assert rig["loaded"].get("h0").state == "unknown"
 
 
-def test_recover_rejects_confirm_of_disconnected_unit(rig2):
-    coord, printer, loaded, units = rig2["coord"], rig2["printer"], rig2["loaded"], rig2["units"]
-    loaded.mark_unknown("h1"); printer.set_sensor("h1", True)
-    units["ace1"].disconnect()
-    report = coord.recover("h1", confirm=Destination("h1", "ace1", 0))
-    assert not report.ok and "disconnected" in report.questions[0]
-    assert loaded.get("h1").state == "unknown"
 
 
-def test_recover_without_sensor_is_explicitly_unverified(rig2):
-    from openace.interfaces.types import HeadCapabilities
-    coord, loaded = rig2["coord"], rig2["loaded"]
-    caps = coord.printer.capabilities().heads
-    caps["h1"] = HeadCapabilities(False, True, True, 0.4)          # h1 has no sensor in this scenario
-    loaded.mark_unknown("h1")
-    report = coord.recover("h1")
-    assert not report.ok
-    report = coord.recover("h1", confirm=Destination("h1", "ace0", 2))
-    assert report.ok and loaded.get("h1").evidence is Evidence.USER_CONFIRMED and loaded.get("h1").verified
-    # The wording names WHICH of the four sensor cases this is (D2, ruling 6): a head with nothing
-    # configured is the only one told it has no toolhead sensor.
-    assert any("no toolhead sensor is configured for this head" in a and "unverified by hardware" in a
-               for a in report.applied)
-    loaded.demote_to_persisted()
-    assert not loaded.get("h1").verified                             # a restart always re-demotes it
 
 
 def test_recover_attempts_stop_on_every_slot(rig, monkeypatch):
@@ -350,7 +317,7 @@ def test_recover_keeps_stop_pending_after_failed_confirmation(rig, monkeypatch):
     monkeypatch.setattr(unit, "stop", lambda slot, op: OpResult(False, op, "nak"))
     report = coord.recover("h0")
     assert not report.ok
-    assert any("could not confirm stop" in q for q in report.questions)
+    assert any("could not confirm stop" in q for q in report.waiting)
     assert coord.stop_pending.get("ace0") is True
 
 
@@ -386,24 +353,11 @@ def test_recover_reports_could_not_confirm_stop_when_all_slots_nak(rig, monkeypa
     monkeypatch.setattr(unit, "stop", lambda slot, op: OpResult(False, op, "nak"))
     report = coord.recover("h0")
     assert not report.ok
-    assert any("could not confirm stop" in q for q in report.questions)
+    assert any("could not confirm stop" in q for q in report.waiting)
 
 
-def test_recover_rejects_confirm_of_unwired_slot(rig):
-    coord = rig["coord"]
-    report = coord.recover("h0", confirm=Destination("h0", "ace0", 3))     # ace0:3 feeds h1, not h0
-    assert not report.ok
-    assert "not a destination" in report.questions[0]
 
 
-def test_recover_rejects_confirm_when_sensor_shows_empty(rig):
-    coord, printer, loaded = rig["coord"], rig["printer"], rig["loaded"]
-    loaded.mark_unknown("h0")
-    printer.set_sensor("h0", False)
-    report = coord.recover("h0", confirm=Destination("h0", "ace0", 0))
-    assert not report.ok
-    assert "sensor shows no filament" in report.questions[0]
-    assert loaded.get("h0").state == "unknown"
 
 
 def test_recover_reports_disconnected_unit_for_verified_load(rig):
@@ -415,7 +369,7 @@ def test_recover_reports_disconnected_unit_for_verified_load(rig):
     before = loaded.get("h0")
     report = coord.recover("h0")
     assert not report.ok
-    assert "disconnected" in report.questions[0]
+    assert "disconnected" in report.waiting[0]
     assert loaded.get("h0") == before
 
 

@@ -9,11 +9,11 @@ def test_interrupted_unattributed_manual_head_cannot_promote_presence(rig):
     rig['default'].assign(5, d, rig['topo'])
     rig['identities']['h0'] = rig['identities']['ace0:0']
     loaded.mark_unknown('h0', interrupted=True)
-    assert loaded.is_held_unknown('h0') and loaded.get('h0').destination is None
+    assert loaded.get('h0').destination is None
     p.set_sensor('h0', True)
     out = c.select_tool(5)
     assert not out.ok, out
-    assert loaded.is_held_unknown('h0') and not loaded.get('h0').verified
+    assert not loaded.get('h0').verified
 
 
 def test_ace2_external_same_slot_stop_invalidates_owned_exemption(rig, ace2_rig):
@@ -43,4 +43,5 @@ def test_failed_ace_purge_cannot_be_relabelled_by_a_manual_tool(rig):
     c.recover('h0')
     out = c.select_tool(5)
     assert not out.ok, out
-    assert loaded.is_held_unknown('h0') and not loaded.get('h0').verified
+    # RB-28 P4: the ACE filament is unloaded first; it is never recorded as hand-fed.
+    assert not (loaded.get('h0').verified and loaded.get('h0').destination == Destination('h0'))

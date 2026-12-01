@@ -31,6 +31,8 @@ gcode:
     def setup(printer):
         printer.add_object("custom_hall", FakeHall(4000))
         printer.add_object("filament_switch_sensor docked1", FakeFilamentSwitchSensor(False))
+        # RB-28 (Q3): the hand-fed head has a filament sensor; the person's filament reaches it.
+        printer.add_object("filament_switch_sensor filament1", FakeFilamentSwitchSensor(True))
         printer.lookup_object("gcode_macro _CHANGE_TOOL").on_call = lambda gcmd: (
             printer.lookup_object("toolhead").set_extruder("extruder1"))
     return minimal_boot(tmp_path, cfg=cfg, setup=setup)
@@ -113,7 +115,7 @@ def test_prepare_then_confirm_records_the_load_with_honest_evidence(tmp_path):
     load = obj.store.loaded.get(DIRECT)
     assert load.state == "loaded"
     assert load.destination.head == DIRECT and load.destination.unit is None
-    assert load.evidence.value in ("toolhead", "user_confirmed")
+    assert load.evidence.value == "toolhead"
 
 
 def test_it_is_refused_while_a_print_is_running(tmp_path):
@@ -141,16 +143,16 @@ def test_a_hand_loaded_head_publishes_its_ace_tools_and_slots_as_blocked(tmp_pat
     assert st["blocked_tools"] == {} and st["blocked_slots"] == []
     gcode.responses.clear()
     obj.store.loaded.set(DIRECT, HeadLoad.loaded(Destination(DIRECT, None, None), FilamentIdentity(),
-                                                 Evidence.USER_CONFIRMED))
+                                                 Evidence.TOOLHEAD_SENSOR))
     st = obj.get_status(0.0)
     assert [h["hand_loaded"] for h in st["heads"] if h["id"] == DIRECT] == [True]
     assert st["blocked_tools"] == {"0": "head h1 holds hand-loaded filament"}   # not T1, not the hand tool
     assert st["blocked_slots"] == [{"unit": "ace0", "slot": 0, "head": DIRECT}]
-    assert any("h1 holds hand-loaded filament; its ACE tools (T0) are unavailable" in r for r in gcode.responses)
+    assert any("Head 2 holds hand-loaded filament; its slots (A1) can load once it is pulled out" in r for r in gcode.responses), gcode.responses
     obj.store.loaded.set(DIRECT, HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
     st = obj.get_status(0.0)
     assert st["blocked_tools"] == {} and st["blocked_slots"] == []
-    assert any("h1 no longer holds hand-loaded filament; its ACE tools (T0) are available again" in r
+    assert any("Head 2 no longer holds hand-loaded filament; its slots (A1) can load again" in r
                for r in gcode.responses)
 
 

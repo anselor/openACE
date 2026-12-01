@@ -129,14 +129,12 @@ def test_active_ace_error_recovered_confirmed_then_resume_continues(rig, tmp_pat
     sd.run_sd_line(gcode, 'OPENACE_CHECKPOINT')
     assert pr.is_paused and r.obj.resume_transaction.pending.required_tool == 0
     before = len(r.device.moves)
-    with pytest.raises(FakeCommandError, match='source unverified'):
-        r.run('OPENACE_RECOVER HEAD=h0')
+    # RB-28 (Invariant S): the fault kept the slot as the head's source; recovery clears the error
+    # and settles the head by its sensor, with no question.
+    r.run('OPENACE_RECOVER HEAD=h0')
     assert pr.is_paused
     assert driver.snapshot().slots[0].motion == 'idle'
     assert len(r.device.moves) > before, 'recovery bypassed the error-clearing driver operation'
-    # A stopped unit does not identify head contents: person explicitly confirms
-    # the original continuous strand after inspecting the fault.
-    r.run('OPENACE_RECOVER HEAD=h0 UNIT=ace0 SLOT=0 CONFIRM=1')
     r.run('RESUME')
     assert not pr.is_paused and r.obj.resume_transaction.pending is None
     assert r.obj.store.loaded.get('h0').verified

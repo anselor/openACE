@@ -65,6 +65,12 @@ class OpenACEConfig:
     withdraw_step_mm: int = D.WITHDRAW_STEP_MM  # RB-25: longest single reverse command of a measured withdrawal
     rest_withdraw_fraction: float = D.REST_WITHDRAW_FRACTION  # RB-25: share of a to-rest withdrawal commanded
     runout_purge_mm: int = 100                  # extruded at the purge position after a spool runs out, to clear the tail
+    # RB-28 P1 (identify filament openACE did not load): a slow measured push and pull of this length
+    # per route, in steps of `tip_identify_step_mm`; a direction "stalled" under `tip_identify_moved_mm`.
+    # Starting values; hardware check HW1 sets them (the push stays >= the threshold + 10 mm).
+    tip_identify_push_mm: int = 20
+    tip_identify_moved_mm: int = 5
+    tip_identify_step_mm: int = 5
     assisted_reverse_step_mm: int = D.ASSISTED_REVERSE_STEP_MM # one extruder reverse step with rollback assist (bounded by the target's retract contract)
     fast_load_speed: int = D.FAST_LOAD_SPEED         # mm/s for the first leg of a load over a remembered route (0 = off)
     fast_load_fraction: float = D.FAST_LOAD_FRACTION   # that leg covers this fraction of the remembered arrival distance
@@ -256,6 +262,9 @@ def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: 
         rest_withdraw_fraction=_fraction("openace", "rest_withdraw_fraction",
                                          main.get("rest_withdraw_fraction", D.REST_WITHDRAW_FRACTION), 0.8, 1.0),
         runout_purge_mm=_whole_mm("openace", "runout_purge_mm", main.get("runout_purge_mm", 100), 0, 300),
+        tip_identify_push_mm=_whole_mm("openace", "tip_identify_push_mm", main.get("tip_identify_push_mm", 20), 10, 100),
+        tip_identify_moved_mm=_whole_mm("openace", "tip_identify_moved_mm", main.get("tip_identify_moved_mm", 5), 1, 50),
+        tip_identify_step_mm=_whole_mm("openace", "tip_identify_step_mm", main.get("tip_identify_step_mm", 5), 1, 20),
         assisted_reverse_step_mm=_whole_mm("openace", "assisted_reverse_step_mm",
                                            main.get("assisted_reverse_step_mm", D.ASSISTED_REVERSE_STEP_MM), 1, MAX_TARGET_RETRACT_MM),
         fast_load_speed=_whole_mm("openace", "fast_load_speed", main.get("fast_load_speed", D.FAST_LOAD_SPEED), 0, 200),
@@ -270,6 +279,9 @@ def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: 
                           % (cfg.feed_retry_mm, cfg.feed_to_sensor_mm))
     if not math.isfinite(cfg.standby_temp) or cfg.standby_temp < 0:
         raise ConfigError("[openace] standby_temp must be finite and nonnegative")
+    if cfg.tip_identify_push_mm < cfg.tip_identify_moved_mm + 10:
+        raise ConfigError("[openace] tip_identify_push_mm (%d) must be at least tip_identify_moved_mm (%d) + 10"
+                          % (cfg.tip_identify_push_mm, cfg.tip_identify_moved_mm))
     if not 1 <= cfg.max_virtual_tools <= 256:
         raise ConfigError("[openace] max_virtual_tools must be 1..256")
     if not 2.0 <= cfg.job_poll_interval <= 60.0:
@@ -289,6 +301,11 @@ def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: 
             # simply had no destination and nothing said why. Wire it instead: OPENACE_WIRE, at runtime.
             raise ConfigError("[%s] feed no longer exists: a head is ACE-fed when a slot is wired to it "
                               "(OPENACE_WIRE) and external when none is. Remove the option." % section)
+        if not v.get("toolhead_sensor"):
+            # RB-28 (owner, Q3): a head without a filament sensor is not supported. openACE never asks
+            # a person what is in a head, and without a sensor nothing else can say.
+            raise ConfigError("[%s] toolhead_sensor is required: openACE needs a filament sensor on "
+                              "every head" % section)
         head_cfgs.append(HeadConfig(hid, v["extruder"],
                                     v.get("toolhead_sensor") or None, float(v.get("nozzle", 0.4)),
                                     v.get("dock_sensor") or None,

@@ -41,16 +41,14 @@ def test_manual_submission_checks_only_the_actions_it_will_execute(rig):
     assert 'change_tool macro is missing' in problems
     assert seen == [('change_tool',)]
 
-def test_sensorless_manual_submission_needs_this_sessions_confirmed_source(rig):
-    rig['topo'].heads['h2'] = replace(rig['topo'].heads['h2'], toolhead_sensor=None)
+def test_a_hand_head_whose_sensor_cannot_report_presence_is_refused_by_name(rig):
+    """RB-28 (Q3): no "verified this session" waiver for a sensorless hand head."""
     printer = rig['printer']
     printer._caps.heads['h2'] = replace(printer._caps.heads['h2'], toolhead_sensor=False)
     ident = rig['identities']['h2']
     rig['loaded'].set('h2', HeadLoad.loaded(D, ident, Evidence.PERSISTED))
     problems = rig['coord'].preflight_destination(D, 250)
-    assert any('CONFIRM' in p or 'this session' in p for p in problems)
-    rig['loaded'].set('h2', HeadLoad.loaded(D, ident, Evidence.USER_CONFIRMED))
-    assert rig['coord'].preflight_destination(D, 250) == []
+    assert any('sensor' in p for p in problems) and not any('CONFIRM' in p for p in problems), problems
 
 def test_valid_manual_preflight_does_not_turn_presence_into_a_loaded_record(rig):
     before = rig['loaded'].get('h2')

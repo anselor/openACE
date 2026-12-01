@@ -278,7 +278,7 @@ def test_extruder_action_failed_on_a_middle_step_keeps_printer_motion_reserved(r
     assert out.op_id in coord.operation_manager.motion_hold_reasons()
     assert coord.stop_pending.get("ace0") is False                       # the ACE itself was confirmed stopped
     report = coord.recover("h0")
-    assert not report.ok and any("verify that motion stopped" in q for q in report.questions)
+    assert not report.ok and any("verify that motion stopped" in q for q in report.waiting)
     assert "printer:motion" in coord.operation_manager.reservations.held_by(out.op_id)
 
 
@@ -406,14 +406,9 @@ def test_a_load_with_no_temperature_is_refused_before_selection(rig, monkeypatch
     assert_refused_before_selection(rig, out, "no load temperature for head h0", "OPENACE_SET_FILAMENT")
 
 
-def test_preflight_does_not_apply_capture_rules_to_direct_or_sensorless_heads(rig):
+def test_preflight_does_not_apply_capture_rules_to_direct_heads(rig):
     coord = rig["coord"]
     caps = coord.printer.capabilities().heads
-    caps["h1"] = HeadCapabilities(False, True, True, 0.4)                # sensorless: capture_mm 0, no token
-    coord.config.sensorless_load_mm["h1"] = 400
-    out = coord.select_tool(2)                                           # h1 <- ace0:2, length-based
-    assert out.ok, out.reason
-    assert not any(e[0] == "h1" for e in rig["printer"].extrudes)
     caps["h2"] = HeadCapabilities(True, True, True, 0.4)                 # direct head: nothing to capture
     out = coord.select_tool(4)
     assert out.ok, out.reason

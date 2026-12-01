@@ -116,7 +116,7 @@ def test_reset_state_is_refused_while_a_stop_is_unresolved(rig):
     before = r.obj.store.config_revision
     with pytest.raises(Exception) as excinfo:
         r.run('OPENACE_RESET_STATE FORCE=1')
-    assert 'OPENACE_RECOVER' in str(excinfo.value)
+    assert 'stop be confirmed' in str(excinfo.value)
     assert r.obj.store.config_revision == before
 
 
@@ -294,7 +294,7 @@ def test_recover_releases_the_printer_only_when_a_barrier_returns(rig):
     c = r.obj.coordinator
     report = c.recover()
     assert c.operation_manager.reservations.holder('printer:motion') is not None
-    assert any('stays reserved' in q for q in report.questions)
+    assert any('stays reserved' in q for q in report.waiting)
     state['fail'] = False
     report = c.recover()
     assert any('toolhead is idle' in a for a in report.applied)

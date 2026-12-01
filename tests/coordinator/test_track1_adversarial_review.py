@@ -80,7 +80,9 @@ def test_transient_unreadable_inlet_gets_one_reread_after_stop(rig):
     assert out['travel_mm'] == 50
 
 
-def test_unknown_present_head_never_retracts_candidate_sources(rig):
+def test_unknown_present_head_moves_candidates_only_to_identify_them(rig):
+    """RB-28 P1 supersedes D3: identification pushes and pulls each candidate; no other motion (no
+    long rollback, no assist) runs before the occupant is identified."""
     c, u, p, _, probes = adaptive_setup(rig)
     del c._adaptive_backoff  # observe real UnitSim commands, not the flow-test stub
     c.loaded.mark_unknown('h0', interrupted=True)
@@ -88,8 +90,9 @@ def test_unknown_present_head_never_retracts_candidate_sources(rig):
     probes[:] = [(True, 10)] * 10
     u.calls.clear()
     out = c.select_tool(1)
-    assert not out.ok
-    assert not [call for call in u.calls if call[0] in ('retract', 'feed', 'assist_on', 'rollback_assist_on')], u.calls
+    assert not out.ok and out.stage == 'identify', out
+    moved = [call for call in u.calls if call[0] in ('retract', 'feed', 'assist_on', 'rollback_assist_on')]
+    assert all(':push:' in call[2] or ':pull:' in call[2] for call in moved), moved
 
 
 def test_plain_load_finite_probe_catchups_share_the_outer_command_budget(rig):
@@ -150,23 +153,5 @@ def test_session_change_during_slot_reread_cannot_issue_extruder_reverse(rig):
     assert not any(name in ('tip_heat', 'tip_segment') for name, _, _ in p.calls), p.calls
 
 
-def test_confirm_cannot_turn_a_configured_unreadable_sensor_into_sensorless_evidence(rig):
-    c, p, loaded = rig['coord'], rig['printer'], rig['loaded']
-    assert c.select_tool(0).ok
-    p._sensors['h0'] = None
-    report = c.recover('h0', confirm=Destination('h0', 'ace0', 0))
-    assert not report.ok, report
-    assert not loaded.get('h0').verified
 
 
-def test_manual_tool_cannot_relabel_continuity_unestablished_ace_filament(rig):
-    c, p, loaded = rig['coord'], rig['printer'], rig['loaded']
-    ace = Destination('h0', 'ace0', 0)
-    direct = Destination('h0')
-    rig['default'].assign(5, direct, rig['topo'])
-    rig['identities']['h0'] = rig['identities']['ace0:0']
-    loaded.mark_continuity_unestablished('h0', ace, rig['identities']['ace0:0'])
-    p.set_sensor('h0', True)
-    out = c.select_tool(5)
-    assert not out.ok, out
-    assert not loaded.get('h0').verified

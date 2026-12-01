@@ -1,4 +1,5 @@
 """Fresh host restart cannot borrow an old in-memory continuation record."""
+from tests.klipper.klipper_helpers import remembered
 from pathlib import Path
 from tests.klipper.test_full_extra import rig
 from tests.klipper.test_start_boundary import vendor_printer
@@ -47,7 +48,8 @@ def test_fresh_paused_host_requires_mapping_tool_and_original_evidence(rig, tmp_
     assert fresh.obj.resume_transaction.pending is not original_record
 
     fresh.printer.lookup_object('filament_switch_sensor filament0').set(True)
-    fresh.run('OPENACE_RECOVER HEAD=h0 UNIT=ace0 SLOT=0 CONFIRM=1')
+    remembered(fresh.obj, 'h0', 'ace0', 0)
+    fresh.run('OPENACE_RECOVER HEAD=h0')
     fresh.run('OPENACE_SELECT TOOL=0')
     assert fresh.obj.store.loaded.get('h0').verified
     assert fresh.obj._current_tool == 0

@@ -5,10 +5,13 @@ is what a person does. This waits for the reopen (as RESUME's own preparation do
 more. Any other refusal is raised unchanged."""
 from tests.klipper.fake_klippy import FakeCommandError
 
-RECOVER_H0 = 'OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0'
+RECOVER_H0 = 'OPENACE_RECOVER HEAD=h0'
 
 
 def recover_after_reconnect(r, command=RECOVER_H0, unit='ace0'):
+    if command == RECOVER_H0:
+        from tests.klipper.klipper_helpers import remembered
+        remembered(r.obj, 'h0', 'ace0', 0)      # RB-28: the source is on the record, never confirmed
     try:
         r.run(command)
     except FakeCommandError as exc:

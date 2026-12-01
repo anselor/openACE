@@ -23,6 +23,10 @@ class OutcomeClass:
     # Evidence contradicts the recipe (stuck inlet, inlet back after clearing, slot empty): the
     # operator has to look before anything moves.
     INSPECT = "operator_inspection"
+    # RB-28 P2: the pull-back ended with the head sensor still reading filament -- a broken strand, a
+    # runout tail or a replaced unit's old filament that no slot pulls back. The runout purge handles
+    # it; it is never a question.
+    RETAINED = "filament_retained"
     # A time/command budget is spent; §1.6: positive progress never overrides that. A command limit
     # or command budget running out is NOT physical contact: the commands it did issue moved.
     BUDGET_EXHAUSTED = "budget_exhausted"

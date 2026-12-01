@@ -425,6 +425,7 @@ class OpenACE:
             self.printer.add_object("openace_progress", self.progress_status)
         self.tool_maps = _ToolMaps(self)
         self.dryer_status = UiPublication(self._dryer_content, time.monotonic)
+        self._dryer_retargeting = set()                 # units with a dryer stop/start in flight
         self.dryer_status.MIN_INTERVAL_S = 2.0
         if self.printer.lookup_object("openace_dryer", None) is None:
             self.printer.add_object("openace_dryer", self.dryer_status)
@@ -617,7 +618,7 @@ class OpenACE:
                 issued.append((unit_id, slot, unit.session, OpResult(True, op_id)))
             if self.coordinator is not None:
                 self.coordinator.register_shutdown_obligation("shutdown:%s" % unit_id, unit_id)
-            self._mark_unit_heads_unknown(unit_id)
+            self._unit_heads_uncertain(unit_id)
         self._await_shutdown_delivery(issued, reason)
 
     def _await_shutdown_delivery(self, issued, reason):
@@ -691,7 +692,7 @@ class OpenACE:
         for unit_id in sorted(self.shutdown_stop_delivery):
             states = self.shutdown_stop_delivery[unit_id]
             logging.warning("openace: %s: shutdown stops for %s: %s. Delivery is not confirmation: "
-                            "run OPENACE_RECOVER before printing.", reason, unit_id,
+                            "the next load or unload confirms them first.", reason, unit_id,
                             ", ".join("%s=%s" % (op, state) for op, state in sorted(states.items())))
         if self.coordinator is not None and self.shutdown_stop_delivery:
             self.coordinator.last_error = (
@@ -1058,16 +1059,21 @@ class OpenACE:
         self.identity_persistence = "saved"
         return True
 
-    def _mark_unit_heads_unknown(self, unit_id):
-        """Every head this unit can feed loses its loaded state, not only the heads loaded FROM it.
-
-        "empty" is an observation about a unit's slots. When the unit is replaced, or was moving when
-        the printer shut down, that observation is about a situation that no longer exists.
-        """
-        for (unit, _slot), head in sorted(self.store.topology.wiring.items()):
-            if unit == unit_id:
-                self.store.loaded.mark_unknown(head)
-        self.store.loaded.mark_unit_unknown(unit_id)
+    def _unit_heads_uncertain(self, unit_id, replaced=False):
+        """RB-28 (Invariant S, R-h): a head whose record names this unit keeps that source as history
+        (PERSISTED), to be corroborated by its sensor at the next press; a record already moving keeps
+        its in-transit statement. `replaced` (Q6): the new unit's filament is at rest, so the old unit's
+        parked records go; a head still holding the old filament is P2's at its next change."""
+        loaded = self.store.loaded
+        for head, load in sorted(loaded.all().items()):
+            d = load.destination
+            if d is None or d.is_direct or d.unit != unit_id or load.moving:
+                continue
+            loaded.mark_uncertain(head, d, moved=False)
+        if replaced:
+            for key, entry in sorted(loaded.parked_records().items()):
+                if entry.get("unit") == unit_id:
+                    loaded.clear_parked(Destination(entry["head"], entry["unit"], int(entry["slot"])))
 
     def _refresh_effective_settings(self):
         # Parse defaults once at the binding boundary, after persisted fields and
@@ -1465,12 +1471,23 @@ class OpenACE:
         # Reopen and RE-IDENTIFY against the accepted record (R33): accepting is a statement about which
         # unit is attached, and the only way to act on it is to look again.
         unit.close("accepted replacement")
+        # The reopen builds a NEW session, which cannot see the old one's threads: a reader still parked
+        # in its last read keeps the port's exclusive lock until that read returns, so opening at once
+        # can fail with "could not exclusively lock port". Wait for the old session to end, exactly as
+        # `UnitRuntime.reopen` does (test flake 2026-12-01; the same race exists on the machine).
+        if unit.session is not None:
+            unit.session.shutdown("accepted replacement")
+        blocked = unit.await_termination()
+        if blocked:
+            raise gcmd.error(self._say("openace: unit %s was accepted, but its previous connection has not "
+                                       "ended yet: %s" % (unit_id, blocked)))
         unit.open(lambda ok, reason, uid=unit_id, expected=unit:
                   self._unit_ready(uid, ok, reason, expected))
-        self._mark_unit_heads_unknown(unit_id)
+        self._unit_heads_uncertain(unit_id, replaced=True)
         self.state_revision += 1
-        gcmd.respond_info(self._relabel("openace: unit %s accepted. Its loaded state is now unknown: run "
-                                        "OPENACE_RECOVER before printing." % unit_id))
+        gcmd.respond_info(self._relabel("openace: unit %s accepted. Its slots start at rest; a head "
+                                        "still holding the old unit's filament is checked at its next "
+                                        "load or unload." % unit_id))
 
     def _busy_heads(self):
         """The heads no configuration edit may touch, each with the reason it is held.
@@ -1535,21 +1552,22 @@ class OpenACE:
         known = getattr(self, "_hand_loaded_known", set())
         if now == (head in known):
             return
-        tools = sorted(int(t) for t, d in self.store.default_map.assigned().items()
-                       if d.head == head and not d.is_direct)
-        names = ", ".join("T%d" % t for t in tools)
+        # Slot labels, never tool numbers (owner: user text names slots and heads).
+        slots = sorted({(d.unit, d.slot) for d in self.store.default_map.assigned().values()
+                        if d.head == head and not d.is_direct})
+        names = ", ".join("%s:%d" % s for s in slots)
         if now:
             known.add(head)
             if names:
-                msg = ("openace: %s holds hand-loaded filament; its ACE tools (%s) are unavailable until it is "
-                       "pulled out and OPENACE_RECOVER HEAD=%s confirms the head is empty (EMPTY=1 if it has "
-                       "no sensor)" % (head, names, head))
+                msg = ("openace: head %s holds hand-loaded filament; its slots (%s) can load once it is "
+                       "pulled out and its filament sensor reads clear" % (head, names))
             else:
-                msg = "openace: %s holds hand-loaded filament" % head   # no ACE tool to block
+                msg = "openace: head %s holds hand-loaded filament" % head   # no ACE slot to block
         else:
             known.discard(head)
-            msg = ("openace: %s no longer holds hand-loaded filament; its ACE tools (%s) are available again"
-                   % (head, names) if names else "openace: %s no longer holds hand-loaded filament" % head)
+            msg = ("openace: head %s no longer holds hand-loaded filament; its slots (%s) can load again"
+                   % (head, names) if names else "openace: head %s no longer holds hand-loaded filament" % head)
+        msg = self._say(msg)
         self._hand_loaded_known = known
         logging.info("%s", msg)
         try:
@@ -1616,14 +1634,12 @@ class OpenACE:
                     # A PORT, and nothing more. The endpoint this unit last
                     # resolved to is still there; whether the unit behind it is the same one, or is
                     # answering at all, is what the reopen's identification is for.
-                    entry["action"] = ("unit %s is not connected (%s); its port is still present: run "
-                                       "OPENACE_RECOVER (or OPENACE_RECOVER UNIT=%s) to reopen and "
-                                       "re-identify it. Its heads stay unknown until recovery proves "
-                                       "them." % (unit_id, why, unit_id))
+                    entry["action"] = ("unit %s is not connected (%s); its port is still present: the "
+                                       "next load, unload or Resume reopens and re-identifies it"
+                                       % (unit_id, why))
                 else:
                     entry["action"] = ("unit %s is not connected (%s) and its port is not attached; "
-                                       "check the cable, then run OPENACE_RECOVER"
-                                       % (unit_id, why))
+                                       "check its connection, then try again" % (unit_id, why))
             elif not entry["identity_distinguishable"]:
                 # The approved `usb_path:` fallback binds a PLACE (Global Constraint 6). openACE
                 # connects on it, and says here what it therefore cannot promise: a different unit
@@ -2427,6 +2443,8 @@ class OpenACE:
         if not self.job_active:
             return
         for unit_id in sorted(self.units):
+            if unit_id in self._dryer_retargeting:
+                continue                                  # a stop/start for it is in flight
             driver = self._dryer_driver(unit_id)
             block = self._dryer_policy(unit_id)
             if driver is None or block is None or not block["feeding"]:
@@ -2440,28 +2458,169 @@ class OpenACE:
             if row.get("state") not in ("starting", "keeping") or target is None or target <= cap:
                 continue
             minutes = max(1, int(math.ceil(left or 1)))
-            self.gcode.respond_info("openace: %s dryer lowered from %d C to %d C while this print feeds from it"
-                                    % (unit_id, int(round(target)), cap))
-            driver.set_dryer(0, 0, lambda result: None)
-            deadline = self.reactor.monotonic() + 30.0
+            self.gcode.respond_info(self._say("openace: %s dryer lowered from %d C to %d C while this print "
+                                              "feeds from it" % (unit_id, int(round(target)), cap)))
+            # What the person had set, so it comes back when this print stops feeding from the unit
+            # (hardware 2026-12-01: after CANCEL_PRINT ACE B stayed at the lowered 40 C).
+            self._set_dryer_derated(unit_id, {"nominal": int(round(target)), "cap": int(cap)})
+            self._retarget_dryer(driver, unit_id, int(cap), minutes, "lowering")
 
-            def restart(eventtime, driver=driver, unit_id=unit_id, cap=cap, minutes=minutes, deadline=deadline):
+    def _set_dryer_derated(self, unit_id, record):
+        """Remember (or, with None, forget) what openACE lowered a unit's dryer from, on disk too, so a
+        restart right after a print ends does not lose it. A failed save is logged; nothing waits."""
+        derated = self.store.dryer_derated
+        if record is None:
+            if derated.pop(unit_id, None) is None:
+                return
+        else:
+            if derated.get(unit_id) == record:
+                return
+            derated[unit_id] = dict(record)
+        if self.persistence != "ok" or self.editor.read_only_reason:
+            return
+        try:
+            self._persist_candidate(self.store.to_literal(), self.store.config_revision)
+        except Exception as exc:
+            logging.warning("openace: the dryer record for %s could not be saved: %s", unit_id, exc)
+
+    def _retarget_dryer(self, driver, unit_id, temperature, minutes, what, previous=None, restoring=False):
+        """The unit only accepts a new setting when stopped: stop it, then start it again at
+        `temperature` for `minutes` once it reports stopped. Nothing waits on it.
+
+        A lowering (the print-time derate to a material cap, `restoring` False) that is refused or
+        raises is tried once more at the cap, never at the hotter target it had: a print feeds from
+        the unit. If that fails too, the dryer is left off and the console says so once.
+
+        `restoring`: a restore to the person's target, `previous` being the lowered target. If a print
+        has started feeding from the unit again meanwhile, it goes back at the lowered target instead,
+        and the record stays. A refused restore falls back to the lowered target, which is cooler.
+
+        One retarget per unit at a time: while one is in flight, derate and restore skip that unit
+        (`_dryer_retargeting`), so overlapping polls never issue a second stop/start."""
+        self._dryer_retargeting.add(unit_id)
+        try:
+            driver.set_dryer(0, 0, lambda result: None)
+        except Exception:
+            self._dryer_retargeting.discard(unit_id)
+            raise
+        deadline = self.reactor.monotonic() + 30.0
+
+        def start(target):
+            try:
+                sent = driver.set_dryer(int(target), int(minutes), lambda result: None)
+            except Exception as exc:
+                logging.exception("openace: %s the dryer on %s failed", what, unit_id)
+                return "it raised %s" % exc
+            return "" if sent.ok else (sent.reason or "it was refused")
+
+        def settle_at(target, lowering):
+            why = start(target)
+            if not why:
+                return
+            if lowering:
+                # Never hotter than the cap while a print feeds from the unit: once more at the cap,
+                # then off.
+                again = start(target)
+                if again:
+                    logging.warning("openace: lowering the %s dryer to %d C failed (%s, then %s)",
+                                    unit_id, target, why, again)
+                    self.gcode.respond_info(self._say(
+                        "openace: %s dryer could not be lowered to %d C for the print; left off"
+                        % (unit_id, target)))
+                return
+            if previous is not None:
+                again = start(previous)               # a restore: back to the lowered target, cooler
+                self.gcode.respond_info(self._say(
+                    "openace: %s dryer could not be set to %d C (%s); %s" % (
+                        unit_id, target, why,
+                        "left at %d C" % previous if not again else
+                        "it could not go back to %d C either (%s) and is off" % (previous, again))))
+                return
+            self.gcode.respond_info(self._say("openace: %s dryer could not be set to %d C (%s); it "
+                                              "is off" % (unit_id, target, why)))
+
+        def step(eventtime):
+            try:
+                stopped = driver.dryer_status().get("state") == "stop"
+            except Exception:
+                logging.exception("openace: %s the dryer on %s failed", what, unit_id)
+                return self.reactor.NEVER
+            if stopped:
+                target, lowering = temperature, not restoring
+                if restoring and previous is not None:
+                    block = self._dryer_policy(unit_id)
+                    if block is not None and block["feeding"]:
+                        # A print feeds from it again: it stays at the lowered target, and is
+                        # restored when that print stops feeding.
+                        target, lowering = previous, True
+                        self._set_dryer_derated(unit_id, {"nominal": temperature, "cap": previous})
+                settle_at(target, lowering)
+                self.dryer_status._at = None
+                return self.reactor.NEVER
+            if eventtime > deadline:
+                logging.warning("openace: %s dryer did not report stopped; left off", unit_id)
+                return self.reactor.NEVER
+            return eventtime + 1.0
+
+        def restart(eventtime):
+            # The in-flight flag clears on every exit that ends this timer, an exception included:
+            # a flag left set would silently stop every later derate and restore for the unit.
+            done = True
+            try:
                 try:
-                    if driver.dryer_status().get("state") == "stop":
-                        sent = driver.set_dryer(int(cap), int(minutes), lambda result: None)
-                        if not sent.ok:
-                            logging.warning("openace: %s dryer could not be restarted at %d C: %s",
-                                            unit_id, cap, sent.reason)
-                        self.dryer_status._at = None
-                        return self.reactor.NEVER
+                    result = step(eventtime)
                 except Exception:
-                    logging.exception("openace: lowering the dryer on %s failed", unit_id)
+                    logging.exception("openace: %s the dryer on %s failed", what, unit_id)
                     return self.reactor.NEVER
-                if eventtime > deadline:
-                    logging.warning("openace: %s dryer did not report stopped; left off", unit_id)
-                    return self.reactor.NEVER
-                return eventtime + 1.0
+                done = result == self.reactor.NEVER
+                return result
+            finally:
+                if done:
+                    self._dryer_retargeting.discard(unit_id)
+        try:
             self.reactor.register_timer(restart, self.reactor.monotonic() + 1.0)
+        except Exception:
+            self._dryer_retargeting.discard(unit_id)
+            raise
+
+    def restore_dryers_after_print(self):
+        """A dryer openACE lowered for a print goes back to what the person had set once no print feeds
+        from that unit any more (the print completed, was cancelled or failed, or its feed moved to another
+        unit), keeping the time that is left. Only if the dryer is still running at the lowered target:
+        a person who changed or stopped it since has the last word, and the record is dropped. Called on
+        every print-state poll, so it happens within one poll."""
+        derated = self.store.dryer_derated
+        if not derated:
+            return
+        for unit_id in sorted(derated):
+            if unit_id in self._dryer_retargeting:
+                continue                                  # a stop/start for it is in flight
+            record = dict(derated[unit_id])
+            driver = self._dryer_driver(unit_id)
+            if driver is None:
+                continue                                  # disconnected: decide when it is back
+            block = self._dryer_policy(unit_id)
+            if block is not None and block["feeding"]:
+                continue                                  # a print still feeds from it
+            self._set_dryer_derated(unit_id, None)
+            try:
+                row = driver.dryer_status()
+            except Exception:
+                continue
+            target, left = row.get("target_c"), row.get("remaining_minutes")
+            if row.get("state") not in ("starting", "keeping") or target is None \
+                    or int(round(target)) != record["cap"]:
+                continue                                  # stopped, finished or changed by a person
+            nominal = record["nominal"]
+            if block is not None and block.get("limit") is not None:
+                nominal = min(nominal, int(block["limit"]))   # the slots' materials still decide the ceiling
+            if nominal <= record["cap"]:
+                continue
+            minutes = max(1, int(math.ceil(left or 1)))
+            self.gcode.respond_info(self._say("openace: %s dryer back to %d C; no print feeds from it now"
+                                              % (unit_id, nominal)))
+            self._retarget_dryer(driver, unit_id, nominal, minutes, "restoring", previous=record["cap"],
+                                 restoring=True)
 
     def _dryer_command(self, gcmd, name, temperature, minutes):
         unit_id = gcmd.get("UNIT")
@@ -2548,13 +2707,15 @@ class OpenACE:
                 present = None
         if present is False:
             raise gcmd.error("openace: head %s reads no filament at its sensor; push it in first" % head.id)
-        evidence = Evidence.TOOLHEAD_SENSOR if present is True else Evidence.USER_CONFIRMED
+        if present is not True:
+            # RB-28 (Q3): only the head's sensor can say a hand load happened; never "on your word".
+            raise gcmd.error(self._say("openace: head %s's filament sensor cannot be read; check it, "
+                                       "then try again" % head.id))
         d = Destination(head.id)
         identity = self.store.identities.get(head.id) or FilamentIdentity()
-        if self.store.loaded.set(head.id, HeadLoad.loaded(d, identity, evidence)) is False:
+        if self.store.loaded.set(head.id, HeadLoad.loaded(d, identity, Evidence.TOOLHEAD_SENSOR)) is False:
             raise gcmd.error("openace: head %s holds filament, but the record could not be saved" % head.id)
-        gcmd.respond_info("openace: %s recorded loaded by hand (%s)" % (
-            head.id, "sensor reads filament" if present is True else "on your word; this head has no readable sensor"))
+        gcmd.respond_info("openace: %s recorded loaded by hand (sensor reads filament)" % head.id)
 
     JOG_MAX_MM = 50
     JOG_ACE_RETRACT_MAX_MM = 10     # an ACE holds its end of the filament; the buffer takes only so much
@@ -2654,11 +2815,12 @@ class OpenACE:
                 present = None
         if present is True:
             raise gcmd.error("openace: head %s still reads filament at its sensor; pull it clear first" % head.id)
-        evidence = Evidence.TOOLHEAD_SENSOR if present is False else Evidence.USER_CONFIRMED
-        if self.store.loaded.set(head.id, HeadLoad.empty(evidence)) is False:
+        if present is not False:
+            raise gcmd.error(self._say("openace: head %s's filament sensor cannot be read; check it, "
+                                       "then try again" % head.id))
+        if self.store.loaded.set(head.id, HeadLoad.empty(Evidence.TOOLHEAD_SENSOR)) is False:
             raise gcmd.error("openace: head %s is empty, but the record could not be saved" % head.id)
-        gcmd.respond_info("openace: %s recorded empty (%s)" % (
-            head.id, "sensor reads clear" if present is False else "on your word; this head has no readable sensor"))
+        gcmd.respond_info("openace: %s recorded empty (sensor reads clear)" % head.id)
 
     def cmd_LOAD_DIRECT(self, gcmd):
         """Bring a directly-fed head to where a person can push filament into it, and record the result.
@@ -2859,7 +3021,7 @@ class OpenACE:
         if busy["heads"] or busy["units"]:
             raise gcmd.error(
                 "openace: resources are still held (%s); resetting would discard the wiring that says "
-                "what they belong to. Run OPENACE_RECOVER and let every stop be confirmed first."
+                "what they belong to. Let every stop be confirmed first (try the load or unload again)."
                 % "; ".join(["head %s %s" % (h, r) for h, r in sorted(busy["heads"].items())]
                             + ["unit %s %s" % (u, r) for u, r in sorted(busy["units"].items())]))
         was_corrupt = self.persistence == "corrupt"
@@ -3045,8 +3207,8 @@ class OpenACE:
             raise gcmd.error("openace: %s is in progress; wait for it to finish" % self.operation)
         load = self.store.loaded.get(head.id)
         if not (load.state == "loaded" and load.destination is not None and load.verified):
-            raise gcmd.error("openace: %s on %s needs a verified load; run OPENACE_RECOVER HEAD=%s first"
-                             % (name, head.id, head.id))
+            raise gcmd.error(self._say("openace: %s on %s needs a confirmed load; load it first, or "
+                                       "try again once its filament sensor reads it" % (name, head.id)))
         self.operation = "purge %s" % head.id
         try:
             why = self.coordinator.run_with_assist(load.destination, lambda: prev(gcmd))
@@ -3515,6 +3677,13 @@ class OpenACE:
                 # (independent review, 2026-11-28: it did not, and the print ended).
                 running.add((name.split(" ", 1)[1] if " " in name else name).upper())
         return running
+
+    def console_line(self, text):
+        """A line the coordinator wants a person to read on the console, with labels, never ids."""
+        try:
+            self.gcode.respond_info(self._say(text))
+        except Exception:
+            logging.exception("openace: a console line could not be shown")
 
     def _say(self, text):
         """Console text a person reads: slot labels and head NUMBERS, not internal ids (owner,
@@ -4279,7 +4448,9 @@ class OpenACE:
             "openace: the spool in %s ran out; printing continues on what is left in the tube and "
             "pauses for a new spool when it reaches head %s" % (self._slot_label(destination), head))
 
-    def _assist_fault(self, reason):
+    def _assist_fault(self, reason, unit=None):
+        """`unit`: the unit the fault is on, when it is one -- its assist is switched off with the
+        print's own; a live operation's assist on a healthy unit is left to that operation."""
         if self._background_stopped:
             return
         state = self.lifecycle._print_state()
@@ -4304,10 +4475,13 @@ class OpenACE:
             return
         scope = (self._job_generation, self._job_identity(), id(record))
         if getattr(self, "_assist_pause_pending", None) == scope:
+            if unit is not None:
+                self._assist_pause_units.add(unit)   # the pending pause switches this one off too
             return
         if already_pausing:
             return                        # already paused: the fault is recorded, not re-announced
         self._assist_pause_pending = scope
+        self._assist_pause_units = faulted = set([unit]) if unit is not None else set()
         def owns_job():
             return (self.job_active and not self._background_stopped and not self.printer.is_shutdown()
                     and scope[:2] == (self._job_generation, self._job_identity())
@@ -4333,7 +4507,7 @@ class OpenACE:
                 with mutex:
                     self._reconcile_print_state()
                     if owns_job():
-                        self._pause_print_for_fault(reason, owns_job)
+                        self._pause_print_for_fault(reason, owns_job, units=tuple(sorted(faulted)))
             except Exception as exc:
                 logging.exception("openace: deferred formal PAUSE failed")
                 if self.printer_actions.is_safety_exception(exc):
@@ -4463,10 +4637,14 @@ class OpenACE:
                 return self.reactor.NEVER
             self.reactor.register_timer(resume, self.reactor.monotonic() + 1.0)
 
-    def _pause_print_for_fault(self, reason, owns_job=None, gcmd=None):
+    def _pause_print_for_fault(self, reason, owns_job=None, gcmd=None, units=()):
         """An asynchronous filament fault (spool lost, assist error, link lost) pauses the print
         through the same verified path a failed swap uses, with the feed assist
-        switched off while nothing pulls; the RESUME wrapper restores it."""
+        switched off while nothing pulls; the RESUME wrapper restores it.
+
+        Switched off: the print's own assist (no live operation owns it) and every assist on the
+        faulting `units`. Never a live operation's assist on a healthy unit: a person's unload on
+        the paused print keeps its pull-back assist (TEST-01)."""
         if owns_job is None:
             scope = (self._job_generation, self._job_identity())
             owns_job = lambda: (self.job_active and not self.printer.is_shutdown()
@@ -4475,7 +4653,10 @@ class OpenACE:
             return
         try:
             if self.coordinator is not None:
-                self.coordinator.stop_buffers("print paused: " + reason)
+                owner_ids = set(self.coordinator.pause_assist_ids())
+                for unit in units:
+                    owner_ids |= self.coordinator.pause_assist_ids(unit)
+                self.coordinator.stop_buffers("print paused: " + reason, owner_ids=owner_ids)
         except Exception as exc:
             logging.warning("openace: assist-off for the pause raised: %s", exc)
             if self.printer_actions.is_safety_exception(exc):
@@ -5182,7 +5363,7 @@ class OpenACE:
             report = coordinator.recover(d.head if d is not None else None)
             self._report_recovery(gcmd, report.applied)
             if not report.ok:
-                gcmd.respond_raw(self._resume_words("!! openace: recovery incomplete; the print stays paused: %s" % "; ".join(report.questions)))
+                gcmd.respond_raw(self._resume_words("!! openace: recovery incomplete; the print stays paused: %s" % "; ".join(report.waiting)))
                 return False
             if (self._job_generation != generation or self._fault_sequence != fault_sequence
                     or not self.job_active or self.resume_transaction.pending is not captured_record):
@@ -5364,15 +5545,17 @@ class OpenACE:
         """Reconcile loaded state against evidence, and resolve unconfirmed stops (R26).
 
         Deliberately allowed while a stop is unresolved: resolving one is what this command is FOR, and
-        refusing it there would leave the operator with no way forward. `CONFIRM=1` is how the operator
-        supplies the evidence openACE cannot obtain -- which destination is actually loaded -- and it is
-        refused without a destination, because "confirmed" with nothing named confirms nothing.
+        refusing it there would leave the operator with no way forward. It moves nothing and asks
+        nothing: heads settle by their sensors (RB-28 P0).
         """
         if self.coordinator is None or self.routing is None:
             raise gcmd.error("openace: no ACE driver loaded; there is nothing to reconcile against")
-        modes = [k for k in ("CLEAR_PAUSE", "FORGET", "EMPTY", "CONFIRM") if gcmd.get(k, None) is not None]
-        if len(modes) > 1:
-            raise gcmd.error("openace: use one of %s at a time" % ", ".join("%s=1" % m for m in modes))
+        unknown = set(gcmd.get_command_parameters()) - {"HEAD", "UNIT", "CLEAR_PAUSE"}
+        if unknown:
+            # RB-28: openACE never asks what is in a head, so there is nothing to confirm, forget or
+            # declare empty here; the old parameters are refused rather than silently ignored.
+            raise gcmd.error("openace: recovery takes HEAD=, UNIT= and CLEAR_PAUSE=1 only (not %s)"
+                             % ", ".join(sorted(unknown)))
         if gcmd.get_int("CLEAR_PAUSE", 0):
             paused = getattr(self.coordinator, "paused", None) if self.coordinator is not None else None
             if paused:
@@ -5381,58 +5564,12 @@ class OpenACE:
             else:
                 gcmd.respond_info("openace: not paused")
             return
-        if gcmd.get("FORGET", None) is not None:
-            if gcmd.get("FORGET") != "1" or any(gcmd.get(k, None) is not None for k in ("CONFIRM", "UNIT", "SLOT")):
-                raise gcmd.error("openace: FORGET requires literal FORGET=1 and HEAD only")
-            self._reconcile_print_state()
-            if self.job_active or self.operation is not None:
-                raise gcmd.error("openace: FORGET requires no active job or operation")
-            head = gcmd.get("HEAD")
-            self.routing.refresh()
-            why = self.coordinator.forget_head(head)
-            self.state_revision += 1
-            if why:
-                raise gcmd.error("openace: %s" % why)
-            # Codex review 2026-09-20: an explicit FORGET is an operator statement and must survive a
-            # restart; only the session-level unknowns (disconnect, cancel) are kept off the disk.
-            if self.persistence == "ok" and not self.editor.read_only_reason:
-                try:
-                    self._persist_candidate(self.store.to_literal(), self.store.config_revision)
-                except Exception as e:
-                    self.last_error = "openace: FORGET for %s could not be saved: %s" % (head, e)
-                    logging.warning("%s", self.last_error)
-            gcmd.respond_info("openace: head %s marked UNKNOWN; no filament position inferred" % head)
-            return
-        if gcmd.get("EMPTY", None) is not None:
-            # For a head with no sensor: after someone pulls hand-loaded filament, this is the only way to
-            # say so. A sensor that reads filament still wins.
-            if gcmd.get("EMPTY") != "1" or any(gcmd.get(k, None) is not None for k in ("CONFIRM", "UNIT", "SLOT")):
-                raise gcmd.error("openace: EMPTY requires literal EMPTY=1 and HEAD only")
-            self._reconcile_print_state()
-            if self.operation is not None:
-                raise gcmd.error("openace: %s is in progress; wait for it to finish" % self.operation)
-            head = gcmd.get("HEAD")
-            why = self.coordinator.confirm_empty(head)
-            if why:
-                raise gcmd.error("openace: %s" % why)
-            self.state_revision += 1
-            gcmd.respond_info("openace: head %s recorded as empty on your word" % head)
-            return
         self._reconnect_units(gcmd, gcmd.get("UNIT", None))
         head = gcmd.get("HEAD", None)
-        confirm = None
-        if gcmd.get_int("CONFIRM", 0):
-            if head is None:
-                raise gcmd.error("openace: CONFIRM=1 needs HEAD= (and UNIT=/SLOT= for an ACE slot): "
-                                 "openACE will not record a confirmation that names no destination")
-            unit, slot = self._destination_args(gcmd)
-            confirm = Destination(head, unit, slot)
-            if not self.store.topology.has_destination(confirm):
-                raise gcmd.error("openace: no tool uses %s, so it is not a known route" % confirm)
-        report = self.routing.recover(head, confirm)
+        report = self.routing.recover(head)
         self._report_recovery(gcmd, report.applied)
         if not report.ok:
-            raise gcmd.error(self._say("openace: recovery incomplete: %s" % "; ".join(report.questions)))
+            raise gcmd.error(self._say("openace: recovery incomplete: %s" % "; ".join(report.waiting)))
         self.state_revision += 1
         gcmd.respond_info("openace: recovery complete")
 
@@ -5522,8 +5659,6 @@ class OpenACE:
         gcmd.respond_info("openace: assist off; filament record retained. Select the head again before printing to restore assist.")
 
     def _reconnect_units(self, gcmd, only=None):
-        if gcmd is None:
-            gcmd = SimpleNamespace(respond_info=lambda msg: logging.info(msg))
         """Reopen every configured unit whose session closed while its port stayed present (D1).
 
         This runs FIRST, before any head is reconciled, because the rest of recovery is built on
@@ -5544,6 +5679,8 @@ class OpenACE:
             out is never reissued; the only thing sent to the reopened unit is the stop that recovery
             issues to obtain fresh evidence.
         """
+        if gcmd is None:
+            gcmd = SimpleNamespace(respond_info=lambda msg: logging.info(msg))
         if only is not None and only not in self.units:
             raise gcmd.error("openace: no unit %r is configured" % only)
         names = [uid for uid in sorted(self.units) if only is None or uid == only]
@@ -5585,8 +5722,8 @@ class OpenACE:
                     # was told is down quietly become ready, identity comparison and driver handoff
                     # included. Getting it back takes another OPENACE_RECOVER.
                     reason = ("unit %s did not answer the reopen in time (%.0f s); the attempt was "
-                              "abandoned and the unit stays disconnected. Run OPENACE_RECOVER again to "
-                              "try once more." % (unit_id, self.runtime.REOPEN_DEADLINE_S))
+                              "abandoned and the unit stays disconnected; check its connection, then "
+                              "try again." % (unit_id, self.runtime.REOPEN_DEADLINE_S))
                     runtime.abandon_reopen(reason)
                     gcmd.respond_info("openace: %s" % reason)
                     continue

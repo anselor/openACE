@@ -11,7 +11,6 @@ def test_persisted_is_never_verified():
     assert load.state == "loaded"
     assert load.verified is False
     assert HeadLoad.loaded(d, FilamentIdentity("PLA"), Evidence.TOOLHEAD_SENSOR).verified is True
-    assert HeadLoad.loaded(d, FilamentIdentity("PLA"), Evidence.LENGTH_ONLY).verified is True
 
 
 def test_registry_defaults_unknown_and_demotes_after_restart():
@@ -28,15 +27,16 @@ def test_registry_defaults_unknown_and_demotes_after_restart():
     assert reg.get("h1").verified_empty is False
 
 
-def test_unit_disconnect_marks_fed_heads_unknown():
+def test_unit_disconnect_keeps_fed_heads_sources_as_history():
+    """RB-28 Invariant S: a unit link loss demotes, never drops, the source of a head it fed."""
     reg = LoadedRegistry(["h0", "h1", "h2"])
     reg.set("h0", HeadLoad.loaded(Destination("h0", "ace0", 0), FilamentIdentity("PLA"), Evidence.BOTH))
     reg.set("h1", HeadLoad.loaded(Destination("h1", "ace1", 2), FilamentIdentity("PLA"), Evidence.BOTH))
     reg.set("h2", HeadLoad.loaded(Destination("h2"), FilamentIdentity("ABS"), Evidence.TOOLHEAD_SENSOR))
-    reg.mark_unit_unknown("ace0")
-    assert reg.get("h0").state == "unknown"
-    assert reg.get("h1").state == "loaded"
-    assert reg.get("h2").state == "loaded"
+    reg.demote_unit_to_persisted("ace0")
+    assert reg.get("h0").destination == Destination("h0", "ace0", 0) and reg.get("h0").evidence == Evidence.PERSISTED
+    assert reg.get("h1").verified
+    assert reg.get("h2").verified
 
 
 def test_direct_head_load_has_no_unit():

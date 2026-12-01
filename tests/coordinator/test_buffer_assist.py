@@ -82,14 +82,6 @@ def test_failed_stop_keeps_owner_and_refuses_motion_and_edits(buffer):
     assert 'ace0' in r['coord'].busy_resources()['units']
 
 
-def test_forget_never_reconfirms_sensor_or_erases_unresolved_stop(buffer):
-    r = buffer
-    load(r)
-    r['unit'].assist = lambda slot, on, op, **_kw: OpResult(False, op, 'offline')
-    assert 'unconfirmed' in r['coord'].forget_head('h0')
-    assert r['loaded'].get('h0').state == 'unknown'
-    assert r['coord'].stop_pending['ace0']
-    assert r['coord'].buffer_owners
 
 
 def test_disconnect_keeps_a_historical_load_until_recovery_without_auto_restart(buffer):
@@ -159,13 +151,6 @@ def test_stale_start_fault_does_not_demote_a_new_owner(buffer):
 
 
 
-def test_forget_success_does_not_erase_an_unrelated_motion_obligation(buffer):
-    r = buffer; c = r['coord']
-    r['loaded'].mark_unknown('h0')
-    c.operation_manager.hold_motion('old', '', 'printer barrier failed')
-    c.operation_manager.reservations.acquire(['printer:motion'], 'old')
-    assert c.forget_head('h0') == ''
-    assert c.operation_manager.motion_hold_reasons()['old'] and c.operation_manager.reservations.holder('printer:motion') == 'old'
 
 
 def test_recovery_finishes_owner_after_first_assist_off_rejected(buffer):
@@ -238,7 +223,7 @@ def test_print_end_marks_unknown_only_when_assist_off_is_unconfirmed(buffer):
     c.config.stop_confirm_s = 0.2
     r['unit'].assist = lambda slot, on, op, **_kw: OpResult(True, op)     # acknowledged, never confirmed
     c.stop_buffers('print ended (complete)')
-    assert c.loaded.get('h0').state == 'unknown'
+    assert not c.loaded.get('h0').verified and c.loaded.get('h0').destination is not None   # RB-28: source kept
 
 
 def test_run_with_assist_validates_the_owner_and_settles_motion(buffer):
@@ -255,7 +240,7 @@ def test_run_with_assist_validates_the_owner_and_settles_motion(buffer):
     assert ran == [True] and c.loaded.get('h0').state == 'loaded'
     r['printer'].settle_motion = lambda: (False, 'barrier timed out')
     why = c.run_with_assist(d, lambda: None)
-    assert 'did not settle' in why and c.loaded.get('h0').state == 'unknown'
+    assert 'did not settle' in why and not c.loaded.get('h0').verified and c.loaded.get('h0').destination == d
 
 
 def test_run_with_assist_stops_the_assist_it_started_even_when_the_barrier_fails(buffer):

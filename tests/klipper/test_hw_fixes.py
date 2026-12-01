@@ -17,6 +17,7 @@ head that had not changed since start-up had no observation at all.
 Both are reproduced here through the booted extra, against the emulated unit on a real pty, so what is
 exercised is the path the operator was on.
 """
+from tests.klipper.klipper_helpers import remembered
 import dataclasses
 
 import pytest
@@ -98,7 +99,8 @@ def test_the_coordinator_is_repointed_at_the_driver_the_reopen_built(rig):
     r.setup_map()
     _present(r)
     unit = _unplug(r)
-    r.run("OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0")
+    remembered(r.obj, 'h0', 'ace0', 0)
+    r.run('OPENACE_RECOVER HEAD=h0')
     assert r.obj.coordinator.units["ace0"] is unit.view
     assert unit.view.driver is unit.driver
     assert r.obj.coordinator.units["ace0"].snapshot().connected
@@ -158,7 +160,8 @@ def test_an_unresolved_stop_does_not_block_the_reconnect_and_is_confirmed_after_
     unit = _unplug(r)
     r.obj.coordinator._mark_stop_pending("ace0")
     r.obj.coordinator.operation_manager.add_unresolved("op-1", "ace0")
-    r.run("OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0")
+    remembered(r.obj, 'h0', 'ace0', 0)
+    r.run('OPENACE_RECOVER HEAD=h0')
     assert unit.driver.snapshot().connected, unit.error
     assert not r.obj.coordinator.stop_pending.get("ace0")
     assert "op-1" not in r.obj.coordinator.operation_manager.unresolved_status()
@@ -204,7 +207,7 @@ def test_status_does_not_say_ready_while_the_unit_is_not_connected(rig):
     entry = r.obj.get_status(0.0)["devices"]["units"]["ace0"]
     assert entry["connected"] is False
     assert entry["status"] == "disconnected"
-    assert "OPENACE_RECOVER" in entry["action"]
+    assert "reopens" in entry["action"] and "OPENACE_" not in entry["action"]
     assert "check the cable" not in entry["action"]      # the port is attached; the cable is not it
     assert entry["port_present"] is True
 
@@ -232,7 +235,7 @@ def test_recovery_reads_presence_on_demand_when_no_edge_was_observed(rig):
     _present(r)                                      # filament is there, and no edge announced it
     assert actions.read_presence("h0") is True
     assert "no toolhead sensor" not in _needs_confirmation(r)
-    assert "filament present but source unverified" in _needs_confirmation(r)
+    assert "did not load" in _needs_confirmation(r)       # RB-28: information, never a question
 
 
 def test_a_qualified_sensor_still_records_an_empty_head_on_its_own(rig):
@@ -347,8 +350,8 @@ def test_an_unreadable_qualified_sensor_says_so_instead_of_quoting_the_cache(rig
     assert r.obj.printer_actions._sensors["h0"] is False          # the start-up cache says clear
     r.obj.printer_actions.read_presence = lambda head: None       # and the sensor cannot be read now
     message = _needs_confirmation(r)
-    assert "filament0 could not be read" in message and "unavailable" in message
-    assert "no toolhead sensor" not in message
+    assert "filament sensor cannot be read" in message                 # RB-28 P5: what to check
+    assert "no toolhead sensor" not in message and "clear" not in message
     assert r.obj.store.loaded.get("h0").state == "unknown"
 
 
@@ -365,6 +368,6 @@ def test_an_unreadable_unqualified_sensor_reports_unavailable_never_stale_data(r
     r.obj.printer_actions._sensors["h0"] = True                   # an edge DID land, and is now stale
     r.obj.printer_actions.read_presence = lambda head: None
     message = _needs_confirmation(r)
-    assert "could not be read" in message and "unavailable" in message
+    assert "cannot be read" in message or "could not be read" in message
     assert "reports filament present" not in message, "a stale edge was presented as the current reading"
     assert r.obj.store.loaded.get("h0").state == "unknown"

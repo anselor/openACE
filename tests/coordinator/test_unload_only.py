@@ -30,7 +30,10 @@ def test_unload_head_refuses_an_unverified_record(rig):
     c = loaded(rig)
     rig['loaded'].mark_unknown('h0')
     out = c.unload_head('h0')
-    assert not out.ok and out.stage == 'preflight' and 'OPENACE_RECOVER' in out.reason
+    # RB-28: sourceless filament at a two-route head is identified first (P1); here no slot can be
+    # matched, so it ends in the alert, never a question.
+    assert not out.ok and out.stage in ('identify', 'preflight')
+    assert 'CONFIRM' not in out.reason
 
 
 def test_unload_head_to_unit_walks_back_in_bounded_steps_until_the_ace_endpoint(rig):

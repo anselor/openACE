@@ -20,3 +20,15 @@ def refused(r, line, fragment):
         r.run(line)
     assert fragment in str(excinfo.value), str(excinfo.value)
     return str(excinfo.value)
+
+
+def remembered(obj, head, unit=None, slot=None):
+    """RB-28: the state a head's own record would be in after a restart -- naming its source as
+    history -- so a plain OPENACE_RECOVER settles it by the head sensor (P0). This replaces the removed
+    `CONFIRM=1`: a test that needs a known source puts it on the record, it never asks."""
+    from openace.model.loaded import Evidence, FilamentIdentity, HeadLoad
+    from openace.model.topology import Destination
+    d = Destination(head, unit, slot)
+    key = head if unit is None else "%s:%d" % (unit, slot)
+    identity = obj.store.identities.get(key) or FilamentIdentity()
+    obj.store.loaded.set(head, HeadLoad.loaded(d, identity, Evidence.PERSISTED))

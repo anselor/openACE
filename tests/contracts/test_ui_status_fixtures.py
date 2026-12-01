@@ -38,7 +38,7 @@ def check(name, content, revision):
 
 def test_openace_ui_fixtures(ui_rig):
     loaded = ui_rig["store"].loaded
-    loaded.set("h0", HeadLoad.loaded(Destination("h0"), RED, Evidence.USER_CONFIRMED))
+    loaded.set("h0", HeadLoad.loaded(Destination("h0"), RED, Evidence.TOOLHEAD_SENSOR))
     loaded.set("h1", HeadLoad.loaded(G, GREEN, Evidence.BOTH))
     idle = check("openace_ui.idle.json", scene(ui_rig), 7)
     assert idle["busy"] is None and idle["attention"] is None
@@ -166,7 +166,39 @@ def test_an_unload_that_did_not_clear_the_head_says_what_to_do_first(ui_rig):
     assert doc["attention"]["code"] == "unload_stuck"
     assert m.startswith("Head 2 could not unload the filament from A1: it is still at the head.")
     assert m.endswith("then press Resume.") and "Details" not in m and "inlet" not in m
+    assert "by hand" not in m                                  # RB-28: never "pull it back by hand"
     assert "inlet did not" in doc["attention"]["detail"] and "Head 2 reads present" in doc["attention"]["detail"]
+
+
+def test_the_retained_filament_alert_is_the_screen_message(ui_rig):
+    """RB-28 P2: after the pull-back and the purge, the alert itself is the message; what openACE
+    measured stays in `detail`."""
+    ui_rig["store"].loaded.mark_in_transit("h1", G, GREEN, outgoing=True)
+    reason = ("head h1 still reads filament after pulling ace0:1 back and purging 100 mm. There may be "
+              "broken filament in head h1's tube, or head h1's filament sensor may be faulty. Check them, "
+              "then press Resume (what openACE saw: inlet sensor still reads present after 50 mm)")
+    doc = scene(ui_rig, job_active=True, job_tools={2: T},
+                paused={"tool": 2, "stage": "retained", "head": "h1", "reason": reason})
+    m = doc["attention"]["message"]
+    assert doc["attention"]["code"] == "unload_stuck"
+    assert "broken filament" in m and "sensor may be faulty" in m and m.endswith("press Resume.")
+    assert "what openACE saw" not in m and "50 mm" in doc["attention"]["detail"]
+    # Keyed on the stage, not the words: the same text under the plain `unload` stage is not promoted.
+    plain = scene(ui_rig, job_active=True, job_tools={2: T},
+                  paused={"tool": 2, "stage": "unload", "head": "h1", "reason": reason})
+    assert "could not unload" in plain["attention"]["message"]
+    unreadable = scene(ui_rig, job_active=True, job_tools={2: T},
+                       paused={"tool": 2, "stage": "sensor_unreadable", "head": "h1",
+                               "reason": "head h1's filament sensor cannot be read. Check it, then press Resume"})
+    assert unreadable["attention"]["code"] == "unload_stuck"
+    assert unreadable["attention"]["message"] == "Head 2's filament sensor cannot be read. Check it, then press Resume."
+
+
+def test_identification_and_hand_loaded_pauses_have_their_codes(ui_rig):
+    for stage, code in (("identify", "unknown_filament"), ("hand_loaded", "hand_loaded")):
+        doc = scene(ui_rig, job_active=True, job_tools={2: T},
+                    paused={"tool": 2, "stage": stage, "head": "h1", "reason": "x"})
+        assert doc["attention"]["code"] == code
 
 
 def test_a_swap_that_failed_because_the_unit_dropped_says_the_unit_is_disconnected(ui_rig):

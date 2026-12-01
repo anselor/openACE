@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-11-30T20:07:01-05:00",
+  "updated_at": "2026-12-01T00:55:36-05:00",
   "readiness": "R0: core works on hardware; remaining work is learned slot distances (RB-25), audit batch 2 and the owner's hand tests",
   "focus": [
     "2026-11-30: RB-25 passed its Head 4 hardware run without the owner (hub learned, Waiting at hub, swaps first try, stop during unload); GEN-04 dry-run pause/resume passed; WM+ dc-3 walked.",
@@ -7,7 +7,7 @@
   ],
   "facts": {
     "Code line": "Branch `rebuild`, based on the 2026-10-19 code that printed 15 swaps. About 28k lines against the abandoned candidate's 63k. Worktree: .worktrees/rebuild. The previous tracker is kept as status.codex-20261126.json.",
-    "Installed on the printer": "~/openace-rebuild revision 25f401a (rebuild + RB-25 + GEN-04 + RB-27 + RB-29 + PLA tip-net fix + AUD-04). WM+ dc-3 (r5/rebuild 8fe71b3). Heads 1 and 3 hand-fed and loaded; Head 2 empty (A2 just past the hub); Head 4 empty (A3 near rest, B1 behind the hub). ACE B dryer running (owner).",
+    "Installed on the printer": "~/openace-rebuild revision 43fc524 (rebuild incl. RB-25, GEN-04, RB-27, RB-29, PLA tip-net, AUD-04, TEST-01). WM+ dc-4. Head 4 holds A3.",
     "Test suite": "3,192 tests passing (2 xfail, 1 non-strict xpass) on the integration branch wip/r0-int (about 7 minutes).",
     "Printer layout": "Head 2: A1, A2, A4 through a hub. Head 4: A3 and B1. Heads 1 and 3 hand-fed. Labels: units ACE A/B, slots A1..B4, heads 1-4.",
     "Test setting": "Load extrusion is 100 mm (openace.cfg `variable_load_mm`). Do NOT lower it to save filament: about 80 mm of it is travel from the gears to the nozzle, and the unload arithmetic depends on it (15 mm caused the Head 2 failure on 2026-11-27).",
@@ -507,11 +507,11 @@
     },
     {
       "id": "REL-04",
-      "state": "working",
+      "state": "verify",
       "area": "Release",
       "title": "openACE config must not hard-depend on WM+ macros",
       "detail": "openace-zr_ultra.cfg references wmp_recovery, _WMP_HOME_Z_BOTTOM and _TIP_SHAPE_RETRACT, which blocks removing WM+ while openACE stays. Tip shaping needs porting with hardware qualification (a wrong tip jams a head).",
-      "next": "Covered by the TIP-01 design: only two WM+-only dependencies (tip-shape macros, unhomed park homing); both become openACE-owned or refused without WM+.",
+      "next": "Delivered by TIP-01 (own tip shaping; homing wrapped by the adapter). Verified in TIP-01's H4 (WM+ detached).",
       "evidence": [],
       "accept": [],
       "epic": "EP-13",
@@ -900,7 +900,10 @@
       ],
       "evidence": [
         "2026-11-30 DC-2 walk (de1b247/42f8a1e): pass install, ACE load+stop, temperature gating, Off, Mount/Dock, dryer, editor (slot view), About dialog, filament filter; fail: jog taps not queued, no jog Stop, stale Tools banner, Dock 'backend' wording (all with WM+ for DC-3). Pending owner: hand-fed load, dry-run print.",
-        "2026-11-30 DC-4 (WM+ 42cfc88) walked: screen swap 'Swap Head 4 from A3 to B1?' as one operation, stop during feed and tip shaping, part-way label, load during a pause then Resume back to Head 1, no stale idle gate, Stop returns to Home with no summary, Pause first tap. STOP NOW not provoked (no held stop occurred)."
+        "2026-11-30 DC-4 (WM+ 42cfc88) walked: screen swap 'Swap Head 4 from A3 to B1?' as one operation, stop during feed and tip shaping, part-way label, load during a pause then Resume back to Head 1, no stale idle gate, Stop returns to Home with no summary, Pause first tap. STOP NOW not provoked (no held stop occurred).",
+        "2026-12-01 regression walk on 25f401a (AUD-04): unload, load B1, swap B1->A3, swap stopped mid-feed then continued, dry-run pause/resume/cancel all pass. Paused-print unload of Head 4 REFUSED 'assist start was not acknowledged' (TEST-01 bug reproduced on hardware; failed safe, print resumed). Attention text then advised 'check the spool / pull it back by hand' (wrong cause; RB-28 removes it).",
+        "2026-12-01 walk on 43fc524 (TEST-01): B1 load, paused-print unload of Head 4 (now passes), paused-print load A3, resume, cancel: all pass.",
+        "2026-12-01 owner ran hand-fed Load/Unload on Head 3 on WM+ dc-4: both passed, no stock runout notice (DC-2 line 2 closed)."
       ],
       "next": "First walk: pairing 559fb4d + 7a77ccaf.",
       "epic": "EP-05",
@@ -1151,7 +1154,7 @@
     },
     {
       "id": "WM-15",
-      "state": "todo",
+      "state": "done",
       "area": "WM+ screen",
       "title": "Restore what the 04:54 source reconciliation dropped: compact nozzle card, disconnected units hidden on Filament",
       "detail": "Found by the WM+ agent's audit after the drying page regression (2026-11-28 23:14). Both were built on 2026-11-27 night and are absent from today's builds.",
@@ -1160,8 +1163,10 @@
         "A disconnected ACE is hidden from (or clearly marked on) the Filament page as the owner asked, without the widget fault the WM+ agent found.",
         "WM+ agent confirms nothing else from the 02:34 tree is missing."
       ],
-      "evidence": [],
-      "next": "WM+ 2026-11-30: compact nozzle card and hidden disconnected units are already in r5/rebuild; the Home head rows are the stock design (owner). Check on WM+ DC-3 and close.",
+      "evidence": [
+        "2026-12-01 owner unplugged ACE B on WM+ dc-4: openace_ui ace1 connected=false, the Filament page dropped the ACE B box; on reconnect ACE B returned with its slots and its running dryer. Tools nozzle card passed earlier."
+      ],
+      "next": "Closed.",
       "epic": "EP-05",
       "release": "R0",
       "joint": true,
@@ -1543,7 +1548,7 @@
       "area": "Recovery",
       "title": "openACE never asks the person what is in a head",
       "detail": "Owner 2026-11-30: 'We should never be asking the user what happened. We're managing filaments and if we've lost track of what we've done that's a serious problem.' The CONFIRM=1 / FORGET=1 / EMPTY=1 head-attribution questions (adaptive_flow.py:41, select.py ~580-610/1312-1322/1427/2734, unload_only.py:51/53) must be replaced by evidence: records kept through every interruption, sensors, and probes (as RB-25 localisation does).",
-      "next": "Design signed off 2026-12-01 after owner answers (docs/design/2026-11-30-never-ask-head-contents.md; flowchart docs/diagrams/openace-head-contents.html). Implementation plan §8 (14 steps) starts after TIP-01 merges.",
+      "next": "Implementation started on wip/rb28-impl (from df1b4f1).",
       "accept": [
         "No openACE text asks which filament is in a head; each former case resolves itself on the next press."
       ],
@@ -1567,11 +1572,11 @@
     },
     {
       "id": "TIP-01",
-      "state": "working",
+      "state": "verify",
       "area": "Roadmap",
       "title": "Per-material and user-defined tip shaping",
       "detail": "Owner 2026-11-30: R1. Tip shaping per material, and user-defined profiles; ships with openACE (no WM+ macro dependency, see REL-04). Owner 2026-11-30: WM+ and openACE keep parallel implementations (WM+ standalone; openACE when active, no _TIP_SHAPE_* calls), but refinement must give one shared recipe: a versioned recipe document, a machine-readable table in each repo with the version, and a drift test each side. WM+ research: Wondermaker_plus-archive/research-20261130/tip-shaping-and-purge.md.",
-      "next": "Design approved after two review rounds (docs/design/2026-11-30-tip-shaping-and-wmplus-independence.md); implementation in progress on wip/tip01-impl. WM+ coexistence guard done (r5/rebuild e86b1bc).",
+      "next": "Built and reviewed (design 2 rounds, implementation 2 rounds); session build df1b4f1 on wip/tip01-impl (TIP-01 + TEST-01), suite green twice. Needs the owner's supervised hardware session H1-H6 before merge/deploy.",
       "accept": [],
       "evidence": [
         "2026-11-30: recipe v1 published (docs/reference/tip-shaping-recipe.md, 13f0364); WM+ mirrors it with a drift test (12/12). Found openACE PLA tip net 57 -> 110 (the 57 was the abs branch); confirmed on the printer's installed macro; fixed and deployed as a481e3a."
@@ -1679,11 +1684,11 @@
     },
     {
       "id": "TEST-01",
-      "state": "todo",
+      "state": "done",
       "area": "Process",
-      "title": "Flaky emulator race: 'assist start was not acknowledged'",
+      "title": "Paused-print load/unload refused: the pause poll stops the operation's own assist",
       "detail": "Seen in several full-suite runs (test_pause_record_is_not_a_gate::test_an_unload_asked_for_on_a_paused_print..., test_job_scoped_tool_intent empty-head xfail, test_adaptive_probe_wire inlet event). Fails 3 in 10 on an untouched rebuild 0dcc9eb under -n 8. Pre-existing, not product behaviour as far as known.",
-      "next": "Find the race in the ACE emulator/test harness (assist start acknowledgement timing under load) and make it deterministic.",
+      "next": "Fixed (pause poll and fault pause stop only the print's own feed assist; borrowed owners protected; uncertain owners keep their reason). 10 green full-suite runs in a row, two reviews, deployed as 43fc524; hardware walk 2026-12-01: unload Head 4 and load A3 during a paused print both succeed (unload failed before the fix), Resume returns to Head 1, cancel clean.",
       "accept": [
         "Full suite green 10 runs in a row under -n 8."
       ],
@@ -2039,6 +2044,10 @@
   ],
   "owner": [
     {
+      "task": "TIP-01",
+      "text": "Supervised TIP-01 session at the printer: H1 PLA comparison (WM+ vs openACE, 3 runs each), H2 PETG/ABS, H3 stop mid-pull, H4 WM+ detached, H5 unhomed park homing, H6 fan check."
+    },
+    {
       "task": "RB-25",
       "text": "Reload B1's spool (run it out until the ACE shows B1 empty, let it load again) so B1 learns its distances; or approve the relative-rest option."
     },
@@ -2048,7 +2057,7 @@
     },
     {
       "task": "SCR-01",
-      "text": "WM+ owner-only checks: hand-fed Load/Unload, SAVE_CONFIG after a calibration, Discard/Continue of a saved print, unplugged-unit hiding."
+      "text": "WM+ owner-only checks still open: SAVE_CONFIG after a calibration, Discard/Continue of a saved print."
     }
   ]
 }

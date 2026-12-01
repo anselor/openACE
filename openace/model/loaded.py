@@ -13,13 +13,6 @@ class Evidence(enum.Enum):
     ACE_ONLY = "ace_only"            # unit reports the slot is fed out
     TOOLHEAD_SENSOR = "toolhead"     # toolhead sensor observed filament after a bounded feed
     BOTH = "both"
-    LENGTH_ONLY = "length_only"      # sensorless head: calibrated length strategy completed
-    USER_CONFIRMED = "user_confirmed" # sensorless head confirmed by the user in this session
-    # Track 1 I6/I7: an `unknown` that keeps the source it came from as history, because fresh head
-    # evidence failed that source's continuity -- the inlet read clear or unreadable at the commit of a
-    # load, or a verified load's inlet reads clear/unreadable at recovery. Never verified, and never
-    # upgraded by a presence that returns later (N1): only the operator settles it.
-    CONTINUITY_UNESTABLISHED = "continuity_unestablished"
     # A filament change is under way (or was cut short) and `destination` names the ONLY source whose
     # filament can be in the head: the outgoing one until its unload completes, the incoming one after.
     # Which spool is therefore known; whether it is in the head is the head sensor's to say, so the
@@ -29,10 +22,6 @@ class Evidence(enum.Enum):
     # The same statement for the filament LEAVING a head: it was in the head when the change began, so
     # a clear sensor afterwards does not say the tube is empty.
     IN_TRANSIT_OUT = "in_transit_out"
-    # An in-transit strand that nothing can move any more (its slot reads empty, its unit is gone or
-    # rewired), and the person has been told to pull it back by hand. The next load or unload with the
-    # head sensor still clear takes that as done (owner 2026-11-29: no recovery ceremony).
-    STRANDED_WARNED = "stranded_warned"
 
 
 def route_key(head, unit, slot):
@@ -44,7 +33,7 @@ def destination_key(d: Destination) -> str:
     return route_key(d.head, d.unit, d.slot)
 
 
-VERIFIED = (Evidence.ACE_ONLY, Evidence.TOOLHEAD_SENSOR, Evidence.BOTH, Evidence.LENGTH_ONLY, Evidence.USER_CONFIRMED)
+VERIFIED = (Evidence.ACE_ONLY, Evidence.TOOLHEAD_SENSOR, Evidence.BOTH)
 
 
 @dataclass(frozen=True)
@@ -74,7 +63,7 @@ class HeadLoad:
     @property
     def moving(self) -> bool:
         """A change was recorded as moving this source and has not been recorded as finished."""
-        return self.evidence in (Evidence.IN_TRANSIT, Evidence.IN_TRANSIT_OUT, Evidence.STRANDED_WARNED)
+        return self.evidence in (Evidence.IN_TRANSIT, Evidence.IN_TRANSIT_OUT)
 
     @property
     def verified(self) -> bool:
@@ -105,6 +94,10 @@ class LoadedRegistry:
         # RB-25: where openACE left a slot's filament out of rest, per route (`route_key`):
         # {"head", "unit", "slot", "out_mm" (None = unknown), "exact"}. No entry = at rest.
         self._parked = {}  # type: Dict[str, dict]
+        # RB-28 P3: per head, the slot whose strand no slot grips any more and that may still be in this
+        # head's tube ({"unit", "slot"}). While it stands, every incoming load on the head is probed
+        # first; only filament reaching the head's sensor clears it.
+        self._strands = {}  # type: Dict[str, dict]
 
     # ----- parked filament (RB-25) -----
     def parked(self, d: Destination) -> Optional[dict]:
@@ -114,6 +107,31 @@ class LoadedRegistry:
     def parked_records(self) -> Dict[str, dict]:
         return {k: dict(v) for k, v in self._parked.items()}
 
+    # ----- loose strands (RB-28 P3) -----
+    def strand(self, head: str) -> Optional[Destination]:
+        entry = self._strands.get(head)
+        return Destination(head, entry["unit"], int(entry["slot"])) if entry else None
+
+    def strand_records(self) -> Dict[str, dict]:
+        return {h: dict(v) for h, v in self._strands.items()}
+
+    def restore_strands(self, records: Dict[str, dict]) -> None:
+        """Loaded from disk: no persistence call."""
+        self._strands = {h: dict(v) for h, v in (records or {}).items() if h in self._loads}
+
+    def set_strand(self, d: Destination):
+        """Persisted at once, as a parked record is. Returns the owner's answer."""
+        entry = {"unit": d.unit, "slot": int(d.slot)}
+        if self._strands.get(d.head) == entry:
+            return None
+        self._strands[d.head] = entry
+        return self._notify_parked(d.head)
+
+    def clear_strand(self, head: str):
+        if self._strands.pop(head, None) is None:
+            return None
+        return self._notify_parked(head)
+
     def restore_parked(self, records: Dict[str, dict]) -> None:
         """Loaded from disk: no persistence call."""
         self._parked = {k: dict(v) for k, v in (records or {}).items()}
@@ -121,7 +139,7 @@ class LoadedRegistry:
     def set_parked(self, d: Destination, out_mm: Optional[float], exact: bool = False,
                    low_mm: Optional[float] = None, approx: bool = False, clean: bool = False,
                    back_mm: Optional[float] = None, from_mm: Optional[float] = None, clear: bool = False,
-                   cmd_mm: Optional[float] = None):
+                   cmd_mm: Optional[float] = None, p1_net_back: Optional[float] = None):
         """Persisted at once (before the next motion). Returns the owner's answer, as `mark_unknown`:
         True saved, False refused, None when nothing could save it. See persistence.validated_parked."""
         if out_mm is not None:
@@ -142,6 +160,9 @@ class LoadedRegistry:
             entry["back_mm"], entry["from_mm"] = max(0.0, float(back_mm)), max(0.0, float(from_mm))
             if cmd_mm is not None:
                 entry["cmd_mm"] = max(0.0, float(cmd_mm))
+        if p1_net_back:
+            # RB-28 P1: kept only by identification's own writes; any other move rewrites the record.
+            entry["p1_net_back"] = max(0.0, float(p1_net_back))
         key = destination_key(d)
         if self._parked.get(key) == entry:
             return None
@@ -167,8 +188,11 @@ class LoadedRegistry:
         self._replace(head, load)
 
     def hold_unknown(self, head: str) -> None:
-        """Mark the head's current unknown as deliberate, so it is saved and survives a restart."""
-        if self._loads[head].state == "unknown":
+        """Mark the head's current unknown as deliberate, so it is saved and survives a restart. Only a
+        record that names its source (RB-28 Invariant S): a sourceless unknown is filament openACE did not
+        put there, and nothing about it is worth pinning across a restart."""
+        load = self._loads[head]
+        if load.state == "unknown" and load.destination is not None:
             self._held.add(head)
             self._durable.pop(head, None)
 
@@ -200,31 +224,26 @@ class LoadedRegistry:
             return None
         return self._replace(head, HeadLoad.unknown(), interrupted=interrupted)
 
+    def mark_uncertain(self, head: str, destination: Destination, moved: bool,
+                       identity: Optional[FilamentIdentity] = None):
+        """openACE is no longer sure of `head`, but it knows the source in play (RB-28 Invariant S): the
+        record keeps `destination` and its identity, and is saved before the next motion. `moved`: that
+        filament may have moved (IN_TRANSIT, settled by the sensor at the next press); otherwise the
+        record stays as history (PERSISTED, corroborated at the next press). Returns the owner's answer,
+        as `mark_unknown` does."""
+        if destination is None:
+            raise ValueError("mark_uncertain needs the source openACE knew (Invariant S)")
+        current = self._loads[head]
+        if identity is None and current.destination == destination:
+            identity = current.identity
+        if moved:
+            return self._replace(head, HeadLoad.in_transit(destination, identity), interrupted=True)
+        return self._replace(head, HeadLoad("loaded", destination, identity, Evidence.PERSISTED), interrupted=True)
+
     def mark_in_transit(self, head: str, destination: Destination, identity: Optional[FilamentIdentity],
                         outgoing: bool = False):
         """Persisted before filament moves. Returns the owner's answer, as `mark_unknown` does."""
         return self._replace(head, HeadLoad.in_transit(destination, identity, outgoing), interrupted=True)
-
-    def mark_stranded_warned(self, head: str):
-        """The person was told to pull this head's in-transit strand back by hand: saved with it."""
-        load = self._loads[head]
-        if not load.moving or load.evidence == Evidence.STRANDED_WARNED:
-            return None
-        return self._replace(head, HeadLoad("unknown", load.destination, load.identity,
-                                            Evidence.STRANDED_WARNED), interrupted=True)
-
-    def mark_continuity_unestablished(self, head: str, destination: Optional[Destination],
-                                      identity: Optional[FilamentIdentity]):
-        """`continuity_unestablished(source)`: the head is unknown, held on purpose (saved, never settled
-        from the sensor), with `destination` kept as the historical source. Returns the owner's answer,
-        as `mark_unknown` does."""
-        load = HeadLoad("unknown", destination, identity, Evidence.CONTINUITY_UNESTABLISHED)
-        return self._replace(head, load, interrupted=True)
-
-    def mark_unit_unknown(self, unit_id: str) -> None:
-        for head, load in list(self._loads.items()):
-            if load.destination is not None and load.destination.unit == unit_id:
-                self._replace(head, HeadLoad.unknown())
 
     def demote_unit_to_persisted(self, unit_id: str) -> None:
         """A unit's link is gone but nothing moved: its heads keep their destinations as historical
@@ -241,9 +260,13 @@ class LoadedRegistry:
         if load.state != "unknown":
             self._held.discard(head)
             self._durable[head] = load
-        elif interrupted:
+        elif interrupted and load.destination is not None:
+            # Only an unknown that names its source is held (RB-28 Invariant S); a sourceless one is
+            # filament openACE did not put there, and the disk keeps the last durable fact.
             self._held.add(head)
             self._durable.pop(head, None)
+        elif interrupted:
+            self._held.discard(head)
         if (changed or interrupted) and self.on_change is not None:
             return self.on_change(head, load, interrupted)
         return None

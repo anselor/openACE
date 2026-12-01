@@ -37,6 +37,7 @@ from .reservations import unit_keys
 from .scheduler import Clock, Scheduler, Waiter, WaitPurpose
 from .unit_caps import measures_travel
 from .observations import ObservationMixin
+from .head_identify import HeadIdentifyMixin
 from .operations import Abort, Commit
 from .motion_executor import MotionExecutor, MotionTimeouts
 from .load_verification import VERIFY_FAILED, classify_load_verification, finish_load_report
@@ -94,18 +95,21 @@ class CoordinatorConfig:
     preclear_mm: int = D.PRECLEAR_MM
     assisted_reverse_step_mm: int = D.ASSISTED_REVERSE_STEP_MM
     retract_timeout_s: float = 60.0
-    sensorless_load_mm: Dict[str, int] = field(default_factory=dict)
     select_timeout_s: float = 60.0
     heat_timeout_s: float = 300.0
     # TIP-01: a tip shape that COOLS (PETG shapes at 235 after printing at 250) waits for the drop on a
     # parked head with no fan help; that can take over a minute.
     tip_cool_timeout_s: float = 180.0
+    tip_identify_push_mm: int = 20      # RB-28 P1: see config_model
+    tip_identify_moved_mm: int = 5
+    tip_identify_step_mm: int = 5
     action_timeout_s: float = 120.0
     stop_confirm_s: float = 3.0
     assist_max_s: float = 180.0
-    assist_fault: Optional[Callable[[str], None]] = None
+    assist_fault: Optional[Callable[..., None]] = None   # (reason, faulting unit or None)
     # Told when a slot feeding a loaded head runs out (head, destination): information, not a fault.
     spool_spent: Optional[Callable[..., None]] = None
+    console: Optional[Callable[[str], None]] = None      # a line a person reads (the binding relabels ids)
     print_active: Optional[Callable[[], bool]] = None   # ACE 2 buffer assist stays on only while this is true
     job_active: Optional[Callable[[], bool]] = None      # a print exists (printing OR paused)
     # Per ACE capture half-step (D6): fixed, not derived from the unit's unverified speed units. The
@@ -188,7 +192,7 @@ FAST_LEG_MARGIN_MM = 150
 FAST_LEG_MIN_REMAINING_MM = 300
 
 
-class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, TipShapingMixin, AutoUnloadMixin, UnloadOnlyMixin, BufferAssistMixin, RecoveryMixin):
+class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, TipShapingMixin, HeadIdentifyMixin, AutoUnloadMixin, UnloadOnlyMixin, BufferAssistMixin, RecoveryMixin):
     @property
     def paused(self):
         return self._pause_port.get_pause() if self._pause_port is not None else self._local_pause
@@ -468,16 +472,19 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             if self._closed(op) or self._aborting(op):
                 return ManualLoadResult(False, primed, self.abort(op, "manual load aborted", head), False)
             if self.operation_manager.motion_holds(op):
-                self.loaded.mark_unknown(head, interrupted=True)
+                self.loaded.mark_uncertain(head, d, moved=True, identity=self.identities.get(head))
                 operation.finish(Abort(reason))
                 return ManualLoadResult(False, primed, reason or "printer motion is unconfirmed", False)
             if caps.toolhead_sensor and self.printer.read_presence(head) is not True:
-                self.loaded.mark_unknown(head, interrupted=True)
+                self.loaded.mark_uncertain(head, d, moved=True, identity=self.identities.get(head))
                 operation.finish(Abort("inlet does not confirm filament after priming"))
                 return ManualLoadResult(False, primed, "inlet does not confirm filament after priming", False)
             identity = self.identities.get(head) or FilamentIdentity()
-            evidence = Evidence.TOOLHEAD_SENSOR if caps.toolhead_sensor else Evidence.USER_CONFIRMED
-            self.loaded.set(head, HeadLoad.loaded(d, identity, evidence))
+            if not caps.toolhead_sensor:
+                self.loaded.mark_uncertain(head, d, moved=True, identity=identity)
+                operation.finish(Abort(self._no_sensor_text(head, caps)))
+                return ManualLoadResult(False, primed, self._no_sensor_text(head, caps), False)
+            self.loaded.set(head, HeadLoad.loaded(d, identity, Evidence.TOOLHEAD_SENSOR))
             operation.finish(Abort(reason) if reason else Commit())
             return ManualLoadResult(not bool(reason), primed, reason, True)
         except Exception as original:
@@ -487,6 +494,167 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             if critical is not None:
                 raise critical from original
             raise
+
+    def _purge_tail(self, head, op, total_mm, temp, stop_on_clear, step_mm=10):
+        """Push `total_mm` through `head` in `step_mm` extruder steps at `temp` (the head is at the
+        purge position already). `stop_on_clear`: stop at the head sensor's clear edge. Returns
+        (pushed_mm, cleared, reason)."""
+        if total_mm and temp and not self.motion_executor.heater_ready(
+                head, temp, op + ":tail_heat", self.config.heat_timeout_s, self.config.ready_band_c).ok:
+            return 0, False, "head %s did not reach %.0f to purge the tail" % (head, temp)
+        caps = self.printer.capabilities().heads[head]
+        pushed = 0
+        while pushed < total_mm and not self._closed(op) and not self._aborting(op):
+            if stop_on_clear and self._presence(head, caps) is False:
+                return pushed, True, ""
+            mm = min(int(step_mm), int(total_mm) - pushed)
+            result = self._action("extrude", head, op, lambda sub, mm=mm: self.printer.extrude(head, mm, sub),
+                                  sub="%s:tail:%d:%d" % (op, int(total_mm), pushed))
+            if not result.ok:
+                return pushed, False, result.reason or "the extruder refused the move"
+            pushed += mm
+        if self._closed(op) or self._aborting(op):
+            return pushed, False, "tail purge aborted"
+        return pushed, self._presence(head, caps) is False, ""
+
+    @staticmethod
+    def _is_retained(why) -> bool:
+        """The pull-back ended with filament still at the head (RB-28 P2's trigger): typed RETAINED,
+        or the reverse envelope's no-progress once its re-seat retries are spent."""
+        from .typed_failure import OutcomeClass
+        return (OutcomeClass.RETAINED in getattr(why, "classes", ())
+                or bool(getattr(why, "detail", {}).get("retained")))
+
+    @staticmethod
+    def _retained_failure(alert, evidence=""):
+        from .typed_failure import OutcomeClass, TypedFailure
+        text = alert + (" (what openACE saw: %s)" % evidence if evidence else "")
+        return TypedFailure({OutcomeClass.INSPECT, OutcomeClass.RETAINED}, text)
+
+    @staticmethod
+    def _unload_pause_stage(why):
+        """The pause stage a screen keys on (never the text): P2's alert after the purge is
+        `retained`, an unreadable head sensor `sensor_unreadable`, anything else `unload`."""
+        from .typed_failure import OutcomeClass
+        classes = getattr(why, "classes", ())
+        if OutcomeClass.RETAINED in classes and OutcomeClass.INSPECT in classes:
+            return "retained"
+        if OutcomeClass.SENSOR_UNREADABLE in classes:
+            return "sensor_unreadable"
+        return "unload"
+
+    def _retained_text(self, head, source, purged):
+        """RB-28 P2's alert: a physical problem and what to check; never a question."""
+        return ("head %s still reads filament after pulling %s back and purging %d mm. There may be "
+                "broken filament in head %s's tube, or head %s's filament sensor may be faulty. Check "
+                "them, then press Resume" % (head, self._label(source) if source is not None and
+                                              not source.is_direct else "its filament", purged, head, head))
+
+    def _purge_retained(self, head, op, source, temp, broken, recipe=None):
+        """RB-28 P2: filament the slot does not pull back. Purge `runout_purge_mm` watching the head
+        sensor; if it clears, purge one more `runout_purge_mm` (the tail between sensor and nozzle) and
+        record the head empty. `broken` (the pull-back trigger, where `source` still grips the
+        spool-side piece): that slot is then localized forward to the now-empty head's sensor and taken
+        home, before anything else moves. Returns '' (head empty, carry on) or the alert text."""
+        total = int(self.config.runout_purge_mm)
+        if self.buffer_owners.get(head) is not None and not self._stop_buffer(head):
+            return "the feed assist on head %s could not be confirmed off before the purge; %s" % (
+                head, retry_words(self))
+        pushed, cleared, reason = self._purge_tail(head, op, total, temp, stop_on_clear=True)
+        if reason:
+            return reason
+        if not cleared:
+            return self._retained_text(head, source, pushed)
+        more, _cleared, reason = self._purge_tail(head, op, total, temp, stop_on_clear=False)
+        if reason:
+            return reason
+        self.loaded.set(head, HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
+        self._head_tool.pop(head, None)
+        self.last_note = (self.last_note + "; " if self.last_note else "") + (
+            "head %s: filament %s did not pull back was purged (%d mm)" % (
+                head, self._label(source) if source is not None and not source.is_direct else "", pushed + more))
+        if broken and source is not None and not source.is_direct:
+            # The spool-side piece is still gripped by its slot, its tip anywhere below the hub: find it
+            # forward (the head is empty, so its sensor stops it) and take it home before another slot
+            # moves into that hub (hub-jam rule). On a fixed-path route too (review): the incoming load's
+            # normal initial rollback would otherwise pull it back the full retract_mm blind. A unit
+            # that cannot measure its moves cannot be localized: the change ends in the alert instead.
+            unit = self.units.get(source.unit)
+            if unit is None or not measures_travel(unit):
+                return self._broken_strand_text(head, source)
+            if not self._rb25(source):
+                return self._find_fixed_path_strand(head, source, op, recipe)
+            self.loaded.set_parked(source, None)
+            why = self._localize(source, op, 0.0, None, home=True)
+            if why:
+                return why
+            if recipe is not None and self._position(source)[0] == "rest":
+                # It is home: the incoming load must not roll it back again as the outgoing source.
+                record = self.loaded.parked(source) or {}
+                recipe["clearance_observed_mm"] = max(float(recipe.get("clearance_observed_mm", 0.0) or 0.0),
+                                                      float(record.get("back_mm") or 0.0), 1.0)
+        return ""
+
+    def _find_fixed_path_strand(self, head, source, op, recipe):
+        """P2 broken strand on a fixed-path route (path_clear_mm configured): feed the spool-side piece
+        forward to the now-empty head's sensor, then withdraw it the route's configured clearance -- the
+        same known withdrawal a normal unload of this route makes. Never the blind retract_mm the
+        incoming load would otherwise roll it back from an unknown point."""
+        key = "%s:%d" % (source.unit, source.slot)
+        clearance = int(self.config.path_clear_mm.get(key) or 0)
+        fed = self._edge_feed(source, op + ":p2find")
+        caps = self.printer.capabilities().heads[head]
+        if not fed.ok or self._presence(head, caps) is not True or clearance <= 0:
+            return self._broken_strand_text(head, source)
+        frozen = self._adaptive_freeze(source)
+        back = self._stage_withdraw(source, op, "p2:clear", clearance, frozen)
+        if back is None or self._presence(head, caps) is not False:
+            return self._broken_strand_text(head, source)
+        if recipe is not None:
+            # It is clear of the hub by its route's own clearance: the incoming load must not roll it
+            # back again as the outgoing source.
+            recipe["clearance_observed_mm"] = max(float(recipe.get("clearance_observed_mm", 0.0) or 0.0),
+                                                  float(back), 1.0)
+        return ""
+
+    def _p3_probe(self, d, op, lost):
+        """RB-28 P3: a strand no slot grips may sit in the head's tube. The incoming slot is probed
+        forward with the RB-25 localization (measured chunks; on contact it backs off margin + spring)
+        before the load: contact -> the alert, with no feed retries against a loose strand at the hub;
+        arrival or a clear path -> the load goes on."""
+        unit = self.units.get(d.unit)
+        if unit is None or not measures_travel(unit):
+            return ""                             # nothing measures the path; the load's own checks apply
+        self.loaded.set_parked(d, None)
+        why = self._localize(d, op, 0.0, None, home=True)
+        if why:
+            return why
+        status = getattr(self, "localize_status", {}) or {}
+        if status.get("result") == "head":
+            self.loaded.clear_strand(d.head)      # filament reached the sensor: the tube is clear
+        if status.get("result") == "contact":
+            what = ("%s's filament may still be in it" % self._label(lost) if lost.unit
+                    else "a loose strand may still be in it")
+            return ("something blocks head %s's tube about %.0f mm from %s's spool (%s). Check head %s's feed "
+                    "tube, then press Resume"
+                    % (d.head, float(status.get("forward_mm") or 0.0), self._label(d), what, d.head))
+        if self._position(d)[0] != "rest" and status.get("result") != "head":
+            self.loaded.clear_parked(d)
+        return ""
+
+    def _say_console(self, text):
+        console = getattr(self.config, "console", None)
+        if console is None:
+            return
+        try:
+            console(text)
+        except Exception:
+            logging.exception("openace: a console line could not be shown")
+
+    def _broken_strand_text(self, head, source):
+        return ("head %s is clear, but %s's filament broke and the piece it still holds could not be found "
+                "safely. There may be broken filament in head %s's tube; check it, then press Resume"
+                % (head, self._label(source), head))
 
     def purge_runout_tail(self, head: str, step_mm: int = 10) -> Outcome:
         """The spool feeding `head` ran out and its tail has passed the head sensor (operator,
@@ -514,18 +682,11 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             park = self._park(head, op)
             if not park.ok:
                 reason = "could not reach the purge position%s" % (": %s" % park.reason if park.reason else "")
-            elif total and temp and not self.motion_executor.heater_ready(
-                    head, temp, op + ":heat", self.config.heat_timeout_s, self.config.ready_band_c).ok:
-                reason = "head %s did not reach %.0f to purge the tail" % (head, temp)
             else:
-                while pushed < total and not self._closed(op) and not self._aborting(op):
-                    mm = min(int(step_mm), total - pushed)
-                    result = self._action("extrude", head, op, lambda sub: self.printer.extrude(head, mm, sub),
-                                          sub=op + ":tail:%d" % pushed)
-                    if not result.ok:
-                        reason = result.reason or "the extruder refused the move"
-                        break
-                    pushed += mm
+                pushed, _cleared, reason = self._purge_tail(head, op, total, temp, stop_on_clear=False,
+                                                            step_mm=step_mm)
+                if reason == "tail purge aborted":
+                    reason = ""
             if self._closed(op) or self._aborting(op):
                 return self._fail("runout", "tail purge aborted", op, head)
             # Whatever was pushed, the source is gone from the head's sensor: the head is empty of it.
@@ -542,83 +703,48 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             raise
 
     def _source_conflict(self, d: Destination, load) -> str:
-        """Why selecting `d` would move filament into a head that belongs to a different KIND of source.
+        """Why `d` cannot be selected over the KIND of filament in the head right now, in plain words
+        (RB-28 P4: never a question). A selection resolves these itself (`_resolve_kind_change`); this
+        text is for the checks that cannot move anything (print submission, the hand-load flow).
 
-        Operator, 2026-09-24: a head may offer both an ACE tool and a manual tool, but "in practice
-        openACE would generally not treat it as swappable if manually loaded." Load provenance is
-        exclusive per head: whatever filament is in it right now belongs to exactly one destination, and
-        changing the KIND of source needs a person.
-
-          * Hand-fed filament in the head, ACE tool selected: openACE has no way to take hand-fed
-            filament out, and used to ignore it entirely -- feeding ACE filament into an occupied head.
-          * ACE filament in the head, manual tool selected: a present sensor proves filament exists but
-            not where it came from, and selection used to RELABEL the ACE filament as hand-fed.
-
-        Neither is automated. An ACE-to-ACE swap on one head is normal hub work and is not a conflict.
-        Returns "" when there is none.
-
-        Track 1 I6/N1 (review F5): an `unknown` that keeps its source as history -- continuity
-        unestablished, or an interrupted change that still names where its filament came from -- is
-        just as exclusive. Filament or a fragment from that source may still be in the head, and a
-        returning presence neither proves continuity nor establishes a different source, so changing
-        the KIND of source waits until the operator resolves the old record.
-
-        Review R1: the same holds for a hand-fed tool selecting its OWN historical source. A direct
-        selection otherwise promotes whatever the sensor reads to a verified load, which would let a
-        returning presence restore continuity (N1) and remove the operator's resolution without a
-        RECOVER. Such a record is refused until OPENACE_RECOVER CONFIRM=1, or the head is emptied and a
-        RECOVER records it empty once its sensor reads clear (operator, 2026-10-04). A head never
-        recorded (no source kept) and an already-verified hand load are not affected.
-
-        Track 1 re-review round 3: a hand-fed tool never promotes presence over ANY deliberately held
-        unknown -- an interrupted change, a FORGET, continuity unestablished -- whether or not the
-        record still names a source. A failed ACE load is held unknown with no source kept, and the
-        filament in it is ACE filament; lacking a recorded source is not proof the head was never
-        loaded. FORGET discards history but does not say which filament is in the head, so after it a
-        hand-fed tool still needs CONFIRM=1 (or a RECOVER once the head is cleared and its sensor reads clear).
-        """
-        held = load.state == "unknown" and self.loaded.is_held_unknown(d.head)
-        if load.destination is None:
-            if held and d.is_direct:
-                return ("head %s is unknown on purpose (an interrupted change or FORGET): filament the sensor "
-                        "sees may be from any source, so a hand-fed tool cannot record it as loaded. Check "
-                        "the head, then: OPENACE_RECOVER HEAD=%s CONFIRM=1 if hand-fed filament is in it "
-                        "(UNIT=... SLOT=... instead if it came from an ACE slot), or pull it out by hand "
-                        "and run OPENACE_RECOVER HEAD=%s (add EMPTY=1 if it has no sensor)" % (d.head, d.head, d.head))
-            return ""
-        if load.state == "unknown" and d.is_direct and load.destination == d:
-            return ("head %s is unknown: its hand-fed load's continuity was never established, and filament "
-                    "the sensor sees now does not restore it; selecting it cannot record it as loaded. Check "
-                    "the head, then: OPENACE_RECOVER HEAD=%s CONFIRM=1 if that filament is in the head, or "
-                    "OPENACE_RECOVER HEAD=%s (add EMPTY=1 if it has no sensor) once it is empty "
-                    "(OPENACE_RECOVER HEAD=%s FORGET=1 "
-                    "discards the old record, but a hand-fed tool still needs CONFIRM=1 afterwards)"
-                    % (d.head, d.head, d.head, d.head))
-        if load.destination == d:
-            return ""
-        if load.state == "unknown":
-            if load.destination.is_direct == d.is_direct:
-                return ""
-            return ("head %s is unknown: it was last fed from %s and that load's continuity was never "
-                    "established, so filament or a fragment from it may still be in the head; %s cannot "
-                    "be recorded over it. Check the head, then: OPENACE_RECOVER HEAD=%s (add EMPTY=1 if it "
-                    "has no sensor) once it is empty, OPENACE_RECOVER HEAD=%s CONFIRM=1%s if that filament is still in it, or "
-                    "OPENACE_RECOVER HEAD=%s FORGET=1 to discard the old source%s"
-                    % (d.head, load.destination, "hand-fed filament" if d.is_direct else "a tool fed from %s:%d" % (d.unit, d.slot),
-                       d.head, d.head,
-                       "" if load.destination.is_direct else " UNIT=%s SLOT=%d" % (load.destination.unit, load.destination.slot),
-                       d.head,
-                       " (a hand-fed tool then still needs OPENACE_RECOVER HEAD=%s CONFIRM=1)" % d.head if d.is_direct else ""))
-        if load.state != "loaded":
+          * hand-fed filament in the head, ACE tool wanted: openACE has no motor behind it; it is freed
+            and the person pulls it out;
+          * ACE filament in the head, hand-fed tool wanted: it is unloaded first.
+        Returns "" when there is none."""
+        if load.state != "loaded" or load.destination is None or load.destination == d:
             return ""
         if load.destination.is_direct and not d.is_direct:
-            return ("head %s holds filament that was loaded by hand; pull it out, then run OPENACE_RECOVER "
-                    "HEAD=%s (add EMPTY=1 if it has no sensor) before selecting a tool fed from %s:%d"
-                    % (d.head, d.head, d.unit, d.slot))
+            return self._hand_out_text(d.head, d)
         if d.is_direct and not load.destination.is_direct:
-            return ("head %s holds filament from %s; run OPENACE_UNLOAD HEAD=%s, then load it by hand"
-                    % (d.head, load.destination, d.head))
+            return "head %s holds filament from %s; unload it first" % (d.head, self._label(load.destination))
         return ""
+
+    def _resolve_kind_change(self, tool, d, load, caps):
+        """RB-28 P4 inside a selection. Returns (load, None) to carry on, or (load, Outcome) to stop."""
+        if (load.destination is not None and load.destination.is_direct and load.state == "loaded"
+                and caps.toolhead_sensor and self._presence(d.head, caps) is False):
+            # P0: the hand-fed filament was pulled out; the sensor clearing settles the head empty.
+            load = HeadLoad.empty(Evidence.TOOLHEAD_SENSOR)
+            self.loaded.set(d.head, load)
+            self._head_tool.pop(d.head, None)
+            self.__dict__.setdefault("_hand_freed", set()).discard(d.head)
+            return load, None
+        if (not d.is_direct and load.state == "loaded" and load.destination is not None
+                and load.destination.is_direct):
+            out = self.free_hand_filament(d.head, load, self._op("handout"), d)
+            if out.ok:
+                return self.loaded.get(d.head), None
+            self._pause(tool, d, out.stage, out.reason)
+            return load, out
+        if (d.is_direct and load.destination is not None and not load.destination.is_direct
+                and load.state in ("loaded", "unknown")):
+            # ACE filament, a hand-fed tool wanted: it is unloaded to rest, then the hand-load flow.
+            out = self.unload_head(d.head, cool=False)
+            if not out.ok:
+                self._pause(tool, d, out.stage, out.reason)
+                return load, out
+            return self._corroborate_persisted(d.head, caps, requested=d), None
+        return load, None
 
     def select_destination(self, selection: "Selection") -> Outcome:
         """Carry out an already-resolved selection. This never re-resolves routing (R1)."""
@@ -683,6 +809,14 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             # Nothing moves into a path another slot's filament may still occupy (review 2026-11-29).
             self._pause(tool, d, "path", blocked[1])
             return Outcome(False, "path", blocked[1], op)
+        if self._needs_identify(d.head, load, caps):
+            # RB-28 P1: filament openACE did not load, at a head with two or more ACE routes. It is
+            # identified before anything heats; nobody is asked what it is.
+            found, why = self.identify_occupant(d.head)
+            if not found:
+                self._pause(tool, d, "identify", why)
+                return Outcome(False, "identify", why, op)
+            load = self._corroborate_persisted(d.head, caps, requested=d)
         if d.is_direct and self._in_transit_reseat == d.head:
             # A hand-fed tool cannot be loaded over an ACE strand left in the tube: withdraw it as
             # OPENACE_UNLOAD does, then select the tool on the now empty head.
@@ -698,23 +832,9 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             self._in_transit_reseat = None
             recycle = False
             load = HeadLoad.empty(Evidence.TOOLHEAD_SENSOR)
-        if recycle and self._in_transit_reseat != d.head and load.destination is not None and not load.destination.is_direct:
-            held = load.destination
-            unit = self.units.get(held.unit)
-            snap = unit.snapshot() if unit is not None else None
-            if snap is not None and snap.connected and held.slot < len(snap.slots) \
-                    and snap.slots[held.slot].present is False:
-                # The strand at the head is no longer gripped by its ACE slot: nothing can pull it back.
-                return Outcome(False, "slot_empty",
-                               "head %s reads filament, and the last change there was moving %s slot %d, but "
-                               "that slot now reads empty. Look at what is in the head: a loose strand has to "
-                               "be pulled out by hand; filament still fed from another slot is corrected with "
-                               "OPENACE_RECOVER HEAD=%s CONFIRM=1 UNIT=<unit> SLOT=<slot from 0>. Re-insert the "
-                               "empty slot's spool, then retry"
-                               % (d.head, held.unit, held.slot + 1, d.head), op)
-        conflict = self._source_conflict(d, load)
-        if conflict:
-            return Outcome(False, "preflight", conflict, op)
+        load, stopped = self._resolve_kind_change(tool, d, load, caps)
+        if stopped is not None:
+            return stopped
         needs_change = (not d.is_direct) and (recycle or not (load.state == "loaded" and load.destination == d and load.verified))
         old = load.destination if (needs_change and load.state == "loaded" and load.verified and load.destination and not load.destination.is_direct) else None
         adaptive_sources = self._adaptive_sources(d) if needs_change else []
@@ -773,7 +893,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             finally:
                 self._preparing_select = None
             if why:
-                self.loaded.mark_unknown(d.head)
+                # R-e: nothing has moved yet; the record before the selection still stands.
                 self._finish_abort(op)
                 return Outcome(False, "reserve", why, op)
         operation = self.operation_manager.open(op, d.head, "select", keys)
@@ -966,8 +1086,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                 #   * nothing can move it any more ("lost"): the first press warns (and records that it
                 #     did); the next press, the sensor still clear, is the person's word that it is out.
                 held = load.destination
-                if held.is_direct or load.evidence == Evidence.STRANDED_WARNED or \
-                        (load.evidence == Evidence.IN_TRANSIT and requested == held):
+                if held.is_direct or (load.evidence == Evidence.IN_TRANSIT and requested == held):
                     load = HeadLoad.empty(Evidence.TOOLHEAD_SENSOR)
                     self.loaded.set(head, load)
                     return load
@@ -976,8 +1095,29 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                     self._in_transit_recycle = head
                     self._in_transit_reseat = head
                     return HeadLoad.loaded(held, load.identity or FilamentIdentity(), Evidence.TOOLHEAD_SENSOR)
-                if hold == "lost" and self.loaded.mark_stranded_warned(head) is False:
-                    logging.warning("openace: could not save that the %s path warning was given", head)
+                if hold == "lost":
+                    # RB-28 P3: a strand short of the head that no slot grips any more. The head is
+                    # empty (its sensor reads clear); the strand's slot, if the route still exists,
+                    # keeps an unknown-position record. The incoming filament is fed forward with its
+                    # measured contact check: arrival means the path is clear; contact is reported
+                    # with where it stopped. Nobody is asked to pull anything by hand.
+                    # No parked record for it: nothing grips it, so nothing could move it to look for
+                    # it, and a spool put back in that slot starts at rest. The probe below finds the
+                    # strand if it is in the way.
+                    if self.topology.has_destination(held):
+                        self.loaded.clear_parked(held)
+                    load = HeadLoad.empty(Evidence.TOOLHEAD_SENSOR)
+                    self.loaded.set(head, load)
+                    # The marker is saved: every incoming load on this head is probed forward first
+                    # until filament reaches the head's sensor (review: never the edge feed's re-pushes
+                    # against a loose strand at the hub, on any press, across a restart).
+                    if self.loaded.set_strand(held) is False:
+                        logging.warning("openace: the loose-strand marker for %s could not be saved", head)
+                        self._say_console(
+                            "openace: head %s may have a loose strand from %s in its tube, but that could "
+                            "not be saved; after a restart its next load will not be probed first. Check "
+                            "the printer's storage (save_variables)" % (head, held))
+                    return load
                 self._in_transit_blocked = (head, self._stranded_path_text(head, held, hold))
                 return self.loaded.get(head)
             return load
@@ -1018,10 +1158,8 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
         No command names: the next press is the way on (owner: no recovery ceremony)."""
         where = "%s:%d's filament may still be in head %s's path from an interrupted change" % (
             held.unit, held.slot, head)
-        if hold == "disconnected":
-            return "%s, and %s is disconnected; reconnect it, then try again" % (where, held.unit)
-        return "%s. Pull it back past the hub by hand, then %s" % (
-            where, "press Resume" if self._in_print() else "try again")
+        return "%s, and %s is disconnected; reconnect it, then %s" % (
+            where, held.unit, "press Resume" if self._in_print() else "try again")
 
     def _preflight(self, d: Destination, caps, needs_change, unloading, load_temp, purge_mm3):
         """Ask the printer adapter for everything this change will need, before it starts (R34), and
@@ -1063,7 +1201,9 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             problems.append("material is not set for head %s" % d.head)
         caps = self.printer.capabilities().heads[d.head]
         present = self._presence(d.head, caps)
-        if (caps.toolhead_sensor and present is not True) or (caps.sensor_reports_presence and present is False):
+        if caps.toolhead_sensor and present is None:
+            problems.append(self._unreadable_text(d.head))
+        elif (caps.toolhead_sensor and present is not True) or (caps.sensor_reports_presence and present is False):
             problems.append("head %s's inlet reports %r; its required load is not established; check the filament and inlet sensor" % (d.head, present))
         snap = self.printer.snapshot()
         if snap.active_head != d.head or not snap.mounted.get(d.head, False):
@@ -1141,9 +1281,8 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                 if present is not True:
                     problems.append("head %s: inlet sensor reads %s; load filament before printing"
                                     % (d.head, present))
-            elif not (load.state == "loaded" and load.destination == d and load.verified):
-                problems.append("direct head %s has no verified load this session; run "
-                                "OPENACE_RECOVER HEAD=%s CONFIRM=1" % (d.head, d.head))
+            else:
+                problems.append(self._no_sensor_text(d.head, caps))
             problems += self.printer.preflight(("change_tool",))
             return problems
         caps = self.printer.capabilities().heads[d.head]
@@ -1276,19 +1415,22 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             present = self.printer.snapshot().sensors.get(d.head)
             if present is not True:
                 return self._fail("feed", "no filament on direct head %s (sensor %s)" % (d.head, present), op, d.head)
-            if self.loaded.is_held_unknown(d.head):
-                # Defensive (track 1 re-review round 3): presence never resolves a deliberate unknown.
-                return self._fail("preflight", "head %s is unknown on purpose; run OPENACE_RECOVER HEAD=%s "
-                                  "CONFIRM=1, or pull it out and run OPENACE_RECOVER HEAD=%s"
-                                  % (d.head, d.head, d.head), op, d.head)
+            if (load.state == "unknown" and load.destination is None
+                    and len([x for x in self.topology.destinations() if x.head == d.head]) > 1):
+                # Presence never says WHICH filament: sourceless filament at a head with other routes
+                # is not recorded as hand-fed. RB-28 P1 identifies it; until then it is reported.
+                return self._fail("preflight", self._unloaded_filament_text(d.head), op, d.head)
             self.loaded.set(d.head, HeadLoad.loaded(d, ident or FilamentIdentity(), Evidence.TOOLHEAD_SENSOR))
             return Outcome(True, "done", "", op)
-        # No qualified presence sensor (none, a motion sensor, or an intentionally unqualified one):
-        # only evidence established in THIS session is accepted (never PERSISTED). The operator's
-        # CONFIRM is operator confirmation, not sensor corroboration.
-        if load.state == "loaded" and load.destination == d and load.verified:
-            return Outcome(True, "done", "", op)
-        return self._fail("feed", "direct head %s has no qualified presence sensor and no verified load this session; run OPENACE_RECOVER HEAD=%s CONFIRM=1" % (d.head, d.head), op, d.head)
+        return self._fail("feed", self._no_sensor_text(d.head, caps), op, d.head)
+
+    @staticmethod
+    def _no_sensor_text(head, caps):
+        """RB-28 (Q3): every head has a filament sensor. One that cannot report presence right now
+        (a motion sensor, or a configured switch that is not on the printer) refuses by name."""
+        name = getattr(caps, "sensor_name", "") or ""
+        return ("head %s's filament sensor%s cannot report whether filament is there; check it, "
+                "then try again" % (head, " (%s)" % name if name else ""))
 
     def _begin_load_verification(self, unit, d, op):
         """Open a correlated regulated-assist counter window, without changing load decisions."""
@@ -1393,17 +1535,15 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
         adaptive_sources = self._selection_adaptive_sources
         if not adaptive_sources and (load.state == "unknown" or (load.state == "empty" and not load.verified_empty) \
                 or (load.state == "loaded" and not load.verified)):
-            return self._fail("unload", "head %s loaded state is not verified; run OPENACE_RECOVER HEAD=%s" % (d.head, d.head), op, d.head)
+            return self._fail("unload", "head %s's contents are not confirmed by its filament sensor yet; %s"
+                              % (d.head, retry_words(self)), op, d.head)
         if adaptive_sources and old is None and \
                 self._presence(d.head, self.printer.capabilities().heads[d.head]) is not False:
-            # D3 ("pause for now"): with hub sources too, unresolved head provenance is refused before
-            # anything moves; candidates are never retracted to guess which one is in the head.
+            # Backstop: P1 identified any sourceless filament before this point; nothing feeds into a
+            # head whose contents are still not identified.
             why = self._unattributed_head_refusal(d.head, adaptive_sources)
-            self.adaptive_status = {"state": "unattributed", "attempts": [], "source": str(d),
-                                    "learned": None, "reason": str(why),
-                                    "failure_classes": sorted(classes_of(why))}
-            self._pause(tool, d, "attribution", str(why))
-            return self._fail("attribution", str(why), op, d.head)
+            self._pause(tool, d, "identify", str(why))
+            return self._fail("identify", str(why), op, d.head)
         # From here on filament may move. The disk says "unknown" for this head until the change
         # completes: a crash or shutdown midway cannot resurrect the old
         # load, and recovery does not depend on a successful save during the shutdown itself.
@@ -1418,6 +1558,12 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
         quiet_problem = self._quiet_sensor(d.head, op)
         if quiet_problem:
             return self._fail("quiet", quiet_problem, op, d.head)
+        lost = self.loaded.strand(d.head)
+        if lost is not None and old is None:
+            why = self._p3_probe(d, op, lost)
+            if why:
+                self._pause(tool, d, "path", why)
+                return self._fail("path", why, op, d.head)
         if adaptive_sources:
             self._selection_adaptive_deadline = self.clock.now() + self.config.adaptive_timeout_s
         if self._rb25(d):
@@ -1491,12 +1637,21 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                                                  clearance_only=True)
             if retry_reasons:
                 self.unload_status["retries"] = retry_reasons
-            if not why:
+            retained = bool(why) and self._is_retained(why)
+            if retained and not self._aborting(op) and not self._closed(op):
+                # RB-28 P2: the pull-back left filament the slot does not pull back. Purge it; the
+                # change carries on with an empty head, or pauses with the alert.
+                alert = self._purge_retained(d.head, op, old, unload_temp,
+                                             broken=not why.detail.get("released"),
+                                             recipe=self._selection_unload_recipe)
+                why = alert and self._retained_failure(alert, str(why))
+            elif not why:
                 self._record_withdrawal(self._selection_unload_recipe)
             # The unload is over: nothing more can be held for it. Taken once, here, for every way
             # the unload ended (an exception out of it is cleared by `abort`).
             stop_after_unload = self._take_deferred_stop(op)
             if why:
+                pause_stage = self._unload_pause_stage(why)
                 why = str(why)                     # status and pause carry plain JSON text
                 self.unload_status["state"] = "failed"
                 self.unload_status["reason"] = why
@@ -1510,7 +1665,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                     self.operator_stop = False
                 # A stop that caused the failure (the insisting second press, or an immediate one) is
                 # worded as that stop, never as a fault.
-                self._pause(tool, d, "unload", why, stopped=stop_after_unload is not None)
+                self._pause(tool, d, pause_stage, why, stopped=stop_after_unload is not None)
                 return self._fail("unload", why, op, d.head)
         else:
             stop_after_unload = None
@@ -1865,15 +2020,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                 return failed
             evidence = Evidence.BOTH
         else:
-            mm = self.config.sensorless_load_mm.get(d.head)
-            if not mm:
-                return _LoadFailure("feed", "head %s has no sensor and no sensorless_load_mm" % d.head)
-            motion = self._motion(unit, d.slot, op + ":feed",
-                                  lambda sub: unit.feed(d.slot, mm, self.config.feed_timeout_s, sub),
-                                  self.config.feed_timeout_s + 1)
-            if not motion.ok:
-                return _LoadFailure("feed", "length-based feed of %s failed: %s" % (d, motion.reason))
-            evidence = Evidence.LENGTH_ONLY
+            return _LoadFailure("feed", self._no_sensor_text(d.head, caps))
         return self._purge_and_commit(tool, d, ident, load_temp, op, unit, attempt, evidence)
 
     def _arrive_and_capture(self, unit, d, old, caps, load_temp, op, adaptive_sources):
@@ -2023,6 +2170,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
         if snag:
             return _LoadFailure("finish_load", snag, pause="tangle")
         self.loaded.set(d.head, HeadLoad.loaded(d, ident or FilamentIdentity(), evidence))
+        self.loaded.clear_strand(d.head)          # RB-28 P3: filament reached the sensor; the tube is clear
         if self._rb25(d):
             self._distances_save_success(d)
         # ACE 2 feed assist feeds WITHOUT BOUND when nothing holds the filament (live incident,
@@ -2100,7 +2248,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
         callback = getattr(self.config, "assist_fault", None)  # binding: pause the print if one runs
         if callback is not None:
             try:
-                callback("openACE paused after a failed %s: %s" % (stage, reason))
+                callback("openACE paused after a failed %s: %s" % (stage, reason), lost[0] if lost else None)
             except Exception:
                 pass
 
@@ -2742,13 +2890,12 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             return ""
         if present is True and lost is None:
             return ""
-        what = ("is unreadable" if present is None else "reads clear" if present is False
-                else "%s during capture or purge" % lost)
-        return ("head %s: inlet sensor %s, so continuity of %s is not established; not recorded as "
-                "loaded. Check the head, then OPENACE_RECOVER HEAD=%s with CONFIRM=1 UNIT=%s SLOT=%d (that "
-                "filament is in the head) or FORGET=1; or pull it out and run OPENACE_RECOVER HEAD=%s once "
-                "the head sensor reads clear"
-                % (d.head, what, d, d.head, d.unit, d.slot, d.head))
+        if present is None or lost == "became unreadable":
+            return self._unreadable_text(d.head)
+        what = "reads clear" if present is False else "%s during capture or purge" % lost
+        # The in-transit record already names `d`; the retry (or the next press) reads the sensor afresh.
+        return ("head %s: its filament sensor %s after loading %s, so the load is not confirmed; it is "
+                "tried again" % (d.head, what, self._label(d)))
 
     def _fail(self, stage: str, reason: str, op: str, head: str) -> Outcome:
         # `abort` hands back the reason as reported: a sensor restore that failed on the way out is

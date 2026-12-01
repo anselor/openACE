@@ -34,6 +34,7 @@ max_virtual_tools: 8
 
 [openace_head h0]
 extruder: extruder
+toolhead_sensor: filament_switch_sensor filament0
 """
 
 

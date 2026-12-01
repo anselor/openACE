@@ -369,6 +369,18 @@ class OperationManager:
                              or record.op_id.startswith(excluding_scope + ":")))
                    for record in self.records.values())
 
+    def live_owner_for_scope(self, scope: str) -> Optional[str]:
+        """`owner_for_scope`, but only a RUNNING operation counts: a record held for recovery has
+        ended its work, so nothing it owns is still being driven."""
+        owner = self.owner_for_scope(scope)
+        while owner is not None:
+            record = self.records.get(owner)
+            if record is not None and record.state != OP_HELD:
+                return owner
+            parent = owner.rsplit(":", 1)[0] if ":" in owner else None
+            owner = self.owner_for_scope(parent) if parent else None
+        return None
+
     def owner_for_scope(self, scope: str) -> Optional[str]:
         owners = [record.op_id for record in self.records.values()
                   if scope == record.op_id or scope.startswith(record.op_id + ":")]

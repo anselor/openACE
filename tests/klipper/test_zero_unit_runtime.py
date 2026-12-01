@@ -3,6 +3,7 @@
 Only device discovery and external publication ports are replaced. In particular, the
 factory never constructs a coordinator or routing service on the host's behalf.
 """
+from tests.klipper.klipper_helpers import remembered
 import json
 from dataclasses import dataclass
 
@@ -37,7 +38,8 @@ class ManualPrinter:
             self.run("OPENACE_SET_FILAMENT HEAD=h%d MATERIAL=PLA TEMP=%d COLOR=112233"
                      % (index, 210 + index))
             if confirm:
-                self.run("OPENACE_RECOVER HEAD=h%d CONFIRM=1" % index)
+                remembered(self.obj, "h%d" % index)
+                self.run("OPENACE_RECOVER HEAD=h%d" % index)
 
     def close(self):
         if not self.closed:
@@ -254,7 +256,8 @@ def test_manual_submission_refuses_then_accepts_public_correction(manual_printer
             0 if missing == "temperature" else 212))
     if missing == "temperature":
         # A confirmed manual source still needs its material's print temperature.
-        r.run("OPENACE_RECOVER HEAD=h2 CONFIRM=1")
+        remembered(r.obj, 'h2')
+        r.run('OPENACE_RECOVER HEAD=h2')
     sensor = r.printer.lookup_object("filament_switch_sensor filament2")
     if missing in ("clear", "unreadable"):
         sensor.set(False if missing == "clear" else None)
@@ -322,7 +325,8 @@ def test_public_manual_prepare_refused_mount_does_not_park_or_heat_and_can_be_co
     assert not any("h2 is parked and at" in line for line in r.gcode.responses)
     assert r.obj.operation is None and not r.obj.coordinator.has_aborting_operations()
     monkeypatch.setattr(change, "on_call", original)
-    r.run("OPENACE_RECOVER HEAD=h2 CONFIRM=1")
+    remembered(r.obj, 'h2')
+    r.run('OPENACE_RECOVER HEAD=h2')
     r.run("OPENACE_LOAD_DIRECT HEAD=h2 TEMP=215")
     assert park.calls and r.printer.lookup_object("heaters").heater("extruder2").target == 215
     assert r.obj.coordinator.operation_manager.statuses() == () and r.unit_calls == []
@@ -351,7 +355,8 @@ def test_public_manual_prepare_abort_after_park_waits_for_barrier_without_heatin
     assert not any("h2 is parked and at" in line for line in r.gcode.responses)
     assert r.obj.operation is None and not r.obj.coordinator.has_aborting_operations()
     monkeypatch.setattr(park, "on_call", original)
-    r.run("OPENACE_RECOVER HEAD=h2 CONFIRM=1")
+    remembered(r.obj, 'h2')
+    r.run('OPENACE_RECOVER HEAD=h2')
     r.run("OPENACE_LOAD_DIRECT HEAD=h2 TEMP=215")
     assert r.printer.lookup_object("heaters").heater("extruder2").target == 215
     assert r.obj.coordinator.operation_manager.statuses() == () and r.unit_calls == []

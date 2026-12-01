@@ -412,9 +412,8 @@ def test_unknown_positions_with_inlet_present_pause_before_any_source_moves(rig,
     c, a, b, calls, probes, recipe = _flow_with_inlet_present(rig, occupant_slot=occupant_slot)
     probes[:] = [arrived()]
     why = c._adaptive_arrive(b, None, recipe, [a, b], 'swap')
-    assert 'head h0' in why and 'not attributed' in why, why
-    # Operator decision 2026-10-04: a head emptied by hand is settled by a plain RECOVER (sensor clear).
-    assert all(option in why for option in ('CONFIRM=1', 'FORGET=1', 'by hand and run OPENACE_RECOVER HEAD=h0;')), why
+    assert 'head h0' in why and 'did not load' in why, why
+    assert 'CONFIRM' not in why and 'FORGET' not in why and 'OPENACE_' not in why, why
     assert calls == []
 
 
@@ -423,7 +422,7 @@ def test_unknown_positions_with_an_unreadable_inlet_pause_before_any_source_move
     c, a, b, calls, probes, recipe = _flow_with_inlet_present(rig, occupant_slot=0)
     rig['printer']._sensors['h0'] = None
     why = c._adaptive_arrive(b, None, recipe, [a, b], 'swap')
-    assert 'unreadable' in why and 'not attributed' in why, why
+    assert 'cannot be read' in why, why
     assert calls == []
     assert c.loaded.get('h0').state != 'loaded'
 
@@ -441,6 +440,6 @@ def test_a_sensor_level_change_without_a_correlated_event_does_not_attribute(rig
     c._adaptive_backoff = backoff
     probes[:] = [arrived()]
     why = c._adaptive_arrive(b, None, recipe, [a, b], 'swap')
-    assert 'not attributed' in why, why
+    assert 'did not load' in why, why
     assert calls == []                                # nothing retracted, so nothing to attribute
     assert not any(e.get('note', '').startswith('inlet cleared') for e in c.adaptive_status['attempts'])

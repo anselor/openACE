@@ -101,7 +101,6 @@ def test_headless_recovery_hold_is_not_an_active_workflow_on_other_heads():
         {"slot": 2, "reason": "unexpected motion", "unexpected_motion": True}))
     assert not coord.operation_manager.has_workflows()
     assert "operation or qualification trial" not in coord.assist_off("h0")
-    assert "operation or qualification trial" not in coord.forget_head("h0")
 
 
 def test_sub_token_wait_uses_its_owning_operation_guard(rig):

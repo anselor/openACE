@@ -1,4 +1,5 @@
 """Live protocol/PTY driver replacement followed by corrected print continuation."""
+from tests.klipper.klipper_helpers import remembered
 import json
 
 from tests.klipper.test_full_extra import rig
@@ -38,7 +39,8 @@ def test_lost_assist_driver_obligations_survive_reopen_and_corrected_resume(rig,
     # Reopen may already have happened through the production auto-reconnect
     # timer; the explicit recovery command handles either case and proves the
     # fresh session's stops before the operator confirms the same source.
-    r.run('OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0')
+    remembered(r.obj, 'h0', 'ace0', 0)
+    r.run('OPENACE_RECOVER HEAD=h0')
     assert runtime.driver is not old and runtime.driver.snapshot().connected
     assert r.obj.coordinator.units['ace0'].driver is runtime.driver
     assert not r.obj.coordinator.stop_pending.get('ace0')

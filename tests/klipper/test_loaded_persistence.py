@@ -4,7 +4,7 @@ path or a config edit.
 Live 2026-09-20: T1 reused the saved hub clearance, so nothing wrote the state document; the restart
 recovered the PREVIOUS filament (slot 0) as loaded while slot 3 sat in the head."""
 from tests.klipper.test_full_extra import rig  # noqa: F401
-from tests.klipper.klipper_helpers import booted
+from tests.klipper.klipper_helpers import remembered, booted
 
 
 def saved_load(r, head='h0'):
@@ -28,12 +28,6 @@ def test_persisted_load_survives_a_restart_as_the_recovered_record(rig):
     assert load.state == 'loaded' and load.destination.slot == 0 and load.evidence.value == 'persisted'
 
 
-def test_user_confirmed_recovery_record_is_persisted(rig):
-    r = booted(rig)
-    r.printer.lookup_object('filament_switch_sensor filament0').set(True)
-    r.run('OPENACE_RECOVER HEAD=h0 UNIT=ace0 SLOT=0 CONFIRM=1')
-    saved = saved_load(r)
-    assert saved['state'] == 'loaded' and saved['destination']['slot'] == 0 and saved['evidence'] == 'user_confirmed'
 
 
 def test_unknown_after_cancel_keeps_the_last_verified_record_on_disk(rig):
@@ -41,7 +35,7 @@ def test_unknown_after_cancel_keeps_the_last_verified_record_on_disk(rig):
     last verified fact for recovery to weigh against the sensor."""
     r = booted(rig)
     r.run('OPENACE_SELECT TOOL=0')
-    r.obj.store.loaded.mark_unit_unknown('ace0')     # what a unit link loss does (openace.py)
+    r.obj.store.loaded.mark_unknown('h0')            # a session-level loss of visibility
     assert r.obj.store.loaded.get('h0').state == 'unknown'
     assert saved_load(r)['state'] == 'loaded' and saved_load(r)['destination']['slot'] == 0
 
@@ -159,16 +153,6 @@ def test_a_unit_absent_at_start_binds_when_its_device_appears(rig, monkeypatch):
     assert r.obj.get_status(0.0)['devices']['units']['ace0']['status'] == 'ready'
 
 
-def test_forget_survives_a_restart(rig):
-    r = booted(rig)
-    r.run('OPENACE_SELECT TOOL=0')
-    r.run('OPENACE_RECOVER HEAD=h0 FORGET=1')
-    assert saved_load(r)['state'] == 'unknown'
-    r.close()
-    r2 = rig()
-    assert r2.obj.store.loaded.get('h0').state == 'unknown'
-
-
 def test_openace_unload_reconciles_print_state_before_its_guard(rig):
     import pytest
     from tests.klipper.fake_klippy import FakeCommandError
@@ -230,9 +214,10 @@ def test_an_interrupted_change_persists_unknown_but_a_link_loss_does_not(rig):
     resurrect the previous load from the sensor alone; a disconnect keeps the last verified fact."""
     r = booted(rig)
     r.run('OPENACE_SELECT TOOL=0')
-    r.obj.store.loaded.mark_unit_unknown('ace0')            # link loss
+    r.obj.store.loaded.demote_unit_to_persisted('ace0')     # link loss: history, never unknown
     assert saved_load(r)['state'] == 'loaded'
-    r.obj.store.loaded.mark_unknown('h0', interrupted=True)  # what abort() does
+    from openace.model.topology import Destination
+    r.obj.store.loaded.mark_in_transit('h0', Destination('h0', 'ace0', 0), None)   # a change cut short
     assert saved_load(r)['state'] == 'unknown'
 
 
@@ -437,7 +422,7 @@ def test_vendor_purge_macro_refuses_without_a_verified_load_and_load_checks_the_
     gcode.register_command('EXTRUDE_FILAMENT', lambda g: purged.append(True))
     gcode.register_command('LOAD_FILAMENT', lambda g: None)
     r.obj._take_over_filament_macros()
-    with pytest.raises(FakeCommandError, match='verified load'):
+    with pytest.raises(FakeCommandError, match='confirmed load'):
         r.run('EXTRUDE_FILAMENT T=0')                     # h0 is empty: no vendor purge against an idle ACE
     assert purged == []
     with pytest.raises(FakeCommandError, match='TOOL='):

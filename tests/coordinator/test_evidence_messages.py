@@ -216,7 +216,7 @@ def test_recover_uncleared_device_error_reports_raw_fields_and_causes(rig, monke
     monkeypatch.setattr(u, 'snapshot', snapshot)
     monkeypatch.setattr(u, 'recover_error', lambda slot, op: OpResult(False, op, "nak"), raising=False)
     report = c.recover()
-    q = " ".join(report.questions)
+    q = " ".join(report.waiting)
     assert "ace0:1 error could not be cleared" in q, report
     assert "unit fault 'slot 1 error'" in q and "motion 'error'" in q
     assert "a jam or motor fault inside the ACE, or an ACE sensor" in q

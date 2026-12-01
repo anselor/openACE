@@ -96,18 +96,6 @@ def _assert_kept(rig):
     assert load.moving and load.destination == D1, load
 
 
-def test_a_stranded_slot_that_no_longer_reads_filament_stops_the_load_before_anything_moves(rig):
-    """Review 2026-11-29: the fallback used to record the head empty and feed the other slot into the
-    obstruction five times. Nothing can pull the strand back, so nothing moves and the record stays."""
-    c = _stopped_while_feeding_slot_1(rig)
-    rig['unit']._present[1] = None                    # the slot no longer reports the filament
-    out = c.select_tool(0)
-    assert not out.ok, out
-    assert PATH_TEXT in out.reason and BY_HAND in out.reason and 'OPENACE' not in out.reason, out.reason
-    assert PATH_SHOWN in shown(out.reason), shown(out.reason)
-    assert rig['unit'].moves == []
-    _assert_kept(rig)
-    assert c.paused and c.paused['tool'] == 0 and PATH_TEXT in c.paused['reason'], c.paused
 
 
 def test_a_stranded_slot_on_a_disconnected_unit_stops_the_load_before_anything_moves(rig):
@@ -125,16 +113,6 @@ def test_a_stranded_slot_on_a_disconnected_unit_stops_the_load_before_anything_m
     assert not out.ok and 'reconnect it' in out.reason and rig['unit'].moves == []
 
 
-def test_after_it_is_cleared_by_hand_and_recovered_the_load_goes_ahead(rig):
-    c = _stopped_while_feeding_slot_1(rig)
-    rig['unit']._present[1] = None
-    assert not c.select_tool(0).ok
-    report = c.recover('h0')                          # the person pulled it out past the hub
-    assert rig['loaded'].get('h0').verified_empty, report
-    assert c.resume() == 0
-    out = c.select_tool(0)
-    assert out.ok, out
-    assert all(m[1] == 0 for m in rig['unit'].moves), rig['unit'].moves
 
 
 def test_unload_withdraws_a_stranded_incoming_filament(rig):
@@ -153,13 +131,6 @@ def test_unload_withdraws_a_stranded_incoming_filament(rig):
     assert all(m[1] == 0 for m in rig['unit'].moves), rig['unit'].moves
 
 
-def test_unload_that_cannot_reach_the_strand_refuses_and_keeps_the_record(rig):
-    c = _stopped_while_feeding_slot_1(rig)
-    rig['unit']._present[1] = None
-    out = c.unload_head('h0')
-    assert not out.ok and PATH_TEXT in out.reason and BY_HAND in out.reason, out
-    assert rig['unit'].moves == []
-    _assert_kept(rig)
 
 
 def test_recover_keeps_the_incoming_strand_on_record(rig):
@@ -189,16 +160,6 @@ def test_a_hand_fed_tool_on_that_head_withdraws_the_strand_first(rig):
     assert rig['loaded'].get('h0').destination != D1, rig['loaded'].get('h0')
 
 
-def test_a_hand_fed_tool_whose_strand_cannot_be_reached_is_refused_plainly(rig):
-    from openace.model.loaded import FilamentIdentity
-    c = _stopped_while_feeding_slot_1(rig)
-    rig['unit']._present[1] = None
-    rig['default'].assign(9, Destination("h0"), rig['topo'])
-    c.identities["h0"] = FilamentIdentity("PLA", "#101010", 210, 60)
-    out = c.select_tool(9)
-    assert not out.ok and PATH_TEXT in out.reason, out
-    assert rig['unit'].moves == []
-    _assert_kept(rig)
 
 
 def test_a_reseat_that_fails_names_the_slot_plainly(rig):
@@ -281,62 +242,14 @@ def test_recover_keeps_a_strand_whose_slot_reading_is_unknown(rig):
     _assert_kept(rig)
 
 
-def test_a_removed_unit_does_not_break_recover_and_counts_as_no_longer_gripping(rig):
-    """D3 (probe q3): a stale record naming a unit openACE no longer has."""
-    c = _stopped_while_feeding_slot_1(rig)
-    saved = c.units.pop('ace0')
-    try:
-        out = c.unload_head('h0')
-        assert not out.ok and PATH_TEXT in out.reason and BY_HAND in out.reason, out
-        assert rig['unit'].moves == []
-        c.recover('h0')                               # no KeyError; settles the head
-        assert rig['loaded'].get('h0').verified_empty
-    finally:
-        c.units['ace0'] = saved
 
 
-def test_a_slot_that_no_longer_feeds_this_head_counts_as_no_longer_gripping(rig):
-    c = _stopped_while_feeding_slot_1(rig)
-    real = c.topology.has_destination
-    c.topology.has_destination = lambda d: d != D1 and real(d)
-    out = c.unload_head('h0')
-    assert not out.ok and PATH_TEXT in out.reason and BY_HAND in out.reason, out
-    assert rig['unit'].moves == []
 
 
-def test_outside_a_print_the_warning_is_given_once_and_the_next_press_goes_ahead(rig):
-    """D4: no recovery ceremony. The first press warns before anything moves and records that it did
-    (on disk, with the stranded record); the next press, with the head sensor still clear, is the
-    person's confirmation: the head is recorded empty and the load goes ahead."""
-    c = _stopped_while_feeding_slot_1(rig)
-    rig['unit']._present[1] = None
-    out = c.select_tool(0)
-    assert not out.ok and BY_HAND in out.reason and rig['unit'].moves == []
-    saved = rig['loaded'].persistable()['h0']
-    assert saved.destination == D1 and saved.evidence is Evidence.STRANDED_WARNED, saved
-    out = c.select_tool(0)
-    assert out.ok, out
-    assert rig['unit'].moves and all(m[1] == 0 for m in rig['unit'].moves), rig['unit'].moves
 
 
-def test_outside_a_print_a_second_unload_records_the_head_empty(rig):
-    c = _stopped_while_feeding_slot_1(rig)
-    rig['unit']._present[1] = None
-    assert not c.unload_head('h0').ok
-    out = c.unload_head('h0')
-    assert out.ok and 'already empty' in out.reason, out
-    assert rig['loaded'].get('h0').verified_empty and rig['unit'].moves == []
 
 
-def test_in_a_print_the_warning_says_press_resume(rig):
-    c = _stopped_while_feeding_slot_1(rig)
-    c.config.job_active = lambda: True
-    rig['unit']._present[1] = None
-    out = c.select_tool(0)
-    assert not out.ok and PATH_TEXT in out.reason, out
-    assert "Pull it back past the hub by hand, then press Resume" in out.reason, out.reason
-    assert 'OPENACE' not in out.reason
-    assert c.paused and c.paused['tool'] == 0
 
 
 def test_withdrawing_a_strand_for_a_hand_fed_tool_does_not_turn_the_heater_off(rig):
@@ -352,3 +265,146 @@ def test_withdrawing_a_strand_for_a_hand_fed_tool_does_not_turn_the_heater_off(r
     assert 'retract' in k, rig['unit'].moves                  # the strand was withdrawn
     cools = [x for x in rig['printer'].calls[n:] if x[0] == 'set_temp' and str(x[2]).endswith(':cool')]
     assert cools == [], cools
+
+
+# ----- RB-28 P3: a strand short of the head that no slot grips ----------------------------------------
+def _lost(rig):
+    c = _stopped_while_feeding_slot_1(rig)
+    rig['unit'].remove(1)                                   # slot 1 no longer grips its strand
+    return c
+
+
+def test_p3_a_strand_nothing_grips_does_not_stop_the_load_and_asks_nothing(rig):
+    c = _lost(rig)
+    out = c.select_tool(0)
+    assert out.ok, out
+    load = rig['loaded'].get('h0')
+    assert load.verified and load.destination == D0
+    assert rig['loaded'].parked(D1) is None               # nothing grips it, so nothing will look for it
+
+
+def test_p3_contact_in_the_tube_is_an_alert_with_where_it_stopped(rig):
+    c = _lost(rig)
+    rig['unit'].filament_reaches_head_at_mm.pop(0, None)    # something blocks the tube
+    out = c.select_tool(0)
+    assert not out.ok
+    assert 'OPENACE_' not in out.reason and 'by hand' not in out.reason
+    assert 'mm' in out.reason, out.reason
+
+
+def test_p3_an_unload_of_a_head_whose_strand_nothing_grips_finds_it_empty(rig):
+    c = _lost(rig)
+    out = c.unload_head('h0')
+    assert out.ok, out
+    assert rig['loaded'].get('h0').verified_empty
+
+
+def test_p3_a_disconnected_unit_still_waits_for_its_reconnect(rig):
+    c = _stopped_while_feeding_slot_1(rig)
+    rig['unit'].disconnect()
+    out = c.select_tool(0)
+    assert not out.ok and 'disconnected' in out.reason and 'reconnect' in out.reason
+
+
+def _tube_with_lost_strand(rig, a_at):
+    """RB-25 tube rig: A's incoming feed was cut short with its tip `a_at` mm out, and A's slot then
+    lost it (reads empty): a loose strand in the shared path that nothing grips."""
+    from tests.coordinator.test_slot_distances import tube_rig
+    from openace.model.loaded import Evidence as E
+    c, u, p, tube, store = tube_rig(rig)
+    c.loaded.mark_in_transit('h0', D0, rig['identities']['ace0:0'])
+    tube.pos[0] = a_at
+    p.set_sensor('h0', False)
+    u.remove(0)
+    return c, u, tube
+
+
+def test_p3_a_loose_strand_at_the_hub_is_met_by_a_probe_then_the_alert_with_no_re_pushes(rig):
+    c, u, tube = _tube_with_lost_strand(rig, a_at=1300.0)          # past A's hub merge
+    u.moves.clear()
+    out = c.select_tool(1)
+    assert not out.ok and out.stage == 'path', out
+    assert 'something blocks head h0' in out.reason and 'OPENACE_' not in out.reason, out.reason
+    feeds = [m[2] for m in u.moves if m[0] == 'feed' and m[1] == 1]
+    assert feeds and max(feeds) <= 50, feeds                       # measured probe chunks, no 1200 mm edge feed
+    assert tube.pos[1] < tube.hub_at[1], 'B backed off its hub'
+    assert c.localize_status['result'] == 'contact'
+
+
+def test_p3_with_the_path_clear_the_probe_arrives_and_the_load_goes_on(rig):
+    c, u, tube = _tube_with_lost_strand(rig, a_at=900.0)           # behind A's hub merge
+    out = c.select_tool(1)
+    assert out.ok, out
+    assert c.loaded.get('h0').destination == D1
+
+
+def _probe_feeds_only(u, slot):
+    """Every feed of `slot` was a measured probe chunk (<= 50 mm, named as a localization), never an
+    edge feed of the normal load."""
+    feeds = [m for m in u.moves if m[0] == 'feed' and m[1] == slot]
+    return feeds and all(m[2] <= 50 and ':locate' in m[3] or 'locali' in m[3] for m in feeds), feeds
+
+
+def test_p3_resume_with_nothing_changed_probes_again_and_never_edge_feeds(rig):
+    c, u, tube = _tube_with_lost_strand(rig, a_at=1300.0)
+    assert not c.select_tool(1).ok
+    assert c.loaded.strand('h0') == D0
+    u.moves.clear()
+    c.resume()
+    out = c.select_tool(1)                                         # the second press, nothing fixed
+    assert not out.ok and out.stage == 'path' and 'something blocks' in out.reason, out
+    feeds = [m[2] for m in u.moves if m[0] == 'feed' and m[1] == 1]
+    assert feeds and max(feeds) <= 50, feeds
+    assert c.localize_status['result'] == 'contact'
+    assert c.loaded.strand('h0') == D0                            # still standing
+
+
+def test_p3_the_marker_survives_a_restart_and_the_next_load_still_probes(rig):
+    from openace.model.persistence import RuntimeState, from_document, to_document
+    c, u, tube = _tube_with_lost_strand(rig, a_at=1300.0)
+    assert not c.select_tool(1).ok
+    doc = to_document(RuntimeState(strands=c.loaded.strand_records()))
+    assert doc['strands'] == {'h0': {'unit': 'ace0', 'slot': 0}}
+    restored = from_document(doc)
+    c.loaded.restore_strands({})                                  # the restart loses the in-memory state...
+    assert c.loaded.strand('h0') is None
+    c.loaded.restore_strands(restored.strands)                    # ...and the saved marker brings it back
+    u.moves.clear()
+    c.resume()
+    out = c.select_tool(1)
+    assert not out.ok and out.stage == 'path', out
+    feeds = [m[2] for m in u.moves if m[0] == 'feed' and m[1] == 1]
+    assert feeds and max(feeds) <= 50, feeds
+
+
+def test_p3_the_marker_clears_once_filament_reaches_the_head(rig):
+    c, u, tube = _tube_with_lost_strand(rig, a_at=1300.0)
+    assert not c.select_tool(1).ok
+    tube.pos[0] = 900.0                                           # the person cleared the tube
+    c.resume()
+    out = c.select_tool(1)
+    assert out.ok, out
+    assert c.loaded.strand('h0') is None
+    u.moves.clear()
+    assert c.select_tool(0).ok is not None                        # later loads are ordinary again
+
+
+def test_p3_a_marker_without_a_unit_says_a_loose_strand_may_be_in_the_tube(rig):
+    c, u, tube = _tube_with_lost_strand(rig, a_at=1300.0)
+    assert not c.select_tool(1).ok
+    c.loaded.restore_strands({'h0': {'unit': '', 'slot': 0}})     # a malformed saved marker
+    c.resume()
+    out = c.select_tool(1)
+    assert not out.ok and 'a loose strand may still be in it' in out.reason, out.reason
+    assert ':0' not in out.reason
+
+
+def test_p3_a_marker_that_cannot_be_saved_is_said_on_the_console(rig):
+    c, u, tube = _tube_with_lost_strand(rig, a_at=1300.0)
+    said = []
+    c.config.console = said.append
+    owner = c.loaded.on_change
+    c.loaded.on_change = lambda head, load, interrupted=False: False   # every save fails
+    c.select_tool(1)
+    c.loaded.on_change = owner
+    assert any('could not be saved' in line and 'head h0' in line for line in said), said

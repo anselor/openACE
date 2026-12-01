@@ -130,7 +130,7 @@ def test_failed_recovery_keeps_original_hold_and_question_without_partial_releas
     out = _fail_feed_after_motion(rig)
     before = operation_footprint(rig["coord"], out.op_id)
     report = rig["coord"].recover(head="h0")
-    assert not report.ok and report.questions
+    assert not report.ok and report.waiting
     assert operation_footprint(rig["coord"], out.op_id) == before
 
 

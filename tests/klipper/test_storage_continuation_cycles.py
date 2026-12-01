@@ -1,4 +1,5 @@
 """Storage refusal in a running file must remain correctable without cancellation."""
+from tests.klipper.klipper_helpers import remembered
 from tests.klipper.test_full_extra import rig
 from tests.klipper.test_start_boundary import vendor_printer
 
@@ -58,7 +59,8 @@ def test_final_save_warning_keeps_print_running_then_current_load_is_persisted(r
     park.on_call = original
     # Recovery's explicit source attestation writes the CURRENT physical record,
     # not a stale pre-failure document. No mandatory pause is invented here.
-    r.run('OPENACE_RECOVER HEAD=h0 UNIT=ace0 SLOT=0 CONFIRM=1')
+    remembered(r.obj, 'h0', 'ace0', 0)
+    r.run('OPENACE_RECOVER HEAD=h0')
     assert saved_load(r)['state'] == 'loaded'
     assert saved_load(r)['destination']['slot'] == 0
     sd.run_sd_line(gcode, 'T0')

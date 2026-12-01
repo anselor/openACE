@@ -138,7 +138,7 @@ def test_stuck_inlet_sensor_stops_paired_reverse_before_rollback_or_feed(rig):
     assert 'sensor still reads present' in out.reason and 'sensor stuck' in out.reason
     # Track 1 (I3/U4): "inspect the head before any further motion" is not retryable -- no re-seat.
     assert not c.unload_status.get('retries')
-    assert c.paused and c.paused['stage'] == 'unload' and c.paused['tool'] == 1
+    assert c.paused and c.paused['stage'] == 'retained' and c.paused['tool'] == 1   # RB-28 P2's alert
     assert not any(x[0] == 'feed' and x[1] == 1 for x in u.moves)     # the new source never fed
     assert not any(x[0] == 'retract' and x[2] >= 100 for x in u.moves)  # no hub clearance retract
     assert rig['loaded'].get('h0').state == 'unknown'

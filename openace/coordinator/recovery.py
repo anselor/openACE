@@ -17,7 +17,9 @@ from .typed_failure import DEVICE_ERROR_CAUSES, slot_reading
 @dataclass
 class RecoveryReport:
     ok: bool
-    questions: List[str] = field(default_factory=list)
+    # What recovery could not settle yet, as plain physical preconditions -- never a question about
+    # what is in a head (RB-28).
+    waiting: List[str] = field(default_factory=list)
     applied: List[str] = field(default_factory=list)
 
 
@@ -261,10 +263,19 @@ class RecoveryMixin:
                 key, None, ((ev.source, slot),), (ev.source,))
             self.operation_manager.ensure_lease(
                 key, unit_keys(ev.source, slot, unit.capabilities()))
-            self.loaded.mark_unit_unknown(ev.source)
+            # RB-28 (Invariant S): the slot that moved is the source in play for the head whose record
+            # names it; any other head on the unit keeps its record. The moved slot itself is out of
+            # rest when it is not that head's source.
+            moved = Destination(self.topology.head_for_slot(ev.source, slot) or "", ev.source, slot)
+            owner = moved.head and self.loaded.get(moved.head)
+            if owner and owner.destination == moved:
+                if not owner.moving:
+                    self.loaded.mark_uncertain(moved.head, moved, moved=True)
+            elif moved.head:
+                self.loaded.set_parked(moved, None)
             self.request_abort(ev.data["reason"])
             if self.config.assist_fault is not None:
-                self.config.assist_fault(ev.data["reason"])
+                self.config.assist_fault(ev.data["reason"], ev.source)
         if ev.kind == EventKind.CONNECTION_LOST:
             # The link is gone, the filament is where it was: keep the heads' destinations as
             # historical records for recovery to corroborate by the sensor (operator, 2026-09-20).
@@ -290,6 +301,7 @@ class RecoveryMixin:
             noted = getattr(self, "note_slot_inserted", None)
             if noted is not None:
                 noted(ev.source, ev.data["slot"])
+            self._settle_refilled_slot(ev.source, ev.data["slot"])
         elif ev.kind == EventKind.SLOT_REMOVED:
             # Operator (2026-09-20, widened 2026-11-27): an emptied slot keeps its filament details,
             # in a print or out of one. A spool pulled and pushed back is almost always the same spool,
@@ -306,11 +318,36 @@ class RecoveryMixin:
                 self.abort(op_id, "slot %s:%d removed mid-operation" % (ev.source, ev.data["slot"]),
                            self.operation_manager.head(op_id))
 
+    def _settle_refilled_slot(self, unit_id, slot):
+        """RB-28 §2.4: a slot a head record names was refilled (its flag went empty -> present). The
+        new spool sits at rest. Idle with the head sensor clear: the head is empty, and the new spool
+        loads normally. Idle with the sensor present: the old tail is still in the head; the record
+        stays, and the next change's pull-back leaves the sensor present, which is P2. Never during a
+        print (the runout chain owns that) or while an operation uses the head."""
+        head = self.topology.head_for_slot(unit_id, slot)
+        if head is None or head not in self.topology.heads:
+            return
+        load = self.loaded.get(head)
+        named = Destination(head, unit_id, slot)
+        if load.destination != named or load.moving:
+            return
+        job_active = getattr(self.config, "job_active", None)
+        if (job_active is not None and job_active()) or self.operation_manager.head_in_flight(head):
+            return
+        caps = self.printer.capabilities().heads.get(head)
+        if caps is None or not caps.toolhead_sensor:
+            return
+        if self.printer.read_presence(head) is False:
+            self.loaded.set(head, HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
+            self._head_tool.pop(head, None)
+
     # ----- recover -----
-    def recover(self, head: Optional[str] = None, confirm: Optional[Destination] = None) -> RecoveryReport:
+    def recover(self, head: Optional[str] = None) -> RecoveryReport:
+        """Confirm stops, clear latched errors and settle heads by their sensors (P0). Never asks what is
+        in a head (RB-28): what it cannot settle it reports as `waiting`, in plain physical terms."""
         report = RecoveryReport(True)
         self._recover_obligations(report)
-        self._recover_heads(report, head, confirm)
+        self._recover_heads(report, head)
         return report
 
     def _recovery_motion(self, unit, slot, sub, issue, timeout_s):
@@ -349,7 +386,7 @@ class RecoveryMixin:
                     uncleared.add(unit_id)
                     self._mark_stop_pending(unit_id, "recover:error:%s" % unit_id, slot)
                     entry = next((s for s in unit.snapshot().slots if s.index == slot), None)
-                    report.questions.append("%s:%d error could not be cleared (%s); power-cycle the unit "
+                    report.waiting.append("%s:%d error could not be cleared (%s); power-cycle the unit "
                                             "(unit fault %r, %s; possible causes: %s)"
                                             % (unit_id, slot, motion.reason, unit.snapshot().fault,
                                                slot_reading(entry), DEVICE_ERROR_CAUSES))
@@ -364,7 +401,7 @@ class RecoveryMixin:
                     and not any(o.unit == uid for o in self.buffer_owners.values()):
                 if not self._reconcile_buffer_unit(uid):
                     report.ok = False
-                    report.questions.append("unit %s: buffer assist reconciliation failed" % uid)
+                    report.waiting.append("unit %s: buffer assist reconciliation failed" % uid)
         # 1. resolve pending stops with correlated/fresh evidence, per unit
         pending_units = self.operation_manager.pending_units() | {
             unit_id for unit_id, unit in self.units.items() if unit.stop_obligations()}
@@ -375,7 +412,7 @@ class RecoveryMixin:
             unit = self.units[unit_id]
             if not unit.snapshot().connected:
                 report.ok = False
-                report.questions.append("unit %s is disconnected and has not confirmed that it stopped; "
+                report.waiting.append("unit %s is disconnected and has not confirmed that it stopped; "
                                         "reconnect it, then %s" % (unit_id, self._retry_words()))
                 continue
             # Attempt every slot -- do not short-circuit on the first failure, since each slot needs its
@@ -395,7 +432,7 @@ class RecoveryMixin:
                 report.applied.append("confirmed all slots stopped on %s" % unit_id)
             else:
                 report.ok = False
-                report.questions.append("unit %s: could not confirm stop" % unit_id)
+                report.waiting.append("unit %s: could not confirm stop" % unit_id)
                 self._mark_stop_pending(unit_id, "recover:stop:%s" % unit_id)
         # 1b. re-run the motion barrier for any operation whose toolhead state is unknown. Only a
         # barrier that RETURNS is evidence that the machine is idle, so nothing else may clear this.
@@ -407,7 +444,7 @@ class RecoveryMixin:
             verify = getattr(self.printer, "verify_motion_stopped", None)
             if verify is None:
                 report.ok = False
-                report.questions.append("%s: the printer cannot verify that motion stopped (%s); "
+                report.waiting.append("%s: the printer cannot verify that motion stopped (%s); "
                                         "restart Klipper before printing" % (op_id, why))
                 continue
             ok, reason = verify()
@@ -417,7 +454,7 @@ class RecoveryMixin:
                 report.applied.append("confirmed the toolhead is idle after %s" % op_id)
             else:
                 report.ok = False
-                report.questions.append("%s: %s (%s); the printer stays reserved" % (op_id, reason, why))
+                report.waiting.append("%s: %s (%s); the printer stays reserved" % (op_id, reason, why))
         # 2. release operations only when EVERY involved unit AND the printer itself is resolved
         candidates = {item.op_id for item in self.operation_manager.recovery_obligations()} | cleared
         for op_id in sorted(candidates):
@@ -446,19 +483,16 @@ class RecoveryMixin:
                     item.op_id, unit_keys(unit_id, slot, unit.capabilities()))
         if remaining and report.ok:
             report.ok = False
-            report.questions.append(
+            report.waiting.append(
                 "something else needed checking while this ran; %s" % self._retry_words())
 
-    def _recover_heads(self, report: RecoveryReport, head: Optional[str], confirm: Optional[Destination]) -> None:
+    def _recover_heads(self, report: RecoveryReport, head: Optional[str]) -> None:
         """Step 3: reconcile heads with fresh evidence only."""
         heads = [head] if head else list(self.topology.heads)
-        for h in self.settle_direct_heads():
+        for h, d in self.settle_single_route_heads():
             if h in heads:
-                report.applied.append("%s: hand-fed head, sensor reads filament -> loaded" % h)
-        if confirm is not None and head is not None and confirm.head != head:
-            report.ok = False
-            report.questions.append("%s is not a destination of %s" % (confirm, head))
-            confirm = None
+                report.applied.append("%s: its only route %s; sensor reads filament -> loaded (assumed "
+                                      "from that route)" % (h, d))
         for h in heads:
             load = self.loaded.get(h)
             caps = self.printer.capabilities().heads[h]
@@ -467,59 +501,11 @@ class RecoveryMixin:
             # `_presence` answers it for an unqualified sensor too (D2, ruling 6).
             has_sensor = caps.toolhead_sensor
             present = self._presence(h, caps)
-            confirming = confirm is not None and confirm.head == h
-            if confirming and has_sensor and present is None:
-                # Track 1 I7 (review F4): a declared presence sensor that cannot be read is a pause, never
-                # "sensorless". Confirming WHICH filament does not waive WHETHER filament is there, so the
-                # confirmation is refused and the head is judged by the I7 matrix below as if none came.
-                confirming = False
-                report.ok = False
-                report.questions.append(
-                    "head %s: confirmation of %s rejected -- %s, and a configured presence sensor that "
-                    "cannot be read is not the same as no sensor; restore the sensor and confirm again"
-                    % (h, confirm, self._why_unverified(h, caps, present)))
-            if confirming:
-                if not self.topology.has_destination(confirm):
-                    report.ok = False
-                    report.questions.append("%s is not a destination of %s" % (confirm, h))
-                    continue
-                if not confirm.is_direct:
-                    usnap = self.units[confirm.unit].snapshot()
-                    if not usnap.connected or self.operation_manager.unit_pending(confirm.unit):
-                        report.ok = False
-                        report.questions.append("%s: unit %s is disconnected or has an unresolved stop; cannot confirm" % (confirm, confirm.unit))
-                        continue
-                    presence_error = slot_presence_refusal(confirm.unit, confirm.slot, usnap.slots)
-                    if presence_error:
-                        report.ok = False
-                        report.questions.append(presence_error)
-                        continue
-                ident = self.identities.get(identity_key(confirm), FilamentIdentity())
-                if has_sensor and present is True:
-                    # Sensor presence proves filament is present, never which filament; the identity here is
-                    # user-supplied, so this is a user confirmation corroborated by the sensor -- not sensor evidence.
-                    self.loaded.set(h, HeadLoad.loaded(confirm, ident, Evidence.USER_CONFIRMED))
-                    report.applied.append("%s: recorded %s as loaded on user confirmation, corroborated by sensor presence" % (h, confirm))
-                elif has_sensor and present is False:
-                    report.ok = False
-                    report.questions.append("head %s: sensor shows no filament; confirmation of %s rejected" % (h, confirm))
-                else:
-                    # Recorded on the OPERATOR's word alone: operator confirmation, not sensor
-                    # corroboration (track 1 I7 exception, review narrowing 2). This is a declared
-                    # sensorless head or one whose sensor is intentionally unqualified -- including one
-                    # that cannot be read right now, which is still a configured sensor, not "sensorless".
-                    # Its reading is shown beside the record because it is what the operator can act on,
-                    # and it is never what the record rests on: promoting it here is exactly the
-                    # promotion ruling 6 forbids.
-                    self.loaded.set(h, HeadLoad.loaded(confirm, ident, Evidence.USER_CONFIRMED))
-                    report.applied.append("%s: recorded %s as loaded on operator confirmation (not sensor "
-                                          "corroboration); %s" % (h, confirm, self._sensor_note(caps, present)))
-                continue
             if load.destination is not None and not load.destination.is_direct \
                     and load.destination.unit in self.units \
                     and not self.units[load.destination.unit].snapshot().connected:
                 report.ok = False
-                report.questions.append("head %s: unit %s disconnected; cannot verify" % (h, load.destination.unit))
+                report.waiting.append("head %s: unit %s disconnected; cannot verify" % (h, load.destination.unit))
                 continue
             # Track 1 I7, as amended by the operator (2026-10-04: "trust the head sensor"). A qualified
             # sensor's presence reading is trusted in both directions: a clear reading records the head
@@ -528,24 +514,23 @@ class RecoveryMixin:
             # WHICH filament is there, so a present reading still never relabels a record (F5, R1).
             # The clear reading speaks only for the head: stop obligations were judged above, and
             # nothing here claims the hub or tube is clear.
-            if has_sensor and load.verified and present is None:
-                # N2: never accepted on an unreadable sensor. The source stays as history.
-                self.loaded.mark_continuity_unestablished(h, load.destination, load.identity)
+            if has_sensor and present is None:
+                # RB-28 P5: an unreadable sensor is neither a demotion nor a waiver. The record stays,
+                # and everything that needs a reading waits for one.
                 report.ok = False
-                report.questions.append(
-                    "head %s: recorded as loaded from %s but its sensor is unreadable -- nothing confirms "
-                    "the load; the record is kept as history. %s"
-                    % (h, load.destination, self._head_options(h, caps)))
+                report.waiting.append(self._unreadable_text(h))
                 continue
-            if has_sensor and load.verified_empty and present is not False:
-                if present is True:
-                    self.loaded.mark_unknown(h, interrupted=True)   # contradictory: held, not settled
+            if has_sensor and load.verified_empty and present is True:
+                # R-j: filament openACE did not put there. A single-route head is that route's (P0);
+                # otherwise it is sourceless, and the next load or unload identifies it (P1).
+                single = self._single_route(h)
+                if single is not None and self._settle_from_route(h, single):
+                    report.applied.append("%s: its only route %s; sensor reads filament -> loaded "
+                                          "(assumed from that route)" % (h, single))
+                    continue
+                self.loaded.mark_unknown(h, interrupted=True)
                 report.ok = False
-                report.questions.append(
-                    "head %s: recorded as empty but its sensor %s%s. %s"
-                    % (h, "reads filament" if present is True else "is unreadable",
-                       " -- the record and the sensor contradict each other" if present is True else "",
-                       self._head_options(h, caps)))
+                report.waiting.append(self._unloaded_filament_text(h))
                 continue
             if has_sensor and present is True and load.moving \
                     and load.destination is not None:
@@ -593,52 +578,71 @@ class RecoveryMixin:
                                                    Evidence.TOOLHEAD_SENSOR))
                 report.applied.append("%s: persisted load %s corroborated by sensor presence -> loaded"
                                       % (h, load.destination))
+            elif (has_sensor and present is True and load.state == "unknown" and load.destination is None):
+                # Sourceless filament at a head with two or more routes: P1 identifies it at the next
+                # load or unload. Nobody is asked what it is.
+                report.ok = False
+                report.waiting.append(self._unloaded_filament_text(h))
             else:
                 report.ok = False
-                cands = [d for d in self.topology.destinations() if d.head == h]
-                hint = "; ".join("OPENACE_RECOVER HEAD=%s%s CONFIRM=1" % (h, "" if d.is_direct else " UNIT=%s SLOT=%d" % (d.unit, d.slot)) for d in cands)
-                why = self._why_unverified(h, caps, present)
-                report.questions.append("head %s: %s; candidates %s. Confirm with one of: %s" % (h, why, [str(d) for d in cands], hint))
+                report.waiting.append("head %s: %s" % (h, self._why_unverified(h, caps, present)))
 
-    def settle_direct_heads(self) -> list:
-        """A hand-fed head has exactly one possible source: itself. When its qualified sensor reads
-        filament and nothing is on record, the head is loaded from that source -- there is nothing for
-        an operator to confirm (owner, 2026-11-27: such heads published as "unknown" with blank
-        filament, and every RECOVER ended "recovery incomplete" over them). An unknown held on
-        purpose (FORGET) is left alone. Returns the heads it settled."""
+    def _unreadable_text(self, head):
+        """RB-28 P5's alert: a physical problem to check, never a question."""
+        return "head %s's filament sensor cannot be read. Check it, then press Resume" % head
+
+    def _unloaded_filament_text(self, head):
+        """RB-28: what a person reads about filament openACE did not put in a head. Information, not a
+        question: the next load or unload identifies it."""
+        return ("head %s has filament openACE did not load; it is checked at the next load or unload"
+                % head)
+
+    def _single_route(self, head):
+        cands = [d for d in self.topology.destinations() if d.head == head]
+        return cands[0] if len(cands) == 1 else None
+
+    def _settle_from_route(self, head, d) -> bool:
+        """P0: the head's sensor reads filament and `d` is its only route, so the filament is `d`'s.
+        An ACE route must still hold it (slot present, unit connected); otherwise nothing is settled."""
+        if not d.is_direct:
+            unit = self.units.get(d.unit)
+            if unit is None:
+                return False
+            snap = unit.snapshot()
+            if not snap.connected or slot_presence_refusal(d.unit, d.slot, snap.slots):
+                return False
+        ident = self.identities.get(identity_key(d), FilamentIdentity())
+        self.loaded.set(head, HeadLoad.loaded(d, ident, Evidence.TOOLHEAD_SENSOR))
+        return True
+
+    def settle_single_route_heads(self) -> list:
+        """P0 (RB-28): a head with exactly one route -- hand-fed only, or one ACE slot -- has one
+        possible source. When its sensor reads filament and no source is on record, the head is loaded
+        from that route, its identity the route's (reported as assumed); a clear sensor is settled by
+        recovery's own rule. Nothing is asked (owner, 2026-11-27 / 2026-11-30). Returns (head, route)
+        for each head it settled."""
         settled = []
         heads = self.printer.capabilities().heads
         for h in self.topology.heads:
-            cands = [d for d in self.topology.destinations() if d.head == h]
+            single = self._single_route(h)
             caps = heads.get(h)
-            if len(cands) != 1 or not cands[0].is_direct or caps is None or not caps.toolhead_sensor:
+            if single is None or caps is None or not caps.toolhead_sensor:
                 continue
             load = self.loaded.get(h)
-            if load.state != "unknown" or load.destination is not None or self.loaded.is_held_unknown(h):
+            if load.state != "unknown" or load.destination is not None:
                 continue
             try:
                 present = self._presence(h, caps)
             except Exception:
                 present = None
-            if present is not True:
-                continue
-            ident = self.identities.get(identity_key(cands[0]), FilamentIdentity())
-            self.loaded.set(h, HeadLoad.loaded(cands[0], ident, Evidence.TOOLHEAD_SENSOR))
-            settled.append(h)
+            if present is True and self._settle_from_route(h, single):
+                settled.append((h, single))
         return settled
 
-    def _head_options(self, head: str, caps) -> str:
-        """The operator's ways out of a head openACE will not settle on its own (I7). An empty head with
-        a qualified sensor is settled by a plain RECOVER once that sensor reads clear (operator,
-        2026-10-04); EMPTY=1 is the way for a head without one."""
-        confirms = " or ".join(
-            "OPENACE_RECOVER HEAD=%s%s CONFIRM=1" % (head, "" if d.is_direct else " UNIT=%s SLOT=%d" % (d.unit, d.slot))
-            for d in self.topology.destinations() if d.head == head)
-        empty = ("OPENACE_RECOVER HEAD=%s once the head sensor reads clear" % head if caps.toolhead_sensor
-                 else "OPENACE_RECOVER HEAD=%s EMPTY=1" % head)
-        return ("Check the head, then: %s if that filament is in the head; %s if it is empty; or "
-                "OPENACE_RECOVER HEAD=%s FORGET=1 to leave it unknown"
-                % (confirms or "OPENACE_RECOVER HEAD=%s CONFIRM=1" % head, empty, head))
+    def settle_direct_heads(self) -> list:
+        """The settle the binding's start-up timer runs: every single-route head (see
+        `settle_single_route_heads`). Returns the heads it settled."""
+        return [h for h, _d in self.settle_single_route_heads()]
 
     # ----- presence -----
     def _presence(self, head: str, caps) -> Optional[bool]:
@@ -701,4 +705,4 @@ class RecoveryMixin:
                     "it is never presence evidence" % name)
         if present is None:
             return ("%s could not be read, so its reading is unavailable and presence is unknown" % name)
-        return "filament present but source unverified"
+        return "its filament is not confirmed yet; the next load or unload checks it"

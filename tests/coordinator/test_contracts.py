@@ -7,23 +7,8 @@ from openace.model.loaded import Evidence, FilamentIdentity, HeadLoad
 from openace.coordinator.reservations import unit_keys
 
 
-# (a) sensorless load path: LENGTH_ONLY evidence with sensorless_load_mm configured; refusal without it.
-def test_sensorless_head_loads_with_length_only_evidence(rig):
-    coord, loaded = rig["coord"], rig["loaded"]
-    coord.printer.capabilities().heads["h1"] = HeadCapabilities(False, True, True, 0.4)   # h1 has no sensor
-    coord.config.sensorless_load_mm["h1"] = 400
-    out = coord.select_tool(2)                            # T2 -> h1<-ace0:2
-    assert out.ok, out.reason
-    assert loaded.get("h1").evidence is Evidence.LENGTH_ONLY
-    assert loaded.get("h1").verified
 
 
-def test_sensorless_head_without_sensorless_load_mm_fails_at_feed(rig):
-    coord = rig["coord"]
-    coord.printer.capabilities().heads["h1"] = HeadCapabilities(False, True, True, 0.4)   # h1 has no sensor
-    out = coord.select_tool(2)                            # T2 -> h1<-ace0:2, no sensorless_load_mm configured
-    assert not out.ok and out.stage == "feed"
-    assert "no sensor and no sensorless_load_mm" in out.reason
 
 
 # (b) already-triggered sensor must be reconciled before feeding; it cannot identify a newly selected slot.

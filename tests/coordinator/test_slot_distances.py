@@ -565,7 +565,7 @@ def test_slot_distances_persist_and_validate(rig):
     fp = "f" * 64
     candidate = store.slot_distance_candidate(A, fp, hub_mm=1200, head_mm=1650)
     doc = to_document(candidate)
-    assert doc["features"] == 6
+    assert doc["features"] == 8          # 7: RB-28 strands, 8: dryer_derated
     assert doc["slot_distances"]["h0<-ace0:0"] == {"head": "h0", "unit": "ace0", "slot": 0, "hub_mm": 1200,
                                                    "head_mm": 1650, "fingerprint": fp}
     store.apply_slot_distances(candidate)

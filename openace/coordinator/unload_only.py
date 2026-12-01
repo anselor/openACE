@@ -14,6 +14,7 @@ from ..model.loaded import Evidence, HeadLoad
 from ..model.topology import Destination
 from .reservations import unit_keys
 from .operations import Abort, Commit
+from .wording import retry_words
 
 
 class UnloadOnlyMixin:
@@ -38,6 +39,13 @@ class UnloadOnlyMixin:
         self._in_transit_reseat = None
         self._in_transit_blocked = None
         load = self._corroborate_persisted(head, self.printer.capabilities().heads[head])
+        if self._needs_identify(head, load, self.printer.capabilities().heads[head]):
+            # RB-28 P1: identify the filament openACE did not load, then unload it like any other.
+            found, why = self.identify_occupant(head)
+            if not found:
+                self._pause(None, Destination(head), "identify", why)
+                return Outcome(False, "identify", why, op)
+            load = self._corroborate_persisted(head, self.printer.capabilities().heads[head])
         blocked, self._in_transit_blocked = self._in_transit_blocked, None
         if blocked is not None and blocked[0] == head:
             return Outcome(False, "preflight", blocked[1], op)
@@ -47,11 +55,12 @@ class UnloadOnlyMixin:
                 return self._bring_home_parked(head, op)
             return Outcome(True, "done", "head %s is already empty" % head, op)
         if load.state == "loaded" and load.destination is not None and load.destination.is_direct:
-            return Outcome(False, "preflight", "head %s holds filament that was loaded by hand, which openACE cannot "
-                           "unload; pull it out, then run OPENACE_RECOVER HEAD=%s" % (head, head), op)
+            # RB-28 P4: openACE has no motor behind hand-fed filament. It frees it (tip shape, one
+            # extruder reverse out of the gears) and says to pull it out; the sensor clearing settles it.
+            return self.free_hand_filament(head, load, op, None)
         if load.state != "loaded" or not load.verified or load.destination is None or load.destination.is_direct:
-            return Outcome(False, "preflight", "head %s loaded state is not a verified ACE load; run OPENACE_RECOVER HEAD=%s"
-                           % (head, head), op)
+            return Outcome(False, "preflight", "head %s's contents are not confirmed by its filament sensor yet; %s"
+                           % (head, retry_words(self)), op)
         old = load.destination
         caps = self.printer.capabilities().heads[head]
         unload_temp = float(load.identity.nozzle_temp) if load.identity and load.identity.nozzle_temp else 0.0
@@ -153,13 +162,21 @@ class UnloadOnlyMixin:
                     why = self._automatic_unload(recipe, op, retry=True, clearance_only=True)
             if retry_reasons:
                 self.unload_status["retries"] = retry_reasons
+            purged = False
+            if why and self._is_retained(why) and not self._aborting(op) and not self._closed(op):
+                # RB-28 P2: filament the slot does not pull back is purged; the head ends empty.
+                alert = self._purge_retained(head, op, old, unload_temp,
+                                             broken=not why.detail.get("released"))
+                why = alert and self._retained_failure(alert, str(why))
+                purged = not why
             if why:
+                pause_stage = self._unload_pause_stage(why)
                 why = str(why)                     # status and pause carry plain JSON text
                 self.unload_status["state"] = "failed"
                 self.unload_status["reason"] = why
-                self._pause(None, old, "unload", why)
+                self._pause(None, old, pause_stage, why)
                 return self._fail("unload", why, op, head)
-            if (recipe.get("adaptive")
+            if (not purged and recipe.get("adaptive")
                     and float(recipe.get("clearance_observed_mm", 0.0) or 0.0) <= 0):
                 # Never record the head empty after a 0 mm withdrawal (hardware 2026-11-29: only the
                 # tip-shaping pulls ran, the head was recorded empty, and the next slot jammed into
@@ -172,7 +189,8 @@ class UnloadOnlyMixin:
             self._head_tool.pop(head, None)
             note = ""
             if rb25:
-                self._record_withdrawal(recipe)
+                if not purged:
+                    self._record_withdrawal(recipe)
                 home = self._pull_home_head(head, op, skip=old)
                 if home:
                     logging.warning("openace: after unloading %s: %s", head, home)
@@ -194,6 +212,83 @@ class UnloadOnlyMixin:
             critical = self.operation_manager.cleanup_exception(
                 op, original, lambda: self.abort(op, "internal error during unload", head), "unload",
                 completed_cleanup=lambda: self._cleanup_unhanded_assist(op))
+            if critical is not None:
+                raise critical from original
+            raise
+
+    def _hand_out_text(self, head, wanted):
+        return ("head %s has hand-loaded filament. Pull it out of head %s%s" % (
+            head, head, " to use %s" % self._label(wanted) if wanted is not None and not wanted.is_direct else ""))
+
+    def free_hand_filament(self, head, load, op, wanted):
+        """RB-28 P4: heat, tip-shape with the head's hand identity, one extruder reverse out of the gears,
+        then the alert to pull it out (`wanted`: the ACE tool asked for, named in the alert). Always ends
+        not-ok: the next press goes on once the head's sensor reads clear."""
+        from .select import Outcome
+        source = load.destination
+        alert = self._hand_out_text(head, wanted)
+        caps = self.printer.capabilities().heads[head]
+        present = self._presence(head, caps)
+        freed = self.__dict__.setdefault("_hand_freed", set())
+        if present is None:
+            return Outcome(False, "hand_loaded", self._unreadable_text(head), op)
+        if present is False:
+            # Pulled out: the sensor settles it (P0).
+            freed.discard(head)
+            self.loaded.set(head, HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
+            self._head_tool.pop(head, None)
+            return Outcome(True, "done", "head %s is empty" % head, op)
+        if head in freed:
+            # Already freed by an earlier press: nothing more moves until the person pulls it out.
+            return Outcome(False, "hand_loaded", alert, op)
+        material = load.identity.material if load.identity else ""
+        tip, problems = self.choose_tip(source, material)
+        if problems:
+            return Outcome(False, "hand_loaded", "%s (it could not be freed first: %s)" % (alert, "; ".join(problems)), op)
+        keys = ["head:%s" % head, "printer:motion"]
+        operation = self.operation_manager.open(op, head, "unload", keys)
+        if operation is None:
+            busy = [k for k in keys if self.operation_manager.holder(k) not in (None, op)]
+            return Outcome(False, "reserve", "resources busy: %s" % busy, op)
+        operation.begin_printer(self._printer_operation_horizon())
+        self.last_note = ""
+        try:
+            snap = self.printer.snapshot()
+            if snap.active_head != head or not snap.mounted.get(head, False):
+                if not self.motion_executor.printer_event(
+                        EventKind.HEAD_SELECTED, op + ":select", self.config.select_timeout_s,
+                        lambda sub: self.printer.select_head(head, sub),
+                        verify=lambda: (self.printer.snapshot().active_head == head
+                                        and self.printer.snapshot().mounted.get(head, False)),
+                        operation_id=op).ok:
+                    return self._fail("select_head", "head %s selection failed" % head, op, head)
+            park = self._park(head, op)
+            if not park.ok:
+                return self._fail("park", "park did not complete%s" % (": %s" % park.reason if park.reason else ""),
+                                  op, head)
+            recipe = {"source": source, "tip": tip}
+            self.unload_status = {"state": "hand_out", "source": str(source)}
+            self._unload_in_progress = (source, op)
+            try:
+                why = self.run_tip_shape(recipe, op)
+            finally:
+                self._unload_in_progress = None
+            if why:
+                return self._fail("unload", "%s (freeing it stopped: %s)" % (alert, why), op, head)
+            caps = self.printer.capabilities().heads[head]
+            mm = max(1, min(40, int(caps.capture_mm or 0) + 5 if caps.capture_mm else 40))
+            result = self._action("retract", head, op, lambda sub: self.printer.retract(head, mm, sub),
+                                  sub=op + ":hand_out")
+            if not result.ok:
+                return self._fail("unload", "%s (the extruder reverse failed: %s)" % (alert, result.reason),
+                                  op, head)
+            freed.add(head)
+            operation.finish(Commit(alert))
+            return Outcome(False, "hand_loaded", alert, op)
+        except Exception as original:
+            critical = self.operation_manager.cleanup_exception(
+                op, original, lambda: self.abort(op, "internal error while freeing hand-fed filament", head),
+                "hand-fed removal")
             if critical is not None:
                 raise critical from original
             raise

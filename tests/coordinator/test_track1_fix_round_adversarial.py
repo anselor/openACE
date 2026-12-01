@@ -4,16 +4,6 @@ from dataclasses import replace
 from openace.model.topology import Destination
 
 
-def test_same_manual_tool_cannot_restore_unestablished_continuity(rig):
-    c, p, loaded = rig['coord'], rig['printer'], rig['loaded']
-    direct = Destination('h0')
-    rig['default'].assign(5, direct, rig['topo'])
-    rig['identities']['h0'] = rig['identities']['ace0:0']
-    loaded.mark_continuity_unestablished('h0', direct, rig['identities']['h0'])
-    p.set_sensor('h0', True)
-    out = c.select_tool(5)
-    assert not out.ok, out
-    assert not loaded.get('h0').verified
 
 
 def test_new_driver_obligation_during_reread_blocks_tip_pulls(rig, monkeypatch):

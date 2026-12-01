@@ -34,7 +34,7 @@ def test_prepare_direct_cannot_relabel_or_handle_an_ace_loaded_head(rig):
     assert c.select_tool(0).ok
     before = list(rig['printer'].calls)
     result = c.prepare_direct('h0', 215)
-    assert not result.ok and 'OPENACE_UNLOAD' in result.reason
+    assert not result.ok and 'unload it first' in result.reason and 'OPENACE_' not in result.reason
     assert rig['printer'].calls == before
 
 

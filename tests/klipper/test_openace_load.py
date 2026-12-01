@@ -40,6 +40,7 @@ toolhead_sensor: filament_switch_sensor filament0
 
 [openace_head h1]
 extruder: extruder1
+toolhead_sensor: filament_switch_sensor filament1
 [openace_unit ace0]
 generation: ace2
 usb_serial: ABC123
@@ -56,6 +57,12 @@ def boot(tmp_path, cfg=CFG, transport=None, objects=(), extended_parser="v0.12",
         printer.add_object(name, obj)
     if setup is not None:
         setup(printer)
+    # RB-28 (Q3): every head has a filament sensor. Each one the config names exists, reading clear.
+    import re
+    from tests.klipper.fake_klippy import FakeFilamentSwitchSensor
+    for name in sorted(set(re.findall(r"toolhead_sensor:\s*(filament_switch_sensor \w+)", cfg))):
+        if printer.lookup_object(name, None) is None:
+            printer.add_object(name, FakeFilamentSwitchSensor(False))
     mod = load_extra()
     t = transport if transport is not None else MemTransport()
     mod.OpenACE._make_transport = lambda self: t
@@ -402,12 +409,16 @@ printer_adapter: zr_ultra
 
 [openace_head h0]
 extruder: extruder
+toolhead_sensor: filament_switch_sensor filament0
 [openace_head h1]
 extruder: extruder1
+toolhead_sensor: filament_switch_sensor filament1
 [openace_head h2]
 extruder: extruder2
+toolhead_sensor: filament_switch_sensor filament2
 [openace_head h3]
 extruder: extruder3
+toolhead_sensor: filament_switch_sensor filament3
 """
 
 

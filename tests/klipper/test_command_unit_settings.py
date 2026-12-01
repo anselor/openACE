@@ -237,7 +237,7 @@ def test_unit_remove_with_unmap_is_one_command_and_names_a_head_that_still_holds
     with pytest.raises(FakeCommandError, match='Head 1 still holds filament from ACE A; unload it first'):
         r.run('OPENACE_UNIT_REMOVE UNIT=ace0 UNMAP=1')
     assert r.obj.store.default_map.get(5) is not None
-    r.obj.store.loaded.set('h0', HeadLoad.empty(Evidence.USER_CONFIRMED))
+    r.obj.store.loaded.set('h0', HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
     r.run('OPENACE_UNIT_REMOVE UNIT=ace0 UNMAP=1')
     assert r.obj.units == {} and r.obj.store.topology.units == {}
     assigned = r.obj.store.default_map.assigned()

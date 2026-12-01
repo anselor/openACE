@@ -92,3 +92,19 @@ def test_unit_identities_tolerates_malformed_entries():
     back = from_document(doc)
     assert "ace0" not in back.unit_identities
     assert back.unit_identities["ace1"] == {"location": "p2", "adapter": None, "device": None}
+
+
+def test_a_level_5_document_still_loads_with_the_later_fields_empty():
+    """Session build (2026-12-01): levels 6 (tip_profiles), 7 (strands) and 8 (dryer_derated) are each
+    optional on read, so a document written before any of them loads with those fields empty."""
+    from openace.model.persistence import from_document
+    doc = {"schema": SCHEMA_VERSION, "features": 5, "layout": "head_major", "wiring": [["ace0", 0, "h0"]],
+           "default_map": {"0": {"head": "h0", "unit": "ace0", "slot": 0}}, "identities": {}, "loads": {},
+           "units": [], "unit_identities": {}, "registrations": {}, "source_settings": {},
+           "unit_letters": {}, "slot_distances": {}, "parked": {}}
+    state = from_document(doc)
+    assert state.wiring == {("ace0", 0): "h0"}
+    assert state.tip_profiles == {} and state.strands == {} and state.dryer_derated == {}
+    for level, field_name in ((6, "tip_profiles"), (7, "strands"), (8, "dryer_derated")):
+        again = from_document(dict(doc, features=level))
+        assert getattr(again, field_name) == {}

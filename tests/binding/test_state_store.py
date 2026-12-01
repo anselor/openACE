@@ -9,8 +9,8 @@ from openace.model.topology import Destination
 
 def make_store():
     cfg, heads, units = parse_config({"printer_adapter": "zr_ultra"},
-                                     {"h0": {"extruder": "extruder"},
-                                      "h1": {"extruder": "extruder1"}},
+                                     {"h0": {"extruder": "extruder", "toolhead_sensor": "filament_switch_sensor filament0"},
+                                      "h1": {"extruder": "extruder1", "toolhead_sensor": "filament_switch_sensor filament1"}},
                                      {"ace0": {"generation": "ace2", "usb_serial": "X"}})
     return StateStore(build_topology(heads, units), cfg.max_virtual_tools)
 
@@ -115,8 +115,8 @@ def test_a_present_but_falsy_or_malformed_value_is_corrupt_not_empty(malformed):
 
 def make_store_with_max(max_virtual_tools):
     cfg, heads, units = parse_config({"printer_adapter": "zr_ultra", "max_virtual_tools": max_virtual_tools},
-                                     {"h0": {"extruder": "extruder"},
-                                      "h1": {"extruder": "extruder1"}},
+                                     {"h0": {"extruder": "extruder", "toolhead_sensor": "filament_switch_sensor filament0"},
+                                      "h1": {"extruder": "extruder1", "toolhead_sensor": "filament_switch_sensor filament1"}},
                                      {"ace0": {"generation": "ace2", "usb_serial": "X"}})
     return StateStore(build_topology(heads, units), cfg.max_virtual_tools)
 
@@ -145,12 +145,16 @@ def test_only_a_deliberate_unknown_is_saved_and_it_stays_deliberate():
     so an unknown nobody declared is not written; one that was declared survives as declared."""
     s = make_store()
     heads = list(s.topology.heads)
-    s.loaded.mark_unknown(heads[0], interrupted=True)             # a change cut short: deliberate
+    # RB-28 Invariant S: an unknown with no source is never deliberate, so it is never written.
+    s.loaded.mark_unknown(heads[0], interrupted=True)
     doc = to_document(s.snapshot())
-    assert heads[0] in doc["loads"] and heads[1] not in doc["loads"]
+    assert heads[0] not in doc["loads"] and heads[1] not in doc["loads"]
+    # One that names its source (a change cut short) is saved and restored as deliberate.
+    d = Destination(heads[0], sorted(s.topology.units)[0], 0)
+    s.loaded.mark_in_transit(heads[0], d, None)
     fresh = make_store()
-    fresh.load_document(doc)
-    assert fresh.loaded.is_held_unknown(heads[0]) and not fresh.loaded.is_held_unknown(heads[1])
+    fresh.load_document(to_document(s.snapshot()))
+    assert fresh.loaded.is_held_unknown(heads[0]) and fresh.loaded.get(heads[0]).destination == d
 
 
 def test_a_session_unknown_does_not_erase_the_saved_load_on_an_unrelated_write():
@@ -165,18 +169,19 @@ def test_a_session_unknown_does_not_erase_the_saved_load_on_an_unrelated_write()
     doc = to_document(s.snapshot())                               # an unrelated edit writes the document
     assert doc["loads"][head]["state"] == "loaded"
     assert doc["loads"][head]["destination"] == {"head": head, "unit": "ace0", "slot": 0}
-    s.loaded.mark_unknown(head, interrupted=True)                 # a change cut short: THAT is saved
+    s.loaded.mark_in_transit(head, Destination(head, "ace0", 0), None)   # a change cut short: saved
     assert to_document(s.snapshot())["loads"][head]["state"] == "unknown"
 
 
-def test_continuity_unestablished_history_survives_a_restart():
-    """Track 1 review F3: the historical source of a contradicted load is an obligation, and a restart
-    (save, load, demote) must neither drop it nor turn the record into a never-recorded unknown."""
+
+
+def test_a_loose_strand_marker_is_saved_and_restored():
+    """RB-28 P3: the marker is saved state, so a restart keeps probing that head's loads."""
     s = make_store()
-    d = Destination("h0", "ace0", 0)
-    s.loaded.mark_continuity_unestablished("h0", d, FilamentIdentity("PLA"))
+    head = list(s.topology.heads)[0]
+    s.loaded.set_strand(Destination(head, "ace0", 1))
+    doc = to_document(s.snapshot())
+    assert doc["strands"] == {head: {"unit": "ace0", "slot": 1}}
     fresh = make_store()
-    fresh.load_document(to_document(s.snapshot()))
-    load = fresh.loaded.get("h0")
-    assert load.state == "unknown" and load.evidence is Evidence.CONTINUITY_UNESTABLISHED
-    assert load.destination == d and fresh.loaded.is_held_unknown("h0")
+    fresh.load_document(doc)
+    assert fresh.loaded.strand(head) == Destination(head, "ace0", 1)

@@ -123,10 +123,29 @@ class BufferAssistMixin:
                                           "again" % (unit_id, slot)})
         return alerts
 
+    def _assist_uncertain(self, head, destination):
+        """The assisting slot fed an unknown amount: the head is uncertain, and that slot is the source
+        in play (RB-28 Invariant S, R-a..R-c). Saved before the next motion.
+
+        A buffer assist pushes from behind; it never moves the filament the extruder grips. So on a head
+        LOADED from that slot the record stays as history (PERSISTED: the sensor corroborates it at the
+        next press), while an assist cut short during a load leaves that filament in transit."""
+        if destination is None or destination.is_direct:
+            return self.loaded.mark_unknown(head, interrupted=True)
+        load = self.loaded.get(head)
+        if load.moving and load.destination == destination:
+            return None                       # the change already recorded this source in transit
+        moved = not (load.state == "loaded" and load.destination == destination)
+        return self.loaded.mark_uncertain(head, destination, moved=moved)
+
     def _buffer_fault(self, owner, reason, preserve_load=False):
         already = owner.state == ASSIST_UNCERTAIN
         stopping = owner.state == ASSIST_STOPPING
-        owner.state, owner.reason = ASSIST_UNCERTAIN, reason
+        # An owner already uncertain keeps the FIRST reason: that is the real cause ("link lost"),
+        # and a later pause or cleanup must not overwrite it in the alert with its own wording.
+        owner.state = ASSIST_UNCERTAIN
+        if not (already and owner.reason):
+            owner.reason = reason
         # The real driver reports the assist's MOTION_FAULT before CONNECTION_LOST:
         # a fault raised by a link that is already gone -- or that says so -- is the same lost link,
         # and moves nothing.
@@ -142,7 +161,7 @@ class BufferAssistMixin:
             if load.state == "loaded" and load.destination is not None:
                 self.loaded.set(owner.head, HeadLoad("loaded", load.destination, load.identity, Evidence.PERSISTED))
         else:
-            self.loaded.mark_unknown(owner.head)
+            self._assist_uncertain(owner.head, owner.destination)
             self._head_tool.pop(owner.head, None)
         operation = self.operation_manager.ensure(owner.owner_id, None, "assist")
         operation.track_slot(owner.unit, owner.slot)
@@ -156,7 +175,7 @@ class BufferAssistMixin:
             self.request_abort(reason)
         callback = self.config.assist_fault
         if callback is not None and not already:
-            callback(reason)
+            callback(reason, owner.unit)
 
     def _spool_spent(self, owner) -> bool:
         """The slot feeding a loaded head reports no filament: the spool's end has left the ACE and
@@ -355,8 +374,9 @@ class BufferAssistMixin:
                 # failed confirmation and must not discard the verified filament source.
                 continue
             if uncertain:
-                # A shutdown/disconnect cannot confirm anything: the head's state is unknown.
-                self.loaded.mark_unknown(head)
+                # A shutdown/disconnect cannot confirm anything: the head's state is uncertain, and
+                # the assisting slot is the source in play (RB-28 Invariant S).
+                self._assist_uncertain(head, owner.destination)
                 # The priority off must not overtake an unsent start that could turn assist back on
                 # after shutdown. Cancel by the start's transport parent, not the ended selection.
                 try:
@@ -374,8 +394,30 @@ class BufferAssistMixin:
                     continue
                 # Live 2026-09-20: a completed print marked its loaded head unknown here for no
                 # reason. Assist-off confirmed leaves the filament exactly where it was; only an
-                # unconfirmed stop makes the record uncertain.
-                self.loaded.mark_unknown(head)
+                # unconfirmed stop makes the record uncertain -- keeping its source (RB-28).
+                self._assist_uncertain(head, owner.destination)
+
+    def unowned_assist_ids(self):
+        """Assist owners that belong to no live operation: the print's own feed assist (a load hands
+        its owner to the print when it completes), or one an ended or recovery-held operation left
+        behind. An owner whose creating operation is still running -- a load or unload a person
+        started while the print is paused, or a RESUME's re-selection -- or that a running selection
+        has borrowed is that operation's to stop, never anyone else's."""
+        live = self.operation_manager.live_owner_for_scope
+        return {owner.owner_id for owner in self.buffer_owners.values()
+                if not any(scope is not None and live(scope) is not None
+                           for scope in (owner.abort_scope, owner.borrowed_by))}
+
+    def pause_assist_ids(self, unit=None):
+        """What a print pause switches off: the assist no live operation owns, plus, when the pause
+        comes from a fault on `unit`, every owner on that unit. A live operation's owner on a healthy
+        unit is left to that operation. An owner already uncertain is left out: nothing can be sent to
+        it, and it keeps its stop obligation for recovery."""
+        ids = self.unowned_assist_ids()
+        if unit is not None:
+            ids |= {owner.owner_id for owner in self.buffer_owners.values() if owner.unit == unit}
+        return {owner.owner_id for owner in self.buffer_owners.values()
+                if owner.owner_id in ids and owner.state != ASSIST_UNCERTAIN}
 
     def _cleanup_unhanded_assist(self, op_id):
         """A failed completed workflow may still own an assist awaiting handoff.
@@ -461,7 +503,7 @@ class BufferAssistMixin:
             if started and not self._stop_buffer(d.head):
                 problems.append("feed assist could not be confirmed off after the purge")
             if not settled or (started and d.head in self.buffer_owners):
-                self.loaded.mark_unknown(d.head, interrupted=True)
+                self._assist_uncertain(d.head, d)
             return "; ".join(problems)
         finally:
             # The outer exit path, reached by an exception too (Codex: an assist start that raised
@@ -469,7 +511,7 @@ class BufferAssistMixin:
             # and has not confirmed off is stopped here, and the head is unknown if that fails.
             if started and d.head in self.buffer_owners:
                 if not self._stop_buffer(d.head):
-                    self.loaded.mark_unknown(d.head, interrupted=True)
+                    self._assist_uncertain(d.head, d)
             if settled and not (started and d.head in self.buffer_owners):
                 operation.finish(Commit())
             else:
@@ -519,8 +561,10 @@ class BufferAssistMixin:
             return "selection preparation (cancelled): " + self._aborting(op)
         owner = self.buffer_owners.get(d.head)
         if owner is not None:
-            # Atomic borrow: no yielding until the caller acquires the operation keys.
+            # Atomic borrow: no yielding until the caller acquires the operation keys. The selection
+            # owns the assist until `_lease_buffer` hands it back, so a pause poll leaves it alone.
             self.operation_manager.borrow_lease(owner.owner_id)
+            owner.borrowed_by = op
         return ""
 
     def _lease_buffer(self, head):
@@ -530,44 +574,3 @@ class BufferAssistMixin:
             self.operation_manager.restore_lease(
                 owner.owner_id, unit_keys(owner.unit, owner.slot, unit.capabilities()))
             self.buffer_owners.handoff(head)
-
-    def forget_head(self, head):
-        if head not in self.topology.heads:
-            return "head %s is not configured" % head
-        if self.operation_manager.has_workflows():
-            return "an operation is in progress"
-        self.loaded.mark_unknown(head)
-        self.loaded.hold_unknown(head)          # an operator's FORGET is deliberate: never settled away
-        self._head_tool.pop(head, None)
-        if not self._stop_buffer(head):
-            return "head is unknown; assist stop remains unconfirmed"
-        return ""
-
-    def confirm_empty(self, head):
-        """The operator says the head is empty (Codex review 2026-09-24): after someone pulls hand-loaded
-        filament from a head with no sensor, nothing else can put it back in service -- recovery keeps the
-        verified hand load and FORGET leaves it unknown, which selection still refuses. A sensor that
-        reads filament overrules the operator; one that reads nothing, or none at all, does not."""
-        if head not in self.topology.heads:
-            return "head %s is not configured" % head
-        if self.operation_manager.has_workflows():
-            return "an operation is in progress"
-        load = self.loaded.get(head)
-        # An unknown head has no load to erase. A qualified sensor that reads clear settles it at RECOVER
-        # (operator, 2026-10-04); this is the way out for a head whose sensor cannot say.
-        if not (load.state == "unknown"
-                or (load.state == "loaded" and load.destination is not None and load.destination.is_direct)):
-            # Anything else -- an ACE load above all -- has filament openACE put there and can take out;
-            # erasing it on someone's word would let another source feed into an occupied head.
-            return ("head %s does not hold hand-loaded filament; EMPTY=1 only clears a hand load (use "
-                    "OPENACE_UNLOAD or OPENACE_RECOVER HEAD=%s for anything else)" % (head, head))
-        caps = self.printer.capabilities().heads[head]
-        present = self._presence(head, caps)
-        if present is True:
-            return "head %s: the sensor still sees filament; pull it out first" % head
-        if present is None and caps.sensor_reports_presence:
-            # A sensor that should answer and cannot is not the same as having none.
-            return "head %s: its sensor cannot be read right now; check it and try again" % head
-        self.loaded.set(head, HeadLoad.empty(Evidence.USER_CONFIRMED))
-        self._head_tool.pop(head, None)
-        return ""

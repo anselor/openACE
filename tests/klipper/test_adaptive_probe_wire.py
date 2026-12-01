@@ -176,7 +176,10 @@ def test_operator_retract_command_runs_real_ace_with_present_inlet(runtime_rig,t
     gcode.run('OPENACE_UNIT_RETRACT UNIT=ace0 SLOT=0 MM=50 CONFIRM=1')
     assert r['printer'].calls==before
     assert r['device'].moves[-1][2]==v2.FEED_MODE_ROLLBACK
-    assert c.loaded.get('h0').state=='unknown'
+    # RB-28 (R-f): the moved slot is not the head's recorded source, so the occupant's record stands
+    # and the moved slot is out of rest for its next use to localize.
+    from openace.model.topology import Destination
+    assert c.loaded.get('h0').moving or c.loaded.parked(Destination('h0','ace0',0)) is not None
     assert host.operation is None and not c.operation_manager.reservations.all()
 
 

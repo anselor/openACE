@@ -29,20 +29,13 @@ class AdaptiveFlowMixin:
         return candidates if d in candidates else []
 
     def _unattributed_head_refusal(self, head, sources):
-        """Operator decision D3 ("pause for now"): the head holds filament of unresolved provenance
-        (its inlet does not read clear and no verified record names the source). Nothing retracts a
-        candidate to find out; the operator names it, empties the head or forgets the record."""
+        """The adaptive flow's own guard: filament it did not identify is at the head, so nothing is fed
+        into it. Selection identifies such filament first (RB-28 P1); this is the backstop."""
         caps = self.printer.capabilities().heads[head]
         present = self._presence(head, caps)
-        what = "is unreadable" if present is None else "reads present"
-        return TypedFailure(
-            {C.INSPECT} | ({C.SENSOR_UNREADABLE} if present is None else set()),
-            "head %s: inlet sensor %s but the filament in it is not attributed to a source (candidates: "
-            "%s); openACE does not retract candidates to identify it. Check the head, then OPENACE_RECOVER "
-            "HEAD=%s with CONFIRM=1 UNIT=<u> SLOT=<s> (that filament is in the head) or FORGET=1, or "
-            "remove the filament by hand and run OPENACE_RECOVER HEAD=%s; then RESUME"
-            % (head, what, ", ".join(str(s) for s in sources) or "none", head, head))
-
+        if present is None:
+            return TypedFailure({C.INSPECT, C.SENSOR_UNREADABLE}, self._unreadable_text(head))
+        return TypedFailure({C.INSPECT}, self._unloaded_filament_text(head))
     def _adaptive_fingerprint_parts(self, d):
         caps = self.printer.capabilities().heads[d.head]
         routes = sorted((unit, slot, head) for (unit, slot), head in self.topology.wiring.items()

@@ -7,6 +7,7 @@ shutdown, heating, cooling, M109 waiting, and no double mapping. `StubExtruder`/
 separate, much thinner pair: a bare `get_name()` stub used only where `_active_head()`'s toolhead-identity
 lookup needs an object to compare against, not the heater contract model.
 """
+from tests.klipper.klipper_helpers import remembered
 import pytest
 from tests.klipper.fake_klippy import FakeCommandError
 from tests.klipper.test_openace_load import CFG, boot
@@ -224,7 +225,9 @@ def _finished_override_print(tmp_path):
     # No tool motion runs here; the registered macro supplies submission readiness.
     gcode.register_command("_CHANGE_TOOL", lambda command: None)
     gcode.run("OPENACE_SET_FILAMENT HEAD=h1 MATERIAL=PLA TEMP=210")
-    gcode.run("OPENACE_RECOVER HEAD=h1 CONFIRM=1")
+    printer.lookup_object("filament_switch_sensor filament1").set(True)     # the hand-loaded filament
+    remembered(obj, 'h1')
+    gcode.run('OPENACE_RECOVER HEAD=h1')
     ps = printer.lookup_object("print_stats")
     started = []
     for name, fn in (("SDCARD_PRINT_FILE", lambda g: (started.append(g.get("FILENAME")),

@@ -5,6 +5,7 @@ is on a printer, each unit gets the driver its configured generation calls for, 
 the real path -- `OPENACE_SELECT` resolves the destination once, hands it to the coordinator, and the
 coordinator never looks a tool up again.
 """
+from tests.klipper.klipper_helpers import remembered
 import logging
 import time
 
@@ -311,7 +312,8 @@ def test_a_selection_is_refused_while_a_unit_reports_a_replacement(rig):
     with pytest.raises(FakeCommandError):
         r.run("OPENACE_UNIT_ACCEPT UNIT=nope")
     r.run("OPENACE_UNIT_ACCEPT UNIT=ace0")
-    assert r.obj.store.loaded.get("h0").state == "unknown"   # identity only; loading must be re-proved
+    # RB-28 (Q6): the new unit's slots are at rest; an empty head stays empty.
+    assert r.obj.store.loaded.get("h0").state == "empty"
 
 
 def test_a_disconnect_during_a_selection_fails_it_and_leaves_the_head_unknown(rig):
@@ -385,7 +387,8 @@ def test_cancel_print_during_a_selection_aborts_it_through_the_real_command(rig,
     # forgetting about one. Outside a print the person reads only that it stopped; the log says where.
     assert str(excinfo.value) == "openace: Stopped. Head 1 was not loaded."
     assert "(cancelled)" in caplog.text
-    assert r.obj.store.loaded.get("h0").state == "unknown"      # never claimed loaded after a cancel
+    # Never claimed loaded after a cancel; RB-28 (R-e): nothing moved into the head, so its record stands.
+    assert r.obj.store.loaded.get("h0").state == "empty"
     assert r.obj.job_active is False
 
 
@@ -404,7 +407,7 @@ def test_a_shutdown_during_a_selection_leaves_nothing_claiming_to_be_loaded(rig)
     reactor.register_timer(shutdown, reactor.monotonic() + 0.2)
     with pytest.raises(FakeCommandError):
         r.run("OPENACE_SELECT TOOL=0")
-    assert r.obj.store.loaded.get("h0").state == "unknown"
+    assert r.obj.store.loaded.get("h0").state != "loaded"   # RB-28: an empty head stays empty
     assert r.printer.is_shutdown()
 
 
@@ -481,7 +484,7 @@ def test_accepting_a_replacement_persists_before_it_takes_effect(rig):
     r.run("OPENACE_UNIT_ACCEPT UNIT=ace0")                       # and it works once the write succeeds
     assert not unit.replaced_reason
     assert r.obj.store.unit_identity("ace0")["device"] == "uid:B"
-    assert r.obj.store.loaded.get("h0").state == "unknown"
+    assert r.obj.store.loaded.get("h0").state == "empty"     # RB-28 (Q6): the new unit starts at rest
 
 
 def test_accept_is_refused_while_a_job_or_an_operation_is_live(rig):
@@ -507,19 +510,21 @@ def test_accept_is_refused_while_a_job_or_an_operation_is_live(rig):
 
 
 def test_recover_reconciles_and_needs_a_destination_to_confirm(rig):
-    """R26: `CONFIRM=1` with nothing named confirms nothing, and recovery is allowed while a stop is
-    unresolved -- resolving one is what it is for."""
+    """R26 / RB-28 T-R5: recovery is allowed while a stop is unresolved -- resolving one is what it is
+    for -- and its removed declaration parameters are refused, never ignored."""
     r = rig()
     r.setup_map()
     r.obj.store.loaded.set("h0", HeadLoad.unknown())
     r.obj.coordinator._mark_stop_pending("ace0")
     # a stop the press cannot confirm (the next press tries to first; here it stays unconfirmed)
     r.obj.coordinator.settle_stops = lambda *units: "unconfirmed"
-    with pytest.raises(FakeCommandError) as excinfo:
-        r.run("OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0")        # SLOT missing
-    assert "SLOT" in str(excinfo.value)
+    for removed in ("CONFIRM=1 UNIT=ace0 SLOT=0", "FORGET=1", "EMPTY=1"):
+        with pytest.raises(FakeCommandError) as excinfo:
+            r.run("OPENACE_RECOVER HEAD=h0 " + removed)
+        assert "recovery takes HEAD=, UNIT= and CLEAR_PAUSE=1 only" in str(excinfo.value)
     r.printer.lookup_object("filament_switch_sensor filament0").set(True)
-    r.run("OPENACE_RECOVER HEAD=h0 CONFIRM=1 UNIT=ace0 SLOT=0")
+    remembered(r.obj, 'h0', 'ace0', 0)
+    r.run('OPENACE_RECOVER HEAD=h0')
     load = r.obj.store.loaded.get("h0")
     assert load.state == "loaded" and load.destination == Destination("h0", "ace0", 0)
     assert r.obj.coordinator.stop_pending.get("ace0") is False      # the stop was resolved
@@ -580,7 +585,8 @@ def test_a_shutdown_mid_change_stops_the_unit_and_requires_recovery(rig):
     r.wait(lambda: True, timeout=0.5)
     assert r.obj.coordinator.stop_pending.get("ace0") is True
     assert "could not confirm them" in (r.obj.coordinator.last_error or "")
-    assert r.obj.store.loaded.get("h0").state == "unknown"
+    # RB-28 (Invariant S): every motion records its source first, so nothing moved into the empty head.
+    assert r.obj.store.loaded.get("h0").state == "empty"
 
 
 def test_a_change_is_refused_before_any_movement_when_a_macro_is_missing(rig):
@@ -694,7 +700,7 @@ def test_status_says_what_is_wrong_and_what_to_do_about_it(rig):
     r.obj.units["ace0"].status = "failed"
     r.obj.units["ace0"].error = "the cable was unplugged"
     disconnected = r.obj.get_status(0.0)["devices"]["units"]["ace0"]
-    assert "OPENACE_RECOVER" in disconnected["action"]
+    assert "reopens" in disconnected["action"] and "OPENACE_" not in disconnected["action"]
 
 
 # ------------------------------------------------- round-5 rulings (R47, R48)
@@ -953,58 +959,21 @@ def test_a_hand_loaded_head_is_cleared_by_recover_once_the_sensor_agrees(rig):
     puts the head back into service."""
     r = rig()
     _hand_loaded_h0(r)
-    with pytest.raises(FakeCommandError, match="pull it out, then run OPENACE_RECOVER HEAD=h0"):
-        r.run("OPENACE_SELECT TOOL=0")
-    with pytest.raises(FakeCommandError, match="loaded by hand, which openACE cannot unload"):
+    sensor = r.printer.lookup_object("filament_switch_sensor filament0")
+    sensor.set(True)                                         # RB-28 P4: not pulled out yet
+    with pytest.raises(FakeCommandError, match="Pull it out of Head 1"):
         r.run("OPENACE_UNLOAD HEAD=h0")
     assert r.obj.get_status(0.0)["blocked_tools"]
+    sensor.set(False)                                        # the person pulled it out
     r.run("OPENACE_RECOVER HEAD=h0")
     assert r.obj.store.loaded.get("h0").state == "empty"
     assert r.obj.get_status(0.0)["blocked_tools"] == {}
 
 
-def test_empty_confirms_a_head_by_hand_but_never_over_a_sensor_that_sees_filament(rig):
-    """Codex review 2026-09-24: a head with no sensor had no way back from a hand load -- recovery kept
-    the verified record and FORGET left it unknown, which selection still refuses. EMPTY=1 is the
-    operator's word; a sensor that reads filament still wins."""
-    r = rig()
-    _hand_loaded_h0(r)
-    sensor = r.printer.lookup_object("filament_switch_sensor filament0")
-    sensor.set(True)                                         # not pulled yet
-    with pytest.raises(FakeCommandError, match="the sensor still sees filament"):
-        r.run("OPENACE_RECOVER HEAD=h0 EMPTY=1")
-    assert r.obj.store.loaded.get("h0").state == "loaded"
-    with pytest.raises(FakeCommandError, match="EMPTY requires literal EMPTY=1 and HEAD only"):
-        r.run("OPENACE_RECOVER HEAD=h0 EMPTY=1 UNIT=ace0")
-    sensor.set(False)
-    r.run("OPENACE_RECOVER HEAD=h0 EMPTY=1")
-    load = r.obj.store.loaded.get("h0")
-    assert load.state == "empty" and load.evidence == Evidence.USER_CONFIRMED
-    assert r.obj.get_status(0.0)["blocked_tools"] == {}
 
 
-def test_empty_only_clears_a_hand_load_and_recovery_modes_are_exclusive(rig):
-    """Codex review 2026-09-24: EMPTY=1 must not erase an ACE load (openACE can unload that itself, and
-    forgetting it would let a second source feed an occupied head), and one RECOVER call is one mode."""
-    r = rig()
-    r.setup_map()
-    r.obj.store.loaded.set("h0", HeadLoad.loaded(Destination("h0", "ace0", 0), FilamentIdentity(),
-                                                 Evidence.TOOLHEAD_SENSOR))
-    r.printer.lookup_object("filament_switch_sensor filament0").set(False)
-    with pytest.raises(FakeCommandError, match="does not hold hand-loaded filament"):
-        r.run("OPENACE_RECOVER HEAD=h0 EMPTY=1")
-    assert r.obj.store.loaded.get("h0").destination == Destination("h0", "ace0", 0)
-    with pytest.raises(FakeCommandError, match="one of FORGET=1, EMPTY=1 at a time"):
-        r.run("OPENACE_RECOVER HEAD=h0 FORGET=1 EMPTY=1")
 
 
-def test_empty_refuses_when_a_presence_sensor_cannot_be_read(rig):
-    r = rig()
-    _hand_loaded_h0(r)
-    r.obj.coordinator._presence = lambda head, caps: None          # sensor configured, reading unavailable
-    with pytest.raises(FakeCommandError, match="its sensor cannot be read"):
-        r.run("OPENACE_RECOVER HEAD=h0 EMPTY=1")
-    assert r.obj.store.loaded.get("h0").state == "loaded"
 
 
 def _head(st, head):
@@ -1057,16 +1026,13 @@ def test_the_settle_is_scheduled_after_start(rig):
 
 
 def test_the_settle_never_erases_a_deliberate_unknown(rig):
-    """Codex review 2026-09-24: an unknown left by an interrupted change or by FORGET is a statement --
+    """Codex review 2026-09-24: an unknown left by an interrupted change is a statement --
     filament may sit past the switch -- and only RECOVER, asked for by a person, may judge it."""
     r = rig()
     r.setup_map()
     r.printer.lookup_object("filament_switch_sensor filament0").set(False)
-    r.obj.store.loaded.mark_unknown("h0", interrupted=True)
-    r.obj._settle_unrecorded_heads(0.0)
-    assert r.obj.store.loaded.get("h0").state == "unknown"
-    r.obj.store.loaded.set("h0", HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
-    r.run("OPENACE_RECOVER HEAD=h0 FORGET=1")
+    from openace.model.topology import Destination
+    r.obj.store.loaded.mark_in_transit("h0", Destination("h0", "ace0", 0), None)
     r.obj._settle_unrecorded_heads(0.0)
     assert r.obj.store.loaded.get("h0").state == "unknown"
 
@@ -1271,3 +1237,56 @@ def test_a_recovered_print_restores_its_map_then_selecting_the_loaded_tool_only_
     assert job["state"] == "established" and job["current_tool"] == 0
     with pytest.raises(FakeCommandError, match="already established"):
         r.run("OPENACE_JOB_MAP DEFAULT=1")                # a retry sends only the T line
+
+
+def test_rb28_alerts_reach_the_console_with_head_labels_not_ids(rig):
+    """RB-28 review: the P4 and P5 alerts name "Head 1", never h0, on every console path."""
+    r = rig()
+    _hand_loaded_h0(r)
+    r.printer.lookup_object("filament_switch_sensor filament0").set(True)
+    for cmd in ("OPENACE_SELECT TOOL=0", "OPENACE_UNLOAD HEAD=h0"):
+        with pytest.raises(FakeCommandError) as excinfo:
+            r.run(cmd)
+        text = str(excinfo.value)
+        assert "Head 1 has hand-loaded filament. Pull it out of Head 1" in text and " h0" not in text, text
+    r.obj.printer_actions.read_presence = lambda head: None
+    for cmd in ("OPENACE_RECOVER HEAD=h0", "OPENACE_SELECT TOOL=0"):
+        with pytest.raises(FakeCommandError) as excinfo:
+            r.run(cmd)
+        text = str(excinfo.value)
+        assert "Head 1's filament sensor cannot be read" in text and " h0" not in text, text
+    announced = [x for x in r.printer.lookup_object("gcode").responses if "hand-loaded" in x]
+    assert announced and all("h0" not in x and "T0" not in x for x in announced), announced
+
+
+def test_accept_waits_for_the_previous_session_to_end_before_reopening(rig):
+    """pty-lock flake (2026-12-01): OPENACE_UNIT_ACCEPT closed the unit and opened a NEW session at once.
+    The old reader, still parked in its last read, kept the port's exclusive lock until that read
+    returned, so the new open could fail with "could not exclusively lock port". The accept now waits for
+    the old session to end before opening, as a reopen does. Deterministic: the old session reports
+    itself still running for a while, and nothing may open until it has ended."""
+    r = rig()
+    unit = r.obj.units["ace0"]
+    unit.replaced_reason = "unit ace0: a different unit was detected on this binding."
+    unit.observed_record = r.module.runtime.IdentityRecord("p1", "SN1", unit.record.device)
+    old = unit.session
+    order = []
+    lingering = {"left": 5}
+
+    def pending():
+        if lingering["left"]:
+            lingering["left"] -= 1
+            order.append("still running")
+            return "unit ace0: session 1 is still running"
+        return ""
+    old.pending_termination = pending
+    real_open = unit.open
+
+    def open_(*a, **k):
+        order.append("open")
+        return real_open(*a, **k)
+    unit.open = open_
+    r.run("OPENACE_UNIT_ACCEPT UNIT=ace0")
+    assert order[-1] == "open" and order.count("still running") == 5, order
+    assert r.wait(lambda: unit.status in ("ready", "failed", "replaced"))
+    assert unit.status == "ready", unit.error

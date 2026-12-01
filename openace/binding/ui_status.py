@@ -28,7 +28,8 @@ _OPERATION = (
 # Stage of a paused change -> the stable code a screen branches on. Never parse `message`.
 ATTENTION_CODES = {
     "feed": "feed_failed", "capture": "feed_failed", "assist": "feed_failed", "finish_load": "feed_failed",
-    "unload": "unload_stuck", "runout": "runout", "tangle": "tangle", "slot_empty": "slot_empty", "printer": "printer_error", "internal": "operation_failed", "attribution": "unknown_filament", "heat": "heater_not_ready",
+    "unload": "unload_stuck", "runout": "runout", "tangle": "tangle", "slot_empty": "slot_empty", "printer": "printer_error", "internal": "operation_failed", "identify": "unknown_filament", "heat": "heater_not_ready",
+    "hand_loaded": "hand_loaded", "retained": "unload_stuck", "sensor_unreadable": "unload_stuck",
     "park": "toolhead_not_ready", "select_head": "toolhead_not_ready", "persist": "storage_failed",
     "head_empty": "head_empty",
 }
@@ -373,9 +374,17 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
                 unit_id, slot = out.split(":")
                 slot_text = " from %s" % slot_label(letters, unit_id, int(slot))
             attention["detail"] = detail
-            detail = ("%s could not unload the filament%s: it is still at the head. Check that its spool can "
-                      "turn and take the filament back, pull it back by hand if needed, then press Resume."
-                      % (where, slot_text))
+            # Keyed on the pause stage the coordinator chose from the failure's class, never the text.
+            if stage == "sensor_unreadable":
+                detail = detail if detail.endswith(".") else detail + "."      # RB-28 P5's alert
+            elif stage == "retained":
+                # RB-28 P2's alert: openACE pulled it back and purged; what is left is physical.
+                alert, _sep, evidence = detail.partition(" (what openACE saw: ")
+                attention["detail"] = evidence.rstrip(")") if evidence else detail
+                detail = alert if alert.endswith(".") else alert + "."
+            else:
+                detail = ("%s could not unload the filament%s: it is still at the head. Check that its spool "
+                          "can turn and take the filament back, then press Resume." % (where, slot_text))
         attention["message"] = detail
         # `detail` is openACE's own account of what failed, for a log or a "more" view. It is never
         # needed to act and is not for the main message (owner, 2026-11-28: "excessive internal

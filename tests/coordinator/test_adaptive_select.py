@@ -187,7 +187,7 @@ def test_the_print_start_check_accepts_a_hub_head_without_a_configured_path_clea
     assert not any('path_clear_mm must be measured' in x for x in problems), problems
 
 
-def test_unknown_head_with_present_inlet_pauses_for_attribution_before_anything_moves(rig):
+def test_unknown_head_with_present_inlet_is_identified_before_anything_heats(rig):
     """Operator decision D3 ("pause for now"): hub sources do not license identifying the head's
     filament by retracting candidates. The selection pauses before park, naming the head and the
     operator's options, and the record stays unknown."""
@@ -196,11 +196,10 @@ def test_unknown_head_with_present_inlet_pauses_for_attribution_before_anything_
     p.set_sensor('h0',True)
     p.calls.clear()
     out=c.select_tool(1)
-    assert not out.ok and out.stage=='attribution',out
-    # Operator decision 2026-10-04: a head emptied by hand is settled by a plain RECOVER (sensor clear).
-    assert all(x in out.reason for x in ('head h0','CONFIRM=1','FORGET=1','by hand and run OPENACE_RECOVER HEAD=h0;')),out
-    assert calls==[]
-    assert not [name for name,_,_ in p.calls if name in ('park','tip_heat','tip_segment','extrude','finish_load')],p.calls
-    assert c.paused and c.paused['stage']=='attribution' and c.paused['tool']==1
+    # RB-28 P1 supersedes D3: the slots are pushed and pulled to identify it; nothing heats or parks,
+    # and when no single slot holds it the selection pauses with an alert that asks nothing.
+    assert not out.ok and out.stage=='identify',out
+    assert 'head h0' in out.reason and 'CONFIRM' not in out.reason and 'FORGET' not in out.reason,out
+    assert not [name for name,_,_ in p.calls if name in ('park','set_temp','tip_heat','tip_segment','extrude','finish_load')],p.calls
+    assert c.paused and c.paused['stage']=='identify' and c.paused['tool']==1
     assert c.loaded.get('h0').state=='unknown'
-    assert c.adaptive_status['state']=='unattributed'

@@ -402,10 +402,16 @@ class AdaptiveSwapMixin:
         d = Destination(head or "", unit_id, slot)
         operation.track_slot(unit_id, slot)
         # Any movement of this source invalidates a loaded record; no inlet or mounted-head
-        # prerequisite is imposed on a command intended to free a jam at the hub.
+        # prerequisite is imposed on a command intended to free a jam at the hub. RB-28 (R-f): the
+        # moved slot is the source in play when the head's record names it; otherwise the occupant's
+        # record stands and the moved slot is out of rest (parked, position unknown), so its next use
+        # localizes it.
         if head is not None:
-            self.loaded.mark_unknown(head)
-            self._head_tool.pop(head, None)
+            if self.loaded.get(head).destination == d:
+                self.loaded.mark_uncertain(head, d, moved=True)
+                self._head_tool.pop(head, None)
+            else:
+                self.loaded.set_parked(d, None)
         # Maintenance MM authorizes commanded travel, not an encoder-distance target.
         # A short or zero reading must not turn a supervised pull into extra motion.
         progress = MotionProgress(mm, mm, command_budget=mm, command_limit=1)

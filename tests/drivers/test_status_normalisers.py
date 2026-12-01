@@ -133,12 +133,15 @@ def test_codec_to_recovery_confirm_guard(driver_rig, rig, state, present, rfid, 
     driver._apply_status(decoded(state))
     with_slot(rig, driver.snapshot().slots[0])
     rig['printer'].set_sensor('h0', True)
-    outcome = rig['coord'].recover(head='h0', confirm=Destination('h0', 'ace0', 0))
+    # RB-28: no confirmation; a remembered source is corroborated only while its slot still reads present.
+    from openace.model.loaded import Evidence, HeadLoad
+    rig['loaded'].set('h0', HeadLoad.loaded(Destination('h0', 'ace0', 0), rig['identities']['ace0:0'],
+                                            Evidence.PERSISTED))
+    outcome = rig['coord'].recover(head='h0')
     if present is True:
-        assert outcome.ok, outcome.questions
+        assert outcome.ok, outcome.waiting
     else:
-        assert not outcome.ok
-        assert ('is empty' if present is False else 'not available') in ' '.join(outcome.questions)
+        assert not outcome.ok and not rig['loaded'].get('h0').verified
 
 
 @pytest.mark.parametrize('bad', [True, False, 1.0, '1', [], {}, None])

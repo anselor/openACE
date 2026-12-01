@@ -112,7 +112,7 @@ def test_validation_rejects_material_mismatch(rig):
 def test_unknown_head_state_requires_recovery(rig):
     rig["loaded"].mark_unknown("h0")
     out = rig["coord"].select_tool(0)
-    assert not out.ok and out.stage == "unload" and "OPENACE_RECOVER" in out.reason
+    assert not out.ok and out.stage == "unload" and "not confirmed" in out.reason and "OPENACE_" not in out.reason
 
 
 def test_reservation_conflict_fails_before_any_action(rig):
@@ -184,7 +184,7 @@ def test_persisted_load_contradicted_by_the_inlet_requires_recovery_before_unloa
     rig["printer"].set_sensor("h0", False)
     calls_before = len(rig["unit"].calls)
     out = rig["coord"].select_tool(1)
-    assert not out.ok and out.stage == "unload" and "OPENACE_RECOVER HEAD=h0" in out.reason
+    assert not out.ok and out.stage == "unload" and "not confirmed" in out.reason
     assert not any(c[0] == "retract" for c in rig["unit"].calls[calls_before:])
 
 

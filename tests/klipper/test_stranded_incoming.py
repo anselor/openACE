@@ -41,27 +41,3 @@ def test_another_slots_stranded_feed_is_withdrawn_before_the_requested_slot_feed
     assert load.verified and load.destination == Destination('h0', 'ace0', 0)
 
 
-def test_mid_print_a_strand_nothing_can_pull_back_pauses_once_and_one_resume_goes_on(rig, tmp_path):
-    """Second review 2026-11-29 (D4, probe k2), "no recovery ceremony": the first T pauses before any
-    motion with a plain message (no command names); a single RESUME, the head sensor still clear, is
-    the person's confirmation that they pulled it back, and the print goes on."""
-    from tests.klipper.test_start_boundary import vendor_printer
-    r = rig()
-    r.setup_map()                                   # slot 2 (ace0:1) holds no spool on this rig
-    pr, events, path = vendor_printer(r, tmp_path)
-    r.run('SDCARD_PRINT_FILE FILENAME="%s"' % path)
-    sd = r.printer.lookup_object('virtual_sdcard')
-    gcode = r.printer.lookup_object('gcode')
-    sensor = r.printer.lookup_object('filament_switch_sensor filament0')
-    r.obj.store.loaded.mark_in_transit('h0', Destination('h0', 'ace0', 1), FilamentIdentity('PLA', '', 210, 60))
-    sensor.set(False)
-    before = len(r.device.moves)
-    sd.run_sd_line(gcode, 'T0')
-    assert pr.is_paused and r.device.moves[before:] == []
-    reason = r.obj.coordinator.paused['reason']
-    assert "may still be in head h0's path" in reason and "then press Resume" in reason, reason
-    assert 'OPENACE' not in reason
-    r.run('RESUME')
-    assert not pr.is_paused and r.obj.resume_transaction.pending is None, '\n'.join(gcode.responses[-6:])
-    load = r.obj.store.loaded.get('h0')
-    assert load.verified and load.destination == Destination('h0', 'ace0', 0)

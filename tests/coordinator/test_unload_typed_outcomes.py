@@ -120,12 +120,13 @@ def stuck_sensor(rig, limit=None):
 
 
 def test_stuck_inlet_after_50mm_is_not_retried(rig):
-    """U4: "inspect the head before any further motion" is non-retryable whatever its wording."""
+    """U4, as RB-28 P2: a stuck-present inlet after 50 mm is not retried; it is filament the slot does not
+    pull back, purged, and (the sensor never clearing) an alert that names the broken strand or sensor."""
     c, u, p = stuck_sensor(rig)
     out = c.select_tool(1)
-    assert not out.ok and 'inspect the head' in out.reason
+    assert not out.ok and 'broken filament' in out.reason and 'sensor may be faulty' in out.reason
     assert not c.unload_status.get('retries')
-    assert UnloadClass.INSPECT in c.unload_status['failure_classes']
+    assert UnloadClass.RETAINED in c.unload_status['failure_classes']
 
 
 def test_the_retried_pull_does_not_look_at_the_nozzle_temperature(rig):

@@ -3,7 +3,7 @@
     "code": "unload_stuck",
     "detail": "inlet did not provide a fresh clear edge within reverse envelope (118 mm; head sensor on Head 2 reads present after extruder 118 mm, ACE 0 mm commanded)",
     "head": "h1",
-    "message": "Head 2 could not unload the filament from A1: it is still at the head. Check that its spool can turn and take the filament back, pull it back by hand if needed, then press Resume.",
+    "message": "Head 2 could not unload the filament from A1: it is still at the head. Check that its spool can turn and take the filament back, then press Resume.",
     "resume": true,
     "source": "ace0:1",
     "tool": 2
