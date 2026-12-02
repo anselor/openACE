@@ -36,12 +36,19 @@ def destination_key(d: Destination) -> str:
 VERIFIED = (Evidence.ACE_ONLY, Evidence.TOOLHEAD_SENSOR, Evidence.BOTH)
 
 
+#: Why an in-transit record exists when it is not an interrupted change (see HeadLoad.cause).
+LOAD_CAUSES = ("failed_load",)
+
+
 @dataclass(frozen=True)
 class HeadLoad:
     state: str                       # "unknown" | "empty" | "loaded"
     destination: Optional[Destination]
     identity: Optional[FilamentIdentity]
     evidence: Evidence
+    # An in-transit record only: why it is in transit when that was not an interrupted change.
+    # "failed_load": a load that used all its attempts without reaching the head's sensor (rb26-review).
+    cause: Optional[str] = None
 
     @classmethod
     def unknown(cls) -> "HeadLoad":
@@ -57,8 +64,9 @@ class HeadLoad:
 
     @classmethod
     def in_transit(cls, destination: Destination, identity: Optional[FilamentIdentity],
-                   outgoing: bool = False) -> "HeadLoad":
-        return cls("unknown", destination, identity, Evidence.IN_TRANSIT_OUT if outgoing else Evidence.IN_TRANSIT)
+                   outgoing: bool = False, cause: Optional[str] = None) -> "HeadLoad":
+        return cls("unknown", destination, identity, Evidence.IN_TRANSIT_OUT if outgoing else Evidence.IN_TRANSIT,
+                   cause if cause in LOAD_CAUSES else None)
 
     @property
     def moving(self) -> bool:
@@ -139,7 +147,8 @@ class LoadedRegistry:
     def set_parked(self, d: Destination, out_mm: Optional[float], exact: bool = False,
                    low_mm: Optional[float] = None, approx: bool = False, clean: bool = False,
                    back_mm: Optional[float] = None, from_mm: Optional[float] = None, clear: bool = False,
-                   cmd_mm: Optional[float] = None, p1_net_back: Optional[float] = None):
+                   cmd_mm: Optional[float] = None, p1_net_back: Optional[float] = None,
+                   from_hi_mm: Optional[float] = None):
         """Persisted at once (before the next motion). Returns the owner's answer, as `mark_unknown`:
         True saved, False refused, None when nothing could save it. See persistence.validated_parked."""
         if out_mm is not None:
@@ -160,6 +169,8 @@ class LoadedRegistry:
             entry["back_mm"], entry["from_mm"] = max(0.0, float(back_mm)), max(0.0, float(from_mm))
             if cmd_mm is not None:
                 entry["cmd_mm"] = max(0.0, float(cmd_mm))
+            if from_hi_mm is not None and float(from_hi_mm) > entry["from_mm"]:
+                entry["from_hi_mm"] = float(from_hi_mm)
         if p1_net_back:
             # RB-28 P1: kept only by identification's own writes; any other move rewrites the record.
             entry["p1_net_back"] = max(0.0, float(p1_net_back))
@@ -241,9 +252,15 @@ class LoadedRegistry:
         return self._replace(head, HeadLoad("loaded", destination, identity, Evidence.PERSISTED), interrupted=True)
 
     def mark_in_transit(self, head: str, destination: Destination, identity: Optional[FilamentIdentity],
-                        outgoing: bool = False):
-        """Persisted before filament moves. Returns the owner's answer, as `mark_unknown` does."""
-        return self._replace(head, HeadLoad.in_transit(destination, identity, outgoing), interrupted=True)
+                        outgoing: bool = False, cause: Optional[str] = None):
+        """Persisted before filament moves. Returns the owner's answer, as `mark_unknown` does. With no
+        `cause`, a still-in-transit record of the same slot keeps its own (rb26-review: the next press
+        re-marks the head before its reseat); a loaded or empty record in between has ended it."""
+        if cause is None:
+            current = self._loads.get(head)
+            if current is not None and current.moving and current.destination == destination:
+                cause = getattr(current, "cause", None)
+        return self._replace(head, HeadLoad.in_transit(destination, identity, outgoing, cause), interrupted=True)
 
     def demote_unit_to_persisted(self, unit_id: str) -> None:
         """A unit's link is gone but nothing moved: its heads keep their destinations as historical

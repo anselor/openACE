@@ -8,7 +8,7 @@ registered either before or after openACE installs its own.
 """
 import pytest
 
-from tests.klipper.test_full_extra import rig  # noqa: F401
+from tests.klipper.test_full_extra import rig, replay_start_policy  # noqa: F401
 from tests.klipper.test_start_boundary import vendor_printer, START_LINE
 from tests.klipper.fake_klippy import FakeGCodeMacro
 
@@ -209,3 +209,8 @@ def test_parameters_given_on_the_native_resume_reach_the_resume_that_runs(rig, t
     r.run(entry + ' VELOCITY=50')
     assert given == [{'VELOCITY': '50'}]
     assert not pr.is_paused and r.obj.resume_transaction.pending is None
+
+
+@pytest.fixture(autouse=True)
+def _replay_policy(replay_start_policy):
+    """RB-14: these tests cover the start-macro replay path; the hold is in test_start_hold.py."""

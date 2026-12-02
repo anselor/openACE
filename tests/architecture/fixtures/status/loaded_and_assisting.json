@@ -310,6 +310,7 @@
     ],
     "heater_routing": "<str>",
     "heater_routing_reason": "<str>",
+    "hub_check": {},
     "inventory": {
       "ace0:0": {
         "bed_temp": "<int>",
@@ -379,6 +380,7 @@
     "path_clear_mm": {},
     "pending_temps": {},
     "persistence": "<str>",
+    "printer_target": {},
     "recovery": null,
     "session_id": "<int>",
     "software_version": "<str>",

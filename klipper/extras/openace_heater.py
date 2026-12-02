@@ -385,4 +385,6 @@ class HeaterRouting:
                 self._completed_replay_target(replay_targets, action.head)
                 self.note_print_target(action.head, action.target, action.wait)
             return None
-        return handler
+        # RB-14 catch point 2: inside a held start macro a filament failure during this heat/wait
+        # holds, and Resume runs it again (docs/design/2026-12-02-startup-swap-hold.md 3.2).
+        return lambda gcmd: host.run_holdable(gcmd, lambda: handler(gcmd))

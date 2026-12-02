@@ -6,7 +6,7 @@ from typing import Any, Dict, Tuple
 
 from .drying_plan import drying_state_from
 from .labels import valid_letter
-from .loaded import Evidence, FilamentIdentity, HeadLoad, route_key
+from .loaded import LOAD_CAUSES, Evidence, FilamentIdentity, HeadLoad, route_key
 from .topology import Destination
 from .unit_settings import (PersistenceError, REGISTRATION_KEYS, SOURCE_KEYS,
                             validated_registrations, validated_sources)
@@ -33,7 +33,10 @@ SCHEMA_VERSION = 1
 # for a print, and the lowered target), so it comes back after a restart too. Optional and additive.
 # 9 (2026-12-01): `drying` (DRY-01: user drying profiles and each unit's humidity-drying plan). Optional
 # and additive: a level-8 document loads with no plans and the built-in profiles.
-FEATURE_LEVEL = 9
+# 10 (2026-12-02): RB-26: a load record's optional `cause` ("failed_load": an in-transit record left by a
+# load that used all its attempts) and a parked record's optional `from_hi_mm` (the upper start of a
+# withdrawal home). Optional and additive: an older build drops them (its warning names them).
+FEATURE_LEVEL = 10
 
 _ROOT_KEYS = {"schema", "features", "layout", "wiring", "default_map", "identities", "loads",
               "units", "unit_identities", "registrations", "source_settings",
@@ -44,11 +47,11 @@ _DRYER_DERATED_KEYS = {"nominal", "cap"}
 _DEST_KEYS = {"head", "unit", "slot"}
 _IDENTITY_KEYS = {"material", "color", "nozzle_temp", "bed_temp", "name", "spool_id", "weight", "source",
                   "vendor", "line", "color_name"}
-_LOAD_KEYS = {"state", "destination", "identity", "evidence"}
+_LOAD_KEYS = {"state", "destination", "identity", "evidence", "cause"}
 _UNIT_KEYS = {"id", "name"}
 _UNIT_IDENTITY_KEYS = {"location", "adapter", "device"}
 _SLOT_DISTANCE_KEYS = {"head", "unit", "slot", "hub_mm", "head_mm", "fingerprint"}
-_PARKED_KEYS = {"head", "unit", "slot", "out_mm", "exact", "low_mm", "approx", "clean", "back_mm", "from_mm", "cmd_mm",
+_PARKED_KEYS = {"head", "unit", "slot", "out_mm", "exact", "low_mm", "approx", "clean", "back_mm", "from_mm", "from_hi_mm", "cmd_mm",
                 "clear"}
 # Learned distances are whole millimetres within these bounds (RB-25).
 DISTANCE_MIN_MM = 20
@@ -178,8 +181,12 @@ def validated_parked(key, entry):
     out, low = number(entry.get("out_mm"), "out_mm"), number(entry.get("low_mm"), "low_mm")
     back, start = number(entry.get("back_mm"), "back_mm"), number(entry.get("from_mm"), "from_mm")
     command = number(entry.get("cmd_mm"), "cmd_mm")
+    # RB-26: the upper estimate of `from_mm` when the withdrawal home started from an approximate position.
+    start_hi = number(entry.get("from_hi_mm"), "from_hi_mm")
     # RB-28 P1: how far occupant identification has left this slot behind where it started, capped.
     net_back = number(entry.get("p1_net_back"), "p1_net_back")
+    if start_hi is not None and (start is None or start_hi < start):
+        raise PersistenceError("from_hi_mm belongs with from_mm, at or above it")
     if command is not None and not (exact_at_rest(entry, out) and back is not None):
         raise PersistenceError("cmd_mm belongs with back_mm on an at-rest record")
     flags = {}
@@ -207,7 +214,8 @@ def validated_parked(key, entry):
         if out is None or low > out or (exact and not flags["approx"]):
             raise PersistenceError("low_mm needs an upper bound or an approximate position above it")
     record = {"head": head, "unit": unit, "slot": slot, "out_mm": out, "exact": exact}
-    for name, value in (("low_mm", low), ("back_mm", back), ("from_mm", start), ("cmd_mm", command),
+    for name, value in (("low_mm", low), ("back_mm", back), ("from_mm", start), ("from_hi_mm", start_hi),
+                        ("cmd_mm", command),
                         ("p1_net_back", net_back)):
         if value is not None:
             record[name] = value
@@ -348,6 +356,16 @@ def _unit_letters_from(records):
     return result
 
 
+def _load_to(l):
+    entry = {"state": l.state,
+             "destination": _dest_to(l.destination) if l.destination else None,
+             "identity": _ident_to(l.identity) if l.identity else None,
+             "evidence": l.evidence.value}
+    if getattr(l, "cause", None):
+        entry["cause"] = l.cause
+    return entry
+
+
 def to_document(state: RuntimeState) -> Dict[str, Any]:
     return {
         "schema": SCHEMA_VERSION,
@@ -356,11 +374,7 @@ def to_document(state: RuntimeState) -> Dict[str, Any]:
         "wiring": [[u, s, h] for (u, s), h in sorted(state.wiring.items())],
         "default_map": {str(t): _dest_to(d) for t, d in state.default_map.items()},
         "identities": {k: _ident_to(v) for k, v in state.identities.items()},
-        "loads": {h: {"state": l.state,
-                      "destination": _dest_to(l.destination) if l.destination else None,
-                      "identity": _ident_to(l.identity) if l.identity else None,
-                      "evidence": l.evidence.value}
-                  for h, l in state.loads.items()},
+        "loads": {h: _load_to(l) for h, l in state.loads.items()},
         "units": [{"id": u, "name": n} for u, n in sorted(state.unit_names.items())],
         "unit_identities": {u: dict(v) for u, v in sorted(state.unit_identities.items())},
         "registrations": validated_registrations(state.registrations),
@@ -433,10 +447,15 @@ def from_document(doc: Dict[str, Any]) -> RuntimeState:
         identities = {k: _ident_from(v) for k, v in doc.get("identities", {}).items()}
         loads = {}
         for h, l in doc.get("loads", {}).items():
+            evidence = _evidence_from(l.get("evidence", "none"))
+            cause = l.get("cause")
+            # rb26-review: a cause only on an in-transit record, and only one this build writes.
+            cause = cause if cause in LOAD_CAUSES and evidence in (Evidence.IN_TRANSIT, Evidence.IN_TRANSIT_OUT) \
+                else None
             loads[h] = HeadLoad(l["state"],
                                 _dest_from(l["destination"]) if l.get("destination") else None,
                                 _ident_from(l["identity"]) if l.get("identity") else None,
-                                _evidence_from(l.get("evidence", "none")))
+                                evidence, cause)
         unit_names = {}
         for entry in doc.get("units", []):
             unit_names[entry["id"]] = str(entry.get("name", ""))

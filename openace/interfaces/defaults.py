@@ -30,6 +30,10 @@ HUB_MARGIN_MM = 50
 #: further before each retry (a short learned hub distance correcting itself).
 HUB_BACKOFF_STEP_MM = 25
 
+#: RB-26: stalls of two slots of one head this close together (short of the head, or past the hub)
+#: point at the tube they share after the hub.
+SHARED_STALL_BAND_MM = 30
+
 #: RB-25: a withdrawal to rest commands this share of the distance. The ACE under-reads reverse travel
 #: (a few %, not exactly known), and a measured withdrawal runs until its reading reaches the target; a
 #: share at or below the worst under-read ends at or slightly short of rest, never past it.

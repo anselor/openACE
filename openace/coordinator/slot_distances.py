@@ -22,6 +22,7 @@ import hashlib
 import logging
 import math
 
+from ..model.loaded import Evidence, HeadLoad
 from ..model.persistence import DISTANCE_MAX_MM, DISTANCE_MIN_MM
 from ..model.topology import Destination
 from .unit_caps import measures_travel
@@ -570,11 +571,24 @@ class SlotDistanceMixin:
         return float(actual)
 
     # ----- the hub-jam rule for parked slots ---------------------------------------------------------
+    def _rest_upper(self, d) -> float:
+        """How far out a near-rest slot may still be: a withdrawal home of `from_mm` (upper `from_hi_mm`)
+        read as `back_mm` was commanded `rest_withdraw_fraction` of the way, so at most
+        from - back x f is left out (any read up to 1 / f). 0 for any other rest (no record, the ACE's own)."""
+        record = self.loaded.parked(d) or {}
+        back = record.get("back_mm")
+        start = record.get("from_hi_mm", record.get("from_mm"))
+        if record.get("out_mm") != 0.0 or back is None or start is None:
+            return 0.0
+        return max(0.0, float(start) - float(back) * self._fraction())
+
     def _behind_hub(self, d, kind, out) -> bool:
         """Whether a parked slot is certainly clear of the shared hub."""
-        if kind == REST:
-            return True
         hub, _head = self._distances(d)
+        if kind == REST:
+            # rb26-review (int-2): a near-rest record may leave up to (1 - f / read) of a long feed out,
+            # past a short hub.
+            return hub is None or self._rest_upper(d) <= float(hub)
         if kind == EXACT:
             return out <= 10.0 or (hub is not None and out <= hub)
         if kind == BOUNDED:
@@ -603,7 +617,7 @@ class SlotDistanceMixin:
             kind, mm = self._position(other)
             if kind == UNKNOWN and (other != d or occupied):
                 out.append((other, kind, mm))
-            elif kind in (EXACT, BOUNDED) and not self._behind_hub(other, kind, mm):
+            elif kind in (EXACT, BOUNDED, REST) and not self._behind_hub(other, kind, mm):
                 out.append((other, kind, mm))
         return out
 
@@ -636,10 +650,26 @@ class SlotDistanceMixin:
         the action pauses in plain words; nothing is ever pulled blind."""
         hub, _head = self._distances(d)
         margin = float(self.config.hub_margin_mm)
+        if kind == REST:
+            # A near-rest slot whose upper leftover may be past its hub: back just far enough that even an
+            # over-read (real >= reading x f) leaves the upper end at the hub, by the ACE's count.
+            upper = self._rest_upper(d)
+            if hub is None or upper <= float(hub):
+                return ""
+            record = dict(self.loaded.parked(d) or {})
+            total, why = self._pull_back(d, op, (upper - float(hub)) / self._fraction(), "home", full=True)
+            back = float(record.get("back_mm") or 0.0) + total
+            extra = {"from_hi_mm": record["from_hi_mm"]} if record.get("from_hi_mm") is not None else {}
+            self._set_parked(d, 0.0, exact=True, back_mm=back, from_mm=float(record.get("from_mm") or 0.0), **extra)
+            return self._pull_back_failed(d, total, why) if why else ""
         if kind == EXACT:
             record = self.loaded.parked(d) or {}
             upper = out_mm
             lower = float(record["low_mm"]) if record.get("approx") and record.get("low_mm") is not None else out_mm
+            if upper - lower > BOUNDED_SPAN_MAX_MM:
+                # A reverse-reading range too wide to pull back on (its low end may say "rest" while
+                # the filament is metres out): find it, as a wide BOUNDED record is (review 2026-12-02).
+                return self._localize(d, op, lower, upper)
             if behind_hub_only and hub is not None and upper > hub:
                 # Its upper estimate goes behind the hub; the range moves with it (a reverse reading:
                 # the low end by what the reading may have under-counted).
@@ -659,7 +689,7 @@ class SlotDistanceMixin:
                 upper, lower = max(0.0, upper - total), max(0.0, lower - total / self._fraction())
                 self._set_parked(d, upper, exact=True, approx=True, low_mm=min(lower, upper))
                 return self._pull_back_failed(d, total, why)
-            self._set_parked(d, 0.0, exact=True, back_mm=total, from_mm=lower)
+            self._set_parked(d, 0.0, exact=True, back_mm=total, from_mm=lower, from_hi_mm=upper)
             return ""
         if kind == UNKNOWN:
             return self._localize(d, op, 0.0, None)
@@ -705,6 +735,52 @@ class SlotDistanceMixin:
             budget = min(budget, float(head_mm))
         return max(0.0, budget)
 
+    def _probe_forward(self, d, op, budget, frozen, before_chunk=None, status=None, tag="locate", deadline=None):
+        """The localization's forward probe (RB-25 N10, reused by RB-28 P3 and the RB-26 hub check): `d`
+        fed in measured chunks of 50 mm, one command each, a stall confirmed by a further 25 mm chunk,
+        the selection's checks (session, identity, wiring, abort, deadline) and a held stop between
+        chunks, never further than `budget`. `before_chunk(position_fed)` is called before each chunk
+        with how far the probe will have fed after it; False stops the probe (a record that could not
+        be saved). Returns {forward, arrived, stalled, held, why}."""
+        frozen_map = {(d.unit, d.slot): frozen}
+        if deadline is None:
+            deadline = (getattr(self, "_selection_adaptive_deadline", None)
+                        or self.clock.now() + self.config.adaptive_timeout_s)
+        chunks = status.setdefault("chunks", []) if status is not None else []
+        forward = 0.0
+        stalled = arrived = confirming = held = False
+        why = ""
+        index = 0
+        while forward < budget:
+            why = self._adaptive_check([d], frozen_map, op, deadline)
+            if why:
+                break
+            if self.stop_deferred():
+                held = True
+                break
+            mm = int(min(STAGE_CONFIRM_MM if confirming else STAGE_CHUNK_MM, max(1.0, budget - forward)))
+            if mm < 5:
+                break
+            if before_chunk is not None and not before_chunk(forward + mm):
+                why = "the position could not be saved"
+                break
+            index += 1
+            travel, reached, no_progress, failure = (self._probe_chunk(d, op, index, mm) if tag == "locate"
+                                                     else self._probe_chunk(d, op, index, mm, tag=tag))
+            forward += max(0.0, travel)
+            chunks.append({"mm": mm, "travel_mm": round(float(travel), 1), "arrived": reached})
+            if reached:
+                arrived = True
+                break
+            if failure:
+                why = failure
+                break
+            if no_progress and confirming:
+                stalled = True
+                break
+            confirming = no_progress
+        return {"forward": forward, "arrived": arrived, "stalled": stalled, "held": held, "why": why}
+
     def _localize(self, d, op, low, high, home=False) -> str:
         """Find a slot whose position is unknown or too widely bounded (owner decision N10): feed it
         forward in measured 50 mm chunks (S2 mechanics: one command per chunk, a stall confirmed by a
@@ -721,9 +797,6 @@ class SlotDistanceMixin:
         evidence). A held stop ends the probe at the end of its current chunk (owner decision 3: the
         incoming feed ends within one chunk); what was fed comes back first. Returns '' or a reason."""
         frozen = self._adaptive_freeze(d)
-        frozen_map = {(d.unit, d.slot): frozen}
-        deadline = (getattr(self, "_selection_adaptive_deadline", None)
-                    or self.clock.now() + self.config.adaptive_timeout_s)
         budget = self._localize_budget(d, low, high)
         caps = self.printer.capabilities().heads[d.head]
         head_clear = self._presence(d.head, caps) is False
@@ -736,16 +809,12 @@ class SlotDistanceMixin:
         before = self.loaded.parked(d)
         status = {"state": "localizing", "source": str(d), "chunks": [], "result": None, "budget_mm": budget}
         self.localize_status = status
-        forward = 0.0
-        stalled = arrived = confirming = held = False
-        why = ""
-        index = 0
 
         def restore():
             if before is None:
                 self._clear_parked(d)
             else:
-                extra = {k: before[k] for k in ("low_mm", "approx", "back_mm", "from_mm", "cmd_mm", "clear", "clean")
+                extra = {k: before[k] for k in ("low_mm", "approx", "back_mm", "from_mm", "from_hi_mm", "cmd_mm", "clear", "clean")
                          if k in before}
                 self._set_parked(d, before.get("out_mm"), before.get("exact", False), **extra)
 
@@ -753,33 +822,9 @@ class SlotDistanceMixin:
             if high is None:
                 return True
             return self._set_parked(d, high + position_fed, exact=False, low_mm=low + position_fed)
-        while forward < budget:
-            why = self._adaptive_check([d], frozen_map, op, deadline)
-            if why:
-                break
-            if self.stop_deferred():
-                held = True
-                break
-            mm = int(min(STAGE_CONFIRM_MM if confirming else STAGE_CHUNK_MM, max(1.0, budget - forward)))
-            if mm < 5:
-                break
-            if not record(forward + mm):
-                why = "the position could not be saved"
-                break
-            index += 1
-            travel, reached, no_progress, failure = self._probe_chunk(d, op, index, mm)
-            forward += max(0.0, travel)
-            status["chunks"].append({"mm": mm, "travel_mm": travel, "arrived": reached})
-            if reached:
-                arrived = True
-                break
-            if failure:
-                why = failure
-                break
-            if no_progress and confirming:
-                stalled = True
-                break
-            confirming = no_progress
+        probe = self._probe_forward(d, op, budget, frozen, before_chunk=record, status=status)
+        forward, arrived, stalled, held, why = (probe["forward"], probe["arrived"], probe["stalled"],
+                                                probe["held"], probe["why"])
         status["forward_mm"] = forward
         if why:
             record(forward)
@@ -791,9 +836,11 @@ class SlotDistanceMixin:
             if head_mm is not None:
                 self._set_parked(d, float(head_mm), exact=True)
                 return self._pull_home(d, op, EXACT, float(head_mm))
-            if not getattr(self, "_rb25_may_replan", False) or high is not None:
-                # Its start was bounded (or nothing can re-plan here: an Unload): it goes back exactly
-                # what it was fed, into the range it came from, and that record stands.
+            if not getattr(self, "_rb25_may_replan", False):
+                # Nothing can re-plan here (an Unload, the strand probe): it goes back exactly what it was
+                # fed, into the range it came from, and that record stands. Where a re-plan is possible it
+                # is taken even from a bounded start (int-2 review: backed out by its forward it stayed near
+                # the head and the next load met "inlet sensor already triggered").
                 back = self._stage_withdraw(d, op, "locate:return", self._rest_command_mm(forward), frozen)
                 if back is None:
                     self._set_parked(d, None)
@@ -803,9 +850,14 @@ class SlotDistanceMixin:
             # At the sensor, of unknown route length: the head's record names it, so the request is planned
             # again as a change FROM it -- the adaptive swap, whose learning path takes it back as far as
             # the incoming filament needs (no blind withdrawal of a guessed length; no second press).
-            self._clear_parked(d)
+            # Persist before motion: the head's record names it first (checked), only then is its parked
+            # record dropped (rb26-review F3).
             ident = self.identities.get("%s:%d" % (d.unit, d.slot))
-            self.loaded.mark_in_transit(d.head, d, ident, outgoing=True)
+            if self.loaded.mark_in_transit(d.head, d, ident, outgoing=True) is False:
+                return ("%s was found at head %s's sensor, but that could not be recorded on disk; fix "
+                        "persistence (save_variables), then %s"
+                        % (self._label(d), d.head, "press Resume" if self._in_print() else "try again"))
+            self._clear_parked(d)
             self._rb25_replan = True
             return ""
         if stalled:
@@ -829,8 +881,18 @@ class SlotDistanceMixin:
                 # It stood at its hub point; now behind it by the back-off (a reverse reading).
                 self._set_parked_from_reverse(d, point, back)
             elif upper is not None and (upper - lower) <= 2 * tolerance:
-                self._set_parked(d, max(0.0, upper - back), exact=False, low_mm=max(0.0, lower - back / self._fraction()))
+                # The reading may over-read (1.02 seen on hardware): the real back-off is at least back x f.
+                self._set_parked(d, max(0.0, upper - back * self._fraction()), exact=False,
+                                 low_mm=max(0.0, lower - back / self._fraction()))
+            elif head_clear and not (hub is not None and upper is not None
+                                     and upper - back * self._fraction() <= float(hub)):
+                # rb26-review: with the head empty there was nothing of another slot's to meet at the hub, so
+                # the contact may be a blockage PAST the hub: never `clear` (behind the hub) without that
+                # evidence. Unknown: `_clear_path_for` moves nothing else on this head while it stands.
+                self._set_parked(d, None)
             else:
+                # Another slot's filament is in the head: the contact is that filament at the merge, and
+                # the back-off (margin + spring) leaves it behind the hub.
                 self._set_parked(d, None, clear=True)
             if home:
                 kind, mm = self._position(d)
@@ -870,14 +932,14 @@ class SlotDistanceMixin:
             return None, why or "no measured travel"
         return max(0.0, float(travel)), ""
 
-    def _probe_chunk(self, d, op, index, mm):
+    def _probe_chunk(self, d, op, index, mm, tag="locate"):
         """One measured forward chunk of a localization: (travel, reached the sensor, contact, failure).
         With the head's sensor clear it is an edge feed (an arrival stops it); with another filament in
         the head the sensor cannot speak for this slot, so it is one plain measured command. A chunk
         that delivers under half of what it asked for is contact (creeping into the hub)."""
         from .typed_failure import OutcomeClass as C, shortfall
         caps = self.printer.capabilities().heads[d.head]
-        sub = "%s:locate:%d" % (op, index)
+        sub = "%s:%s:%d" % (op, tag, index)
         if self._presence(d.head, caps) is False:
             feed = self._edge_feed(d, sub, total_override=mm, tail_override=0,
                                    timeout_override=max(30.0, mm / 10.0), command_limit=1,
@@ -925,6 +987,19 @@ class SlotDistanceMixin:
             why = self._pull_home(other, op, kind, mm, behind_hub_only=not home)
             if why:
                 return why
+            if self.stop_deferred() or getattr(self, "_rb25_replan", False):
+                return ""
+            status = getattr(self, "localize_status", None) or {}
+            if (other != requested and status.get("source") == str(other) and status.get("result") == "contact"
+                    and self._position(other)[0] == UNKNOWN):
+                # rb26-review (hub-jam rule): its localization met resistance with the head empty, so it may
+                # be past the hub, and nothing proves otherwise; no other slot of this head moves. What was
+                # seen, in plain words.
+                return ("%s may still be in head %s's tube past the hub (probing it forward met resistance "
+                        "about %.0f mm on, with head %s empty); nothing else on head %s moves until it is clear. "
+                        "Check %s's tube, then %s"
+                        % (self._label(other), head, float(status.get("forward_mm") or 0.0), head, head,
+                           self._label(other), "press Resume" if self._in_print() else "try again"))
         return ""
 
     def _pull_home_head(self, head, op, skip=None) -> str:
@@ -965,7 +1040,8 @@ class SlotDistanceMixin:
             other = Destination(fed, unit, slot)
             if fed != head or not self._rb25(other):
                 continue
-            if self._position(other)[0] in (EXACT, BOUNDED, UNKNOWN, CLEAR):
+            kind, mm = self._position(other)
+            if kind in (EXACT, BOUNDED, UNKNOWN, CLEAR) or (kind == REST and not self._behind_hub(other, kind, mm)):
                 keys += unit_keys(unit, slot, self.units[unit].capabilities())
         return keys
 
@@ -984,6 +1060,7 @@ class SlotDistanceMixin:
         attempt of the same load is kept (`_rb25_pending_head`): the hardware case of 2026-11-30 (B1
         reached the sensor on attempt 1, the capture missed, attempt 2 loaded) learns from attempt 1."""
         start = getattr(self, "_rb25_start", None)
+        self._hub_track_attempt(d, attempt)          # RB-26: where it starts, for the hub check only
         self._rb25_attempt = None
         self._rb25_retreat = 0.0
         # Every attempt records its own arrival (review X1): an attempt that loads without one commits
@@ -1059,16 +1136,92 @@ class SlotDistanceMixin:
                     "head_mm": float(head), "fraction": self._fraction()})
         del log[:-20]
 
-    def _rb27_after_pull_back(self, d, forward, reverse) -> None:
+    # ----- the head after a failed load (UX-11) ----------------------------------------------------
+    def _note_pulled_home(self, d) -> None:
+        """A load's pull-back of `d` completed. It stays the evidence only while nothing is fed after it:
+        any forward motion appends a row to the attempt's records and spoils the mark."""
+        rows = (getattr(self, "adaptive_status", None) or {}).get("attempts")
+        self._ux11_pulled_home = (d, rows, len(rows)) if isinstance(rows, list) else None
+
+    def _pulled_home(self, d) -> bool:
+        mark = getattr(self, "_ux11_pulled_home", None)
+        rows = (getattr(self, "adaptive_status", None) or {}).get("attempts")
+        return bool(mark is not None and mark[0] == d and mark[1] is rows and isinstance(rows, list)
+                    and len(rows) == mark[2])
+
+    def _settle_failed_load(self, d, op) -> None:
+        """A load that failed for good, whose last motion was a completed pull-back, with the head sensor
+        reading clear and the slot's position known within a safe span: the head is empty (owner,
+        2026-11-29: "Why is there confusion at all about the state?"). Nothing weaker settles it (trust
+        the head sensor; RB-28): an incomplete pull-back, a feed after it, a sensor that reads filament
+        or cannot be read, a closed operation, a fixed-path slot (no position record to keep), or a
+        position the pull-back leaves known only as a wide range or not at all (review 2026-12-02: such
+        a record read as "rest" or sent a localization the wrong way). Those keep the in-transit record,
+        which the next press settles by bringing the filament to the head's sensor and back."""
+        try:
+            if not self._pulled_home(d) or self._closed(op) or self._aborting(op) or not self._rb25(d):
+                return
+            caps = self.printer.capabilities().heads[d.head]
+            if not caps.toolhead_sensor or self._presence(d.head, caps) is not False:
+                return
+            load = self.loaded.get(d.head)
+            if load is None or not load.moving or load.destination != d:
+                return
+            position = self._failed_load_position(d)
+            if position is None:
+                return
+            out_mm, extra = position
+            if not self._save_parked(d, out_mm, exact=True, **extra):
+                return                        # the slot's position did not reach the disk: keep the record
+            self.loaded.set(d.head, HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
+            logging.info("openace: %s: the failed load was pulled back and %s reads clear: recorded empty",
+                         self._label(d), d.head)
+        except Exception:
+            logging.exception("openace: the head after a failed load could not be settled")
+        finally:
+            self._ux11_pulled_home = None
+
+    def _failed_load_position(self, d):
+        """Where the attempt's completed pull-back left `d`, from what this attempt measured: forward
+        (exact) and the pull-back's reverse reading (off by up to 1 - rest_withdraw_fraction). Returns
+        (out_mm, record extras) for a definite position, or None when it is not known well enough."""
+        forward = self._fed_mm()
+        reverse = self._own_reverse_mm(d)
+        attempt = getattr(self, "_rb25_attempt", None)
+        if attempt is None or attempt[0] != d or forward <= 0 or reverse <= 0:
+            return None                       # where it started (or what moved) is not known
+        _d, lo, hi = attempt[:3]
+        if hi <= 0.0:
+            # From rest, and pulled back by `_rest_command_mm` (ends at or short of rest): the record a
+            # withdrawal home writes, so the next load from it is judged the same way.
+            return 0.0, {"back_mm": reverse, "from_mm": forward}
+        f = self._fraction()
+        upper = max(0.0, hi + forward - reverse * f)
+        lower = max(0.0, lo + forward - reverse / f)
+        if upper <= 0.0:
+            # Even its farthest estimate is at rest: the near-rest record a withdrawal home writes, with
+            # what it took, so the next load judges how well that start is known (`_rest_info`).
+            # (`from_mm` the lower estimate of where it started, `from_hi_mm` the upper, as every writer)
+            return 0.0, {"back_mm": reverse, "from_mm": lo + forward, "from_hi_mm": hi + forward}
+        if upper - lower > BOUNDED_SPAN_MAX_MM:
+            return None
+        return upper, {"approx": True, "low_mm": min(lower, upper)}
+
+    def _rb27_after_pull_back(self, d, forward, reverse, anchor=None) -> None:
         """RB-27: the next attempt's start after a measured pull-back, as a range from rest: this
         attempt's start, plus `forward` (measured feed, exact), less `reverse` (the ACE's reverse
-        count, off by up to 1 - rest_withdraw_fraction either way: hardware 2026-11-30 read 102 %)."""
+        count, off by up to 1 - rest_withdraw_fraction either way: hardware 2026-11-30 read 102 %).
+        `anchor`: where the pull-back started, exactly (the tip at the head's sensor, a known head
+        distance): the start's own width does not carry over."""
+        self._hub_after_pull_back(d, forward, reverse, anchor)  # RB-26: any known start, not only learning ones
         attempt = getattr(self, "_rb25_attempt", None)
         self._rb27_next_start = None
         if attempt is None or attempt[0] != d or forward is None or reverse is None:
             return
         f = self._fraction()
         _d, lo, hi = attempt[:3]
+        if anchor is not None:
+            lo = hi = float(anchor) - float(forward)
         self._rb27_next_start = (d, lo + forward - reverse / f, hi + forward - reverse * f)
 
     def _distances_save_success(self, d) -> None:

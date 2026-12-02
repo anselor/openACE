@@ -64,7 +64,14 @@ the frozen job, live device state) is read here, and can be subscribed to with `
 Not part of the contract (may change): `capabilities`, `layout`, `ownership_*`, `vendor_handlers`,
 `pending_temps`, `expectations_declared`, `adaptive_swap`, `load_verify`,
 `path_clear_mm`, `unload_modes`, `unit_settings`, `source_settings`, `unit_discovery`, `unload`,
-`edge_feed`, `assist`, `recovery`.
+`edge_feed`, `hub_check`, `assist`, `recovery`, `printer_target`.
+
+`printer_target` holds the printer target's own facts. On the ZR-Ultra it is
+`{"purge_position": {"x", "y", "source", "problem"}, "dock_lane_y": {"y", "source", "problem"}}`:
+the spot the last park went to and the lane it used (no sideways move behind it), `source`
+`"saved"` (save_variables `purge_position` / `dock_lane_y`) or `"default"` (absent or invalid;
+X-13 Y80, lane Y260), and `problem` naming a rejected value. It is `{}` until the first park after a
+restart.
 
 ## Unit letters and slot labels
 
@@ -106,6 +113,21 @@ always an id. Its answer says which letter the unit got ("ACE B registered (ace1
 | `OPENACE_UNIT_RETRACT UNIT= SLOT= MM= CONFIRM=1` | Maintenance: the ACE alone pulls a slot back a bounded distance, `MM` 1..1500 (for example to seat a filament before RESUME). Takes exactly these four parameters. Refused while a print is running; allowed while it is paused. If that slot is the head's recorded source, the head is recorded as in transit and its sensor settles it at the next press; otherwise the slot is recorded out of rest and is found again at its next use. | none | no |
 | `OPENACE_UNIT_FEED UNIT= SLOT= MM= CONFIRM=1` | Maintenance: the ACE alone pushes a slot forward a bounded distance, `MM` 1..300, even when the slot reads empty (for example to push the last of a spool out of the unit's gears, or to hear whether a feeder turns). Takes exactly these four parameters. Refused while a print is running; allowed while it is paused. Nothing is measured and no record changes. | none | no |
 | `OPENACE_FEED_INFO [UNIT=<id>]` | Read-only diagnostic: print the ACE's per-slot feed counters now. Without `UNIT` it reads the first unit. Commands no motion and gives up after 2 s. | none | no |
+
+**Hub stall check (RB-26).** When a load stops short of the head at or past the slot's learned hub
+distance on a head that other slots also feed, and the retry pull-back has taken it back behind that hub,
+each other slot of the head is fed forward once, one at a time, in measured 50 mm chunks (its unit
+reserved only for its own moves, its position saved before each stretch). A slot that reaches the head's
+sensor is taken home by its learned head distance, or, with none learned, the load is planned again in the
+same command as a change from it (its normal unload, then the load). A slot that stops goes back what it
+was fed. A slot whose unit is disconnected or whose slot reads empty is not moved. If another slot stopped
+at about the same place as the load (within `shared_stall_band_mm`, default 30, compared by distance short
+of the head, else past the hub), the messages say so: "A1 and A2 both stopped about 300 mm short of Head
+2 without reaching it: something probably blocks the tube they share after the hub (a broken piece or a
+kink). Check that tube, then press Resume." With that, the load pauses at once (no more feeding into the
+tube); otherwise its remaining retries follow. It runs at most once per load.
+A stop pressed during it lets the slot being moved come back first, then stops as usual; a second stop
+or a link loss leaves that slot on record, and the next press takes it back before anything else moves. Published as `hub_check` in the status object; the progress `detail` is `"hub_check"` while it runs.
 
 ## Dryer
 

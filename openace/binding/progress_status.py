@@ -14,7 +14,56 @@ ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
 
 
 # Optional `operation.detail` values.
-DETAILS = ("pull_back", "repush", "reposition", "return")
+DETAILS = ("pull_back", "repush", "reposition", "return", "hub_check")
+
+# UX-11: what the running operation is doing now (`operation.step`, with `message` its sentence).
+STEPS = ("homing", "pick_up", "park", "heat", "unload", "tip_shape", "pull_back", "feed", "repush",
+         "reposition", "return", "hub_check", "capture", "purge")
+# The step a phase starts with, when the phase name alone says it (`position` is said by its steps).
+PHASE_STEPS = {"heat": "heat", "unload": "unload", "feed": "feed", "capture": "capture", "purge": "purge"}
+
+# (with slot and head, with head only, with neither). Internal ids: the binding relabels them
+# ("ace1:0" -> "B1", "ace1" -> "ACE B", "h3" -> "Head 4").
+_WORDS = {
+    "homing": ("Homing", "Homing", "Homing"),
+    "pick_up": ("Picking up {head}", "Picking up {head}", "Picking up the head"),
+    "park": ("Moving {head} to the purge position", "Moving {head} to the purge position",
+             "Moving the head to the purge position"),
+    "heat": ("Heating {head}", "Heating {head}", "Heating the head"),
+    "unload": ("Unloading {slot} from {head}", "Unloading {head}", "Unloading the head"),
+    "tip_shape": ("Shaping the tip", "Shaping the tip", "Shaping the tip"),
+    "pull_back": ("Pulling {slot} back to {unit}", "Pulling the filament back", "Pulling the filament back"),
+    "feed": ("Feeding {slot} to {head}", "Feeding {head}", "Feeding the filament"),
+    "repush": ("Pushing {slot} again", "Pushing the filament again", "Pushing the filament again"),
+    "reposition": ("Moving {head} to another feed position", "Moving {head} to another feed position",
+                   "Moving the head to another feed position"),
+    "return": ("Moving {head} back to the purge position", "Moving {head} back to the purge position",
+               "Moving the head back to the purge position"),
+    "hub_check": ("Checking {slot}", "Checking the slots of {head}", "Checking the other slots"),
+    "capture": ("Loading {slot} into {head}", "Loading {head}", "Loading the filament"),
+    "purge": ("Purging", "Purging", "Purging"),
+}
+
+
+def step_words(key, head=None, source=None) -> str:
+    """The sentence for step `key`, in internal ids (the binding relabels it); '' for an unknown key.
+    `source` is a source key (`ace1:0`); a hand-fed `external:h3` or None names no slot."""
+    forms = _WORDS.get(key)
+    if forms is None:
+        return ""
+    slot = unit = None
+    if source and ":" in str(source) and not str(source).startswith("external:"):
+        slot = str(source)
+        unit = slot.rpartition(":")[0]
+    if slot and head:
+        form = forms[0]
+    elif slot and "{head}" not in forms[0]:
+        form = forms[0]
+    elif head:
+        form = forms[1]
+    else:
+        form = forms[2]
+    return form.format(head=head, slot=slot, unit=unit)
 
 
 class Progress:
@@ -49,11 +98,24 @@ class Progress:
         if not any(p["key"] == key for p in phases):
             phases.append({"key": key, "state": "pending"})
         self.operation.pop("detail", None)
+        self._clear_step()
         for row in phases:
             if row["key"] == key:
                 row["state"] = "active"
             elif row["state"] == "active":
                 row["state"] = "done"
+
+    def step(self, key, text):
+        """What the operation is doing now (contract v1, optional `step`): its key and `message` its
+        sentence, in labels. Cleared by the next phase and by `finish`: text is never left stale."""
+        if not self.running() or key not in STEPS:
+            return
+        self.operation["step"] = key
+        self.operation["message"] = str(text or "")[:400]
+
+    def _clear_step(self):
+        self.operation.pop("step", None)
+        self.operation["message"] = ""
 
     def phase_done(self, key):
         """`key` finished although the operation then stops (a stop that waited for the pull-back):
@@ -100,6 +162,7 @@ class Progress:
                 row["state"] = "failed"
         self.operation.pop("detail", None)
         self.operation.pop("stopping", None)
+        self.operation.pop("step", None)
         self.operation["result"] = result
         self.operation["message"] = "" if result == "complete" else str(message or "")[:400]
 

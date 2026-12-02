@@ -578,6 +578,7 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
                                source_label=lambda d: slot_label(host.store.unit_letters, d.unit, d.slot),
                                hub_margin_mm=host.config.hub_margin_mm,
                                hub_backoff_step_mm=host.config.hub_backoff_step_mm,
+                               shared_stall_band_mm=host.config.shared_stall_band_mm,
                                withdraw_step_mm=host.config.withdraw_step_mm,
                                rest_withdraw_fraction=host.config.rest_withdraw_fraction,
                                print_active=lambda: bool(getattr(host, "job_active", False)) and (

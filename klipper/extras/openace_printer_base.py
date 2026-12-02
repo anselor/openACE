@@ -378,6 +378,11 @@ class KlipperPrinterBase:
         """Optional target metadata preparation. Shared Klipper has no vendor variables."""
         return None
 
+    def target_status(self):
+        """Target-specific facts for `printer.openace.printer_target`: JSON values only, cheap (it is
+        read on every status build), never raising. Shared Klipper has none."""
+        return {}
+
     OPENACE_MACROS = ()
     INSTALL_HINT = "install this printer target's openACE macro file"
     PARK_TOLERANCE_MM = PARK_TOLERANCE_MM
@@ -931,6 +936,14 @@ class KlipperPrinterBase:
         state = (stats.get_status(self.reactor.monotonic()) or {}).get("state") if stats is not None else None
         paused = getattr(self.printer.lookup_object("pause_resume", None), "is_paused", False)
         return state in ("printing", "paused") or bool(paused)
+
+    def unhomed_axes(self, axes):
+        """Which of `axes` are not homed now: what `home_axes` would home (UX-11: the screen says
+        "Homing" only then)."""
+        toolhead = self.printer.lookup_object("toolhead", None)
+        status = toolhead.get_status(self.reactor.monotonic()) if toolhead is not None else {}
+        homed = str((status or {}).get("homed_axes", ""))
+        return [a for a in axes if a not in homed]
 
     def home_axes(self, head, axes, op_id):
         """Home whichever of `axes` ("x", "y", ...) are not homed, with the printer's own homing.

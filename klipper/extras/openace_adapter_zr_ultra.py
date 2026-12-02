@@ -53,6 +53,10 @@ class ZrUltraAdapter:
     # it; a target whose start macro names it differently declares that here (X3, 2026-09-23).
     INITIAL_TOOL_PARAM = "INITIAL_TOOL"
     START_MACRO_RESTARTABLE = True
+    # RB-14 (owner 2026-11-28: "We should not unlock motors as soon as there's any minor pause"): a
+    # filament failure inside START_PRINT holds in place and Resume retries it, instead of replaying
+    # the whole macro (homing, meshing). docs/design/2026-12-02-startup-swap-hold.md.
+    START_MACRO_FAULT_POLICY = {"START_PRINT": "hold"}
 
     def head_sensor_default(self, head_index):
         return "filament_switch_sensor filament%d" % head_index

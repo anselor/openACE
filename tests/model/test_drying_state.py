@@ -19,8 +19,8 @@ def base(level):
     return {"schema": SCHEMA_VERSION, "features": level, "layout": "head_major", "wiring": [["ace0", 0, "h0"]]}
 
 
-def test_level_is_9():
-    assert FEATURE_LEVEL == 9
+def test_level_is_at_least_9():
+    assert FEATURE_LEVEL >= 9            # 10: RB-26 load `cause` and parked `from_hi_mm`
 
 
 def test_a_level_8_document_loads_with_no_plans():
@@ -35,7 +35,7 @@ def test_round_trip_keeps_plans_and_profiles():
     st.drying = {"profiles": {"PLA": {"temp_c": 40, "level_rh": 15, "min_min": 120, "max_min": 240}},
                  "plans": {"ace0": plan()}}
     doc = to_document(st)
-    assert doc["features"] == 9
+    assert doc["features"] == FEATURE_LEVEL
     again = from_document(doc)
     assert again.drying == st.drying
 

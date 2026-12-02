@@ -30,6 +30,7 @@ from .tip_shaping import TipShapingMixin, default_tip_book
 from .adaptive import AdaptiveSwapMixin
 from .adaptive_flow import AdaptiveFlowMixin
 from .slot_distances import SlotDistanceMixin
+from .hub_check import HubCheckMixin, tip_walk
 from .assist import BufferAssistMixin
 from .assist_state import ASSIST_ENABLED
 from .recovery import RecoveryMixin
@@ -84,6 +85,7 @@ class CoordinatorConfig:
     read_slot_distances: Optional[Callable] = None
     save_slot_distances: Optional[Callable] = None
     hub_margin_mm: int = D.HUB_MARGIN_MM
+    shared_stall_band_mm: int = D.SHARED_STALL_BAND_MM   # RB-26: two slots' stalls this close: the shared tube
     source_label: Optional[Callable] = None     # destination -> "A2", for the learned-distance log lines
     hub_backoff_step_mm: int = D.HUB_BACKOFF_STEP_MM
     withdraw_step_mm: int = D.WITHDRAW_STEP_MM
@@ -192,7 +194,7 @@ FAST_LEG_MARGIN_MM = 150
 FAST_LEG_MIN_REMAINING_MM = 300
 
 
-class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, TipShapingMixin, HeadIdentifyMixin, AutoUnloadMixin, UnloadOnlyMixin, BufferAssistMixin, RecoveryMixin):
+class Coordinator(ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, TipShapingMixin, HeadIdentifyMixin, AutoUnloadMixin, UnloadOnlyMixin, BufferAssistMixin, RecoveryMixin):
     @property
     def paused(self):
         return self._pause_port.get_pause() if self._pause_port is not None else self._local_pause
@@ -749,13 +751,18 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
     def select_destination(self, selection: "Selection") -> Outcome:
         """Carry out an already-resolved selection. This never re-resolves routing (R1)."""
         self._rb25_replan = False
+        self._replan_pass = False
         out = self._select_destination_once(selection)
         if not out.ok and out.stage == "replan" and getattr(self, "_rb25_replan", False):
             # RB-25 (review rounds 3/4): another slot's filament was found at this head's sensor while
             # clearing the path; the head's record now names it, so the same request is planned again,
             # in the same command, as a change from that slot (no second press).
             self._rb25_replan = False
-            out = self._select_destination_once(selection)
+            self._replan_pass = True
+            try:
+                out = self._select_destination_once(selection)
+            finally:
+                self._replan_pass = False
         return out
 
     def _select_destination_once(self, selection: "Selection") -> Outcome:
@@ -936,6 +943,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                     return self._fail("heat", "set_temp rejected: %s" % r.reason, op, d.head)
             snap = self.printer.snapshot()
             if snap.active_head != d.head:
+                self._progress("step", ("pick_up", None))
                 if not self.motion_executor.printer_event(
                         EventKind.HEAD_SELECTED, op + ":select", self.config.select_timeout_s,
                         lambda sub: self.printer.select_head(d.head, sub),
@@ -947,6 +955,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                 # change left it there). Operator rule (2026-09-20): mount it ourselves through the
                 # vendor tool change instead of refusing. Nothing else moves until the printer
                 # reports it mounted.
+                self._progress("step", ("pick_up", None))
                 if not self.motion_executor.printer_event(
                         EventKind.HEAD_SELECTED, op + ":mount", self.config.select_timeout_s,
                         lambda sub: self.printer.select_head(d.head, sub),
@@ -1094,6 +1103,8 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                 if hold == "grips":
                     self._in_transit_recycle = head
                     self._in_transit_reseat = head
+                    # Why it is in transit (a failed load or an interrupted change), for the reseat's words.
+                    self._in_transit_cause = (head, getattr(load, "cause", None))
                     return HeadLoad.loaded(held, load.identity or FilamentIdentity(), Evidence.TOOLHEAD_SENSOR)
                 if hold == "lost":
                     # RB-28 P3: a strand short of the head that no slot grips any more. The head is
@@ -1564,6 +1575,13 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             if why:
                 self._pause(tool, d, "path", why)
                 return self._fail("path", why, op, d.head)
+            start = getattr(self, "_rb25_start", None)
+            if start is not None and start[0] == d:
+                # The probe moved it (forward and back about what it was fed): it starts from wherever it is
+                # now, never from the rest planned before the probe (int-2 review: a 1400 mm route was
+                # learned as 1430 from that stale rest).
+                kind, out = self._position(d)
+                self._rb25_start = (d, kind, out, None, None)
         if adaptive_sources:
             self._selection_adaptive_deadline = self.clock.now() + self.config.adaptive_timeout_s
         if self._rb25(d):
@@ -1607,6 +1625,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                 return self._fail("persist", "could not record the change on disk before moving filament; "
                                   "fix persistence (save_variables) and retry", op, d.head)
             self._progress("phase", "unload")
+            self._progress("step", ("unload", "%s:%d" % (old.unit, old.slot)))   # the outgoing slot
             # A filament an interrupted change left in the tube is fed FORWARD to the sensor first. That
             # is before the window: a stop pressed during it is immediate (review 2026-11-29: a held
             # stop must never wait through forward motion).
@@ -1684,6 +1703,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
         # The head is empty of the outgoing filament (or was empty): from here the incoming one is the
         # only source that can reach it.
         self.__dict__.setdefault("_tip_shaped", {}).pop(d.head, None)   # new filament: nothing shaped yet
+        self._hub_note_start(d)          # RB-26: its start range, from its parked record, before it is cleared
         if self.loaded.mark_in_transit(d.head, d, ident) is False:
             return self._fail("persist", "could not record the change on disk before moving filament; "
                               "fix persistence (save_variables) and retry", op, d.head)
@@ -1695,6 +1715,9 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
         retries = []
         head_misses = 0
         self._feed_at = {}
+        # RB-26 hub stall check: at most once per selection (hub_check.py).
+        hub_checked = False
+        self._hub_check_begin(d)
         while True:
             attempt += 1
             result = self._load_attempt(tool, d, ident, old, load_temp, op, unit, adaptive_sources, attempt,
@@ -1703,8 +1726,15 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                 if retries:
                     self.last_note = (self.last_note + "; " if self.last_note else "") + \
                         "loaded on attempt %d of %d" % (attempt, self.config.load_attempts)
+                found = self._hub_found_text() if result.ok else ""
+                if found:
+                    # Only what was seen: a slot reached the head and was taken home (no claim of cause).
+                    self.last_note = found + ("; " + self.last_note if self.last_note else "")
+                    result = Outcome(result.ok, result.stage, self.last_note, result.op_id)
                 return result
             reason = str(result.reason)
+            # Read before the pull-back settles this attempt's feed records.
+            hub_stall = None if hub_checked else self._hub_stall(d, result)
             # Owner, 2026-11-29 (B1 into Head 4, a first load with no learned route: the filament was
             # in the head, the tube sat at an angle at the purge position, and every retry stayed
             # there): every failed feed attempt moves on round the alternate feed positions, as the
@@ -1732,6 +1762,54 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                                           "of": int(self.config.load_attempts), "retries": list(retries)}
                 self._progress("detail", "pull_back")
                 why = self._pull_back_for_retry(d, ident, load_temp, op, adaptive_sources, result.stage)
+                incoming = (self._incoming_behind_hub(d, hub_stall)
+                            if hub_stall is not None and not why and not self._closed(op)
+                            and not self._aborting(op) else None)
+                if incoming is not None:
+                    # RB-26: the stalled filament is back behind its hub; each other slot of the head is
+                    # probed, one at a time, before the next attempt (owner, 2026-11-29).
+                    hub_checked = True
+                    # Its pull-backs are pull-backs: a stop pressed during the check lets the slot being
+                    # moved come back first, then stops (owner, 2026-11-29), as `_clear_path_for` does.
+                    self._stop_window = op
+                    try:
+                        outcome, hub_why = self._hub_check(d, op, hub_stall, incoming, ident)
+                    finally:
+                        held = self._take_deferred_stop(op)
+                    self._feed_settled()
+                    if held is not None and outcome in ("done", "stopped", "replan"):
+                        # A held stop is obeyed first (RB-25 rule 4): never a re-plan over it. A slot found
+                        # at the head stays on the head's record; the next press unloads it first.
+                        self._rb25_replan = False
+                        home = self._feed_home(d, op)
+                        if home:
+                            held = "%s; %s" % (held, home)
+                        self._pause(tool, d, "stopped", held, stopped=True)
+                        return self._fail("stopped", held, op, d.head)
+                    if outcome == "replan":
+                        home = self._feed_home(d, op)
+                        if home:
+                            self._rb25_replan = False
+                            self._pause(tool, d, "feed", home)
+                            return self._fail("feed", home, op, d.head)
+                        return self._fail("replan", "another slot's filament was found at the head", op, d.head)
+                    if outcome == "failed":
+                        reason = "%s; %s" % (reason, hub_why)
+                        home = self._feed_home(d, op)
+                        if home:
+                            reason = "%s; %s" % (reason, home)
+                        self._pause(tool, d, result.pause or result.stage, reason)
+                        return self._fail(result.stage, reason, op, d.head)
+                    verdict = self.hub_check_status.get("verdict")
+                    if verdict:
+                        # Several slots stopped at about the same place short of the head: no more feeding
+                        # into the blocked tube (as RB-28 P3 on contact). A pause, never a cancel.
+                        reason = "%s; %s" % (verdict, reason)
+                        home = self._feed_home(d, op)
+                        if home:
+                            reason = "%s; %s" % (reason, home)
+                        self._pause(tool, d, "path", reason)
+                        return self._fail("path", reason, op, d.head)
                 if not why and not self._closed(op) and not self._aborting(op):
                     continue
                 # Refusal audit 2026-11-28: a pull-back that did not complete used to end every
@@ -1750,9 +1828,19 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                 reason = "%s; the pull-back before retrying did not complete: %s" % (reason, why or "aborted")
             elif retries:
                 reason = "%s (attempt %d of %d)" % (reason, attempt, self.config.load_attempts)
+            current = self.loaded.get(d.head)
+            if (retries and current.destination == d and current.moving and not self._closed(op)
+                    and not self._aborting(op)):
+                # rb26-review: this record now stands for a load that used its attempts, not an interrupted
+                # change, so the next press words it as that.
+                self.loaded.mark_in_transit(d.head, d, ident, cause="failed_load")
+            seen = self._hub_failure_text(d)
+            if seen:
+                reason = "%s; %s" % (seen, reason)
             home = self._feed_home(d, op)
             if home:
                 reason = "%s; %s" % (reason, home)
+            self._settle_failed_load(d, op)    # UX-11: pulled back, sensor clear -> the head is empty
             if result.pause or retries:
                 self._pause(tool, d, result.pause or result.stage, reason)
             return self._fail(result.stage, reason, op, d.head)
@@ -1904,8 +1992,17 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                 return ""                # nothing on record for this attempt: nothing to bring back
             forward = self._fed_mm() + (out - self._fed_mm() + self._own_reverse_mm(d) if stage != "feed" else 0.0)
             # What is left after the attempt's own pull-back is the share that pull-back leaves on
-            # purpose (see PULL_BACK_FRACTION): only a real remainder is worth another move.
-            if out < max(MIN_PULL_BACK_MM, 2 * (1 - PULL_BACK_FRACTION) * self._fed_mm()):
+            # purpose (see PULL_BACK_FRACTION): only a real remainder is worth another move. On an RB-25
+            # route that share is what `_rest_command_mm` left uncommanded, by the reverse reading: taking
+            # it as a remainder pulled the slot back past rest once per retry wherever the ACE under-reads
+            # reverse travel (RB-26: a third attempt found its slot out of the unit).
+            fed = self._fed_mm()
+            # The feed's own pull-back was commanded on its net forward (where the tip got), not on the sum
+            # of its moves, which counts a re-push's second run over the same stretch twice.
+            net = tip_walk(self._feed_rows(d))[0] or fed
+            intended = (net - self._rest_command_mm(net) + PULL_BACK_TOLERANCE_MM if self._rb25(d)
+                        else 2 * (1 - PULL_BACK_FRACTION) * fed)
+            if out < max(MIN_PULL_BACK_MM, intended):
                 self._rb27_after_pull_back(d, forward, forward - out)
                 return ""
             _serial, why = self._load_pull_back(d, op + ":retry_return", 0, out, self._adaptive_freeze(d))
@@ -1942,6 +2039,8 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             recipe.update(path_clear_mm=max(1, mm), clearance_known=True, stepped=True)
         recipe["clearance_known"] = recipe["path_clear_mm"] > 0
         temp = float(ident.nozzle_temp) if ident and ident.nozzle_temp else load_temp
+        if temp:
+            self._progress("step", ("heat", None))     # the wait says so, not "Pulling back" (UX-11)
         if temp and not self.motion_executor.heater_ready(
                 d.head, temp, op + ":retry_heat", self.config.heat_timeout_s, self.config.ready_band_c).ok:
             return "head %s did not reach %.0f for the pull-back" % (d.head, temp)
@@ -1957,7 +2056,17 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
         if not why:
             arrival = getattr(self, "_rb27_arrival", None)
             attempt = getattr(self, "_rb25_attempt", None)
-            if arrival is not None and attempt is not None and arrival[0] == d and attempt[0] == d:
+            _hub, head_mm = self._distances(d) if self._rb25(d) else (None, None)
+            if head_mm is not None:
+                # rb26-review F1: the tip was AT the head's sensor, a known distance from rest: the next
+                # start is anchored there, not at start + travel (which carried an approximate start's
+                # width, and the capture-miss's extra travel, into every later attempt).
+                caps_mm = float(self.printer.capabilities().heads[d.head].capture_mm or 0) \
+                    if stage != "feed" else 0.0
+                before = float(recipe.get("reverse_before_mm", 0.0) or 0.0)
+                self._rb27_after_pull_back(d, 0.0, float(recipe.get("clearance_observed_mm", 0.0) or 0.0),
+                                           anchor=float(head_mm) + caps_mm - before)
+            elif arrival is not None and attempt is not None and arrival[0] == d and attempt[0] == d:
                 # RB-27: from the sensor (forward exact), less the capture and tip shaping (the extruder,
                 # counted as commanded), less the measured clearance withdrawal (a reverse reading).
                 caps_mm = float(self.printer.capabilities().heads[d.head].capture_mm or 0) \
@@ -1988,6 +2097,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             r = self.printer.set_temp(d.head, load_temp, op + ":heat")
             if not r.ok:
                 return _LoadFailure("heat", "set_temp rejected: %s" % r.reason)
+        self._ux11_pulled_home = None          # only this attempt's own pull-back counts
         self._progress("attempt", (attempt, int(self.config.load_attempts)))
         self._progress("phase", "feed")
         self._start_load_record(d, attempt)
@@ -2008,6 +2118,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                     return _LoadFailure("park", "the head could not be moved to feed position %d%s"
                                         % (alt, ": %s" % there.reason if there.reason else ""), pause="park")
                 self._feed_at[d.head] = alt
+                self._progress("step", ("feed", None))      # moved: the feed itself again (UX-11)
             failed = self._arrive_and_capture(unit, d, old, caps, load_temp, op, adaptive_sources)
             # A feed that never reached the head is pulled back by the unit alone, so the head stays
             # where it is for the next attempt. Anything else (captured, or filament in the head)
@@ -2057,7 +2168,11 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                 if measures_travel(unit):
                     self.adaptive_status["attempts"].append(
                         {"source": str(d), "probe": {"travel_mm": float(result.travel_mm or 0.0),
-                                                     "arrived": bool(result.ok)}})
+                                                     "arrived": bool(result.ok),
+                                                     # met resistance (RB-26 reads it): no progress
+                                                     "contact": bool(not result.ok and (
+                                                         getattr(result, "contact", False)
+                                                         or FC.NO_PROGRESS in (result.classes or ())))}})
                 if not result.ok:
                     travel = float(result.travel_mm or 0.0)
                     if measures_travel(unit) and shortfall(result.classes) and travel >= MIN_PULL_BACK_MM:
@@ -2284,8 +2399,27 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
         why = self._reseat_for_unload(old, load, temp, op)
         if not why:
             return ""
-        return UnloadFailure({FC.INSPECT}, "filament from %s:%d was left in the tube by an interrupted change "
-                             "and could not be brought back to head %s: %s" % (old.unit, old.slot, head, why))
+        logging.info("openace: bringing %s back to head %s's sensor failed: %s", old, head, why)
+        # What was seen, in plain words (labels only; the raw reason goes to the log). rb26-review.
+        far = tip_walk(self._feed_rows(old))[0]
+        met = self._feed_met_resistance(old)
+        if far is not None and far >= 1:
+            seen = "it %s about %d mm on" % ("met resistance" if met else "stopped", round(far))
+        else:
+            seen = "it did not move toward the head"
+        resume = "press Resume" if self._in_print() else "try again"
+        cause = getattr(self, "_in_transit_cause", None)
+        self._in_transit_cause = None
+        if cause is not None and cause[0] == head and cause[1] == "failed_load":
+            return UnloadFailure({FC.INSPECT}, (
+                "%s did not reach head %s on the last load and still cannot be brought to head %s's sensor "
+                "(%s). Nothing else on head %s moves until %s's tube is clear. Check %s's spool and tube, "
+                "then %s" % (self._label(old), head, head, seen, head, self._label(old), self._label(old),
+                             resume)))
+        return UnloadFailure({FC.INSPECT}, (
+            "filament from %s was left in the tube by an interrupted change and could not be brought back to "
+            "head %s (%s). Check %s's spool and tube, then %s"
+            % (self._label(old), head, seen, self._label(old), resume)))
 
     def _reseat_for_unload(self, old, load, temp, op):
         """A stuck unload (operator, 2026-09-20): only confirm the filament trips the head sensor again
@@ -2520,6 +2654,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
                     withdrawn = float(back.get("withdrawn_mm", 0.0) or 0.0)
                     forward = max(0.0, forward - withdrawn)
                     if withdrawn > 0:
+                        self._progress("step", ("feed", None))   # backed off: feeding again (UX-11)
                         continue                 # it came back a little: push again from there
                 # Operator (2026-09-20): a stuck load pulls back to where it started and tries again,
                 # up to load_retries, before openACE pauses.
@@ -2561,6 +2696,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
             # Back to within the counters' own resolution: that IS all the way back. Live 2026-11-27,
             # three times in one day: "could not be pulled all the way back (1517 of 1519 mm)" ended a
             # load over 2 mm the ACE cannot even measure (quantized counters, ~5 % under-read).
+            self._note_pulled_home(d)          # UX-11: evidence for the head's record if the load fails
             return serial, ""
         if back.get("reason") or remaining > 0:
             return serial, TypedFailure(
@@ -2713,12 +2849,24 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, AdaptiveFlowMixin, Adapti
         the adapter calls the printer's own homing). A homing failure is the park's failure."""
         home = getattr(self.printer, "home_axes", None)
         if home is not None:
+            if self._unhomed(("x", "y")):
+                self._progress("step", ("homing", None))
             homed = self._action("home", head, op, lambda s: home(head, ("x", "y"), s),
                                  sub=(sub or op + ":park") + ":home",
                                  timeout_s=self.config.action_timeout_s + self.config.heat_timeout_s)
             if not homed.ok:
                 return homed
+        self._progress("step", ("park", None))
         return self._action("park", head, op, lambda s: self.printer.park(head, s), sub=sub)
+
+    def _unhomed(self, axes) -> bool:
+        """Whether the printer target says the park will home first (UX-11: the screen says "Homing"
+        only when it does). False when the target cannot tell."""
+        ask = getattr(self.printer, "unhomed_axes", None)
+        try:
+            return bool(ask(axes)) if ask is not None else False
+        except Exception:
+            return False
 
     def _motion(self, unit: FilamentUnit, slot: int, sub: str, issue: Callable[[str], object], timeout_s: float,
                 wait_purpose: str = WaitPurpose.NORMAL):

@@ -129,6 +129,26 @@ MACRO_HOME = "_OPENACE_ZRU_HOME"              # one axis through the printer's o
 OPENACE_MACROS = (MACRO_PARK, MACRO_EXTRUDE, MACRO_PURGE, MACRO_RETRACT, MACRO_HOME)
 # 1.75 mm filament: mm^3 per mm of filament (the slicer's purge volumes are mm^3, the extruder moves mm).
 MM3_PER_MM = 2.405
+# PURGE-01 (docs/design/2026-12-02-purge-position.md): the screen firmware keeps the purge spot in
+# `save_variables.purge_position = [x, y]` (G-code frame). openACE reads it before every move to that
+# spot and falls back to the vendor spot below, which is also what config/openace-zr_ultra.cfg declares.
+PURGE_POSITION_VARIABLE = "purge_position"
+DEFAULT_PURGE_POSITION = (-13.0, 80.0)
+# The lateral-safe lane of the park (machine Y): the screen firmware's own `dock_lane_y` setting, read
+# together with purge_position. Default as the screen firmware's and _OPENACE_ZRU_PARK's lane_y.
+DOCK_LANE_VARIABLE = "dock_lane_y"
+DEFAULT_DOCK_LANE_Y = 260.0
+DESCRIBE_MAX_CHARS = 60
+
+
+def _describe(value):
+    """A short, never-raising rendering of a saved value for a log line or status text (`repr` of a
+    huge int raises on Python 3.11+, and a long list would flood the screen)."""
+    try:
+        text = repr(value)
+    except Exception:
+        text = "<unprintable %s>" % type(value).__name__
+    return text if len(text) <= DESCRIBE_MAX_CHARS else text[:DESCRIBE_MAX_CHARS - 3] + "..."
 
 
 class ZrUltraPrinter(KlipperPrinterBase):
@@ -158,6 +178,163 @@ class ZrUltraPrinter(KlipperPrinterBase):
         self.mount_hall = mount_hall or ""
         self.mount_hall_band = (float(mount_hall_band[0]), float(mount_hall_band[1]))
         self.dock_sensors = dict(dock_sensors or {})
+        self._purge_status = {}           # the last resolutions, published by target_status()
+        self._lane_status = {}
+        self._setting_logged = {}         # setting -> last problem logged, so each is logged once
+
+    # ------------------------------------------------------------------ purge position (PURGE-01)
+    def park(self, head, op_id):
+        self._apply_purge_position()
+        return KlipperPrinterBase.park(self, head, op_id)
+
+    # feed_position() is deliberately NOT refreshed: the alternate-position loop starts from, and
+    # returns to, where the last park actually went, with the lane that park used. Re-reading
+    # mid-operation would make the first leg a straight move from the old spot to a new one, across
+    # the bed at print height.
+
+    def target_status(self):
+        status = {}
+        if self._purge_status:
+            status["purge_position"] = dict(self._purge_status)
+        if self._lane_status:
+            status["dock_lane_y"] = dict(self._lane_status)
+        return status
+
+    def _apply_purge_position(self):
+        """Copy the purge position and the dock lane into openACE's own park macro's `park_x`/`park_y`
+        and `lane_y`: the contract the macro's moves, `_OPENACE_ZRU_FEED_POSITION` and `at_park` read.
+        Both are read together, at use time, from save_variables (set from the screen). An operator's
+        own `park_macro:` owns its target and is left alone. Never raises: a bad setting is not a
+        reason to stop a print."""
+        if self.macros.get("park") != MACRO_PARK:
+            return
+        macro = self.printer.lookup_object("gcode_macro %s" % MACRO_PARK, None)
+        if macro is None or not isinstance(getattr(macro, "variables", None), dict):
+            return    # preflight / _qualified name the missing macro
+        variables, read_problem = self._saved_variables()
+        try:
+            (x, y), source, problem = self._resolve_purge_position(variables, read_problem)
+        except Exception as exc:     # belt and braces: resolution itself must never fail a park
+            (x, y), source, problem = DEFAULT_PURGE_POSITION, "default", "purge_position check failed: %s" % exc
+        try:
+            lane, lane_source, lane_problem = self._resolve_dock_lane(variables, read_problem)
+        except Exception as exc:
+            lane, lane_source, lane_problem = DEFAULT_DOCK_LANE_Y, "default", "dock_lane_y check failed: %s" % exc
+        self._log_once("purge", problem, "using the default X%g Y%g" % (x, y))
+        self._log_once("lane", lane_problem, "using the default Y%g" % lane)
+        self._purge_status = {"x": float(x), "y": float(y), "source": source, "problem": problem}
+        self._lane_status = {"y": float(lane), "source": lane_source, "problem": lane_problem}
+        # What Klipper's own SET_GCODE_VARIABLE does: replace the dict, never mutate it in place.
+        updated = dict(macro.variables)
+        updated["park_x"], updated["park_y"] = float(x), float(y)
+        updated["lane_y"] = float(lane)
+        macro.variables = updated
+
+    def _log_once(self, key, problem, action):
+        """One warning per distinct problem per setting, not one per park."""
+        if problem and problem != self._setting_logged.get(key):
+            logging.warning("openace: %s; %s", problem, action)
+        self._setting_logged[key] = problem or None
+
+    def _saved_variables(self):
+        """`(variables, problem)`: save_variables' current dict, `{}` when there is none."""
+        saved = self.printer.lookup_object("save_variables", None)
+        if saved is None:
+            return {}, ""
+        try:
+            variables = (saved.get_status(self.reactor.monotonic()) or {}).get("variables") or {}
+        except Exception as exc:
+            return {}, "could not be read: %s" % exc
+        return (variables, "") if isinstance(variables, dict) else ({}, "could not be read: not a dict")
+
+    @staticmethod
+    def _finite_number(item):
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None, "is not a number"
+        try:
+            value = float(item)
+        except (OverflowError, ValueError):     # an int too large for a float
+            return None, "is not finite"
+        if not math.isfinite(value):
+            return None, "is not finite"
+        return value, ""
+
+    def _resolve_purge_position(self, variables, read_problem=""):
+        """`((x, y), source, problem)`. `source` is "saved" or "default"; `problem` is "" unless a saved
+        value was rejected or save_variables could not be read."""
+        default = DEFAULT_PURGE_POSITION
+        if read_problem:
+            return default, "default", "purge_position %s" % read_problem
+        if PURGE_POSITION_VARIABLE not in variables:
+            return default, "default", ""
+        value = variables[PURGE_POSITION_VARIABLE]
+        prefix = "purge_position %s" % _describe(value)
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            return default, "default", "%s is not a list of two numbers [x, y]" % prefix
+        point = []
+        for axis, item in zip("XY", value):
+            number, why = self._finite_number(item)
+            if why == "is not a number":
+                return default, "default", "%s: %s %s is not a number" % (prefix, axis, _describe(item))
+            if why:
+                return default, "default", "%s: %s is not finite" % (prefix, axis)
+            point.append(number)
+        for index, axis in enumerate("XY"):
+            limits = self._travel_limits(index)
+            if limits is None:
+                continue
+            low, high = limits
+            if not low <= point[index] <= high:
+                return default, "default", ("%s: %s %g is outside the travel limits %g..%g"
+                                            % (prefix, axis, point[index], low, high))
+        return (point[0], point[1]), "saved", ""
+
+    def _resolve_dock_lane(self, variables, read_problem=""):
+        """`(y, source, problem)` for save_variables `dock_lane_y`: a finite number inside the Y travel
+        limits. It is a MACHINE coordinate (the park macro converts it), so the limits are not shifted
+        by the tool offset."""
+        default = DEFAULT_DOCK_LANE_Y
+        if read_problem:
+            return default, "default", "dock_lane_y %s" % read_problem
+        if DOCK_LANE_VARIABLE not in variables:
+            return default, "default", ""
+        value = variables[DOCK_LANE_VARIABLE]
+        prefix = "dock_lane_y %s" % _describe(value)
+        number, why = self._finite_number(value)
+        if why:
+            return default, "default", "%s %s" % (prefix, why)
+        limits = self._travel_limits(1, machine=True)
+        if limits is not None and not limits[0] <= number <= limits[1]:
+            return default, "default", ("%s is outside the Y travel limits %g..%g"
+                                        % (prefix, limits[0], limits[1]))
+        return number, "saved", ""
+
+    def _travel_limits(self, index, machine=False):
+        """The G-code-frame range of axis `index` (0 = X, 1 = Y) for the mounted tool: the toolhead's
+        machine limits (from [stepper_x]/[stepper_y]) shifted by the current G-code offset, the same
+        conversion `_OPENACE_ZRU_FEED_POSITION` makes (`machine=True`: unshifted). None when the
+        limits cannot be read."""
+        toolhead = self.printer.lookup_object("toolhead", None)
+        try:
+            status = toolhead.get_status(self.reactor.monotonic()) or {}
+            low = float(status["axis_minimum"][index])
+            high = float(status["axis_maximum"][index])
+        except Exception:
+            return None
+        if not (math.isfinite(low) and math.isfinite(high)) or low > high:
+            return None
+        if machine:
+            return low, high
+        offset = 0.0
+        gcode_move = self.printer.lookup_object("gcode_move", None)
+        try:
+            move = gcode_move.get_status(self.reactor.monotonic()) or {}
+            offset = float(move["position"][index]) - float(move["gcode_position"][index])
+        except Exception:
+            offset = 0.0
+        if not math.isfinite(offset):
+            offset = 0.0
+        return low - offset, high - offset
 
     # ------------------------------------------------------------------ target hooks
     def _sensor_edge_feedback(self, head, present):

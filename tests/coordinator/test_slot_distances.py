@@ -112,9 +112,15 @@ def tube_rig(rig, head_at=None, hub_at=None, store=None, under_read=UNDER_READ, 
         """The unit's view of the head sensor: a retract of one slot clears it only when no slot's
         filament is still at the sensor."""
         def set_sensor(self, head, present):
-            if not present and any(tube.pos[s] >= tube.head_at[s] - 0.5 for s in tube.pos):
+            if present:
+                p.set_sensor(head, present)
                 return
-            p.set_sensor(head, present)
+            # The unit reports a retract's end before its travel is applied to the model's positions:
+            # judge "pulled back past the sensor" once it is.
+            def clear():
+                if not any(tube.pos[s] >= tube.head_at[s] - 0.5 for s in tube.pos):
+                    p.set_sensor(head, False)
+            rig["clock"].schedule(rig["clock"].now(), clear)
     u._printer = Sensors()
     shape = p.save_tip_state
 
@@ -565,7 +571,7 @@ def test_slot_distances_persist_and_validate(rig):
     fp = "f" * 64
     candidate = store.slot_distance_candidate(A, fp, hub_mm=1200, head_mm=1650)
     doc = to_document(candidate)
-    assert doc["features"] == 9          # 7: RB-28 strands, 8: dryer_derated, 9: drying
+    assert doc["features"] == 10         # 7: RB-28 strands, 8: dryer_derated, 9: drying, 10: RB-26
     assert doc["slot_distances"]["h0<-ace0:0"] == {"head": "h0", "unit": "ace0", "slot": 0, "hub_mm": 1200,
                                                    "head_mm": 1650, "fingerprint": fp}
     store.apply_slot_distances(candidate)
@@ -1550,6 +1556,8 @@ def test_a_retry_from_a_measured_pull_back_learns_the_safe_side(rig):
     narrow enough to be safe for every use of it, else not at all."""
     c, u, p, tube, store = tube_rig(rig, under_read=1.0)
     c.config.load_attempts = 2
+    # A's hub is known, so a snag 200 mm out is in its own tube: no RB-26 hub check moves B here.
+    seed(c, store, A, hub=1200)
     original = tube.limit
     snag = {"on": True}
 

@@ -21,7 +21,8 @@
     "labels",
     "adopt_unit",
     "slot_position",
-    "tip_profiles"
+    "tip_profiles",
+    "step_message"
   ],
   "heads": [
     {

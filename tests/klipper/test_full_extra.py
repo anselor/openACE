@@ -109,6 +109,11 @@ class Rig:
 
     #: What a fully qualified install has recorded. A test that needs an UNqualified sensor -- the
     #: state the ZR-Ultra was actually in on the machine -- passes its own `verified` instead.
+    #: RB-14: a test module that exercises the start-macro REPLAY path (the U1, a target whose
+    #: policy is replay, or the ZR-U before the hold) sets this to {} through `replay_start_policy`.
+    #: None keeps the target's own policy (the ZR-U holds inside START_PRINT).
+    START_HOLD_POLICY = None
+
     VERIFIED = ("change_tool, park, unload_prep, purge, wipe, purge_units, toolhead_sensor:h0, "
                 "toolhead_sensor:h1, heat_while_docked, capture:h0:5, capture:h1:5, "
                 "assist_buffer:ace0:0, assist_buffer:ace0:1, assist_buffer:ace0:2, assist_buffer:ace0:3")
@@ -153,6 +158,8 @@ class Rig:
         # probe. Production defaults to the ACE's auto-advance (adaptive_probe_mode: assist).
         if getattr(self.obj, "coordinator", None) is not None:
             self.obj.coordinator.config.adaptive_probe_mode = "feed"
+        if self.START_HOLD_POLICY is not None:
+            self.obj.adapter.START_MACRO_FAULT_POLICY = dict(self.START_HOLD_POLICY)
 
     def _patch_runtime(self, generation):
         """Point the units at the pty. Restored by `close()`, so one test cannot leak into the next."""
@@ -1290,3 +1297,11 @@ def test_accept_waits_for_the_previous_session_to_end_before_reopening(rig):
     assert order[-1] == "open" and order.count("still running") == 5, order
     assert r.wait(lambda: unit.status in ("ready", "failed", "replaced"))
     assert unit.status == "ready", unit.error
+
+
+
+@pytest.fixture
+def replay_start_policy(monkeypatch):
+    """RB-14: run this test with the start macro REPLAYED on a fault (today's path before the hold;
+    still the path for targets without a hold policy). The hold itself is tested in test_start_hold.py."""
+    monkeypatch.setattr(Rig, "START_HOLD_POLICY", {})

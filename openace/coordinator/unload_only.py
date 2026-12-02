@@ -104,6 +104,7 @@ class UnloadOnlyMixin:
                 return self._fail("heat", "set_temp rejected: %s" % r.reason, op, head)
             snap = self.printer.snapshot()
             if snap.active_head != head:
+                self._progress("step", ("pick_up", None))
                 if not self.motion_executor.printer_event(
                         EventKind.HEAD_SELECTED, op + ":select", self.config.select_timeout_s,
                         lambda sub: self.printer.select_head(head, sub),
@@ -111,6 +112,7 @@ class UnloadOnlyMixin:
                         operation_id=op).ok:
                     return self._fail("select_head", "head %s selection failed" % head, op, head)
             elif not snap.mounted.get(head, False):
+                self._progress("step", ("pick_up", None))
                 if not self.motion_executor.printer_event(
                         EventKind.HEAD_SELECTED, op + ":mount", self.config.select_timeout_s,
                         lambda sub: self.printer.select_head(head, sub),
@@ -255,6 +257,7 @@ class UnloadOnlyMixin:
         try:
             snap = self.printer.snapshot()
             if snap.active_head != head or not snap.mounted.get(head, False):
+                self._progress("step", ("pick_up", None))
                 if not self.motion_executor.printer_event(
                         EventKind.HEAD_SELECTED, op + ":select", self.config.select_timeout_s,
                         lambda sub: self.printer.select_head(head, sub),
@@ -308,6 +311,7 @@ class UnloadOnlyMixin:
         try:
             snap = self.printer.snapshot()
             if snap.active_head != head or not snap.mounted.get(head, False):
+                self._progress("step", ("pick_up", None))
                 if not self.motion_executor.printer_event(
                         EventKind.HEAD_SELECTED, op + ":select", self.config.select_timeout_s,
                         lambda sub: self.printer.select_head(head, sub),

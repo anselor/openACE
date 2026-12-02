@@ -449,6 +449,21 @@ class OperationManager:
         return (record is not None and record.state == OP_HELD
                 and not record.unresolved_units and record.motion_hold is None)
 
+    def lease_owner(self, op_id: str) -> str:
+        record = self.records.get(op_id)
+        return record.lease_owner_id if record is not None and record.lease_owner_id else op_id
+
+    def release_lease(self, op_id: str, keys: Iterable[str]) -> None:
+        """Give back `keys` an operation took with `ensure_lease` for one step (RB-26: a hub check's moves
+        of another unit's slot), so a later link loss on that unit does not touch the operation."""
+        self.reservations.release_keys(tuple(keys), self.lease_owner(op_id))
+
+    def untrack_slot(self, op_id: str, unit_id: str, slot: int) -> None:
+        """A slot the operation moved for one step, its moves confirmed stopped, is no longer its concern."""
+        record = self.records.get(op_id)
+        if record is not None and (unit_id, slot) in record.slots:
+            record.slots.remove((unit_id, slot))
+
     def ensure_lease(self, op_id: str, keys: Iterable[str]) -> bool:
         """Ensure an existing operation owns ``keys`` without exposing Reservations."""
         record = self.records.ensure(op_id)

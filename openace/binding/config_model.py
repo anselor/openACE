@@ -62,6 +62,7 @@ class OpenACEConfig:
     retract_mm: int = D.RETRACT_MM              # the normal full rollback of a departing filament
     hub_margin_mm: int = D.HUB_MARGIN_MM        # RB-25: back-off from a hub stall / stop short of the hub
     hub_backoff_step_mm: int = D.HUB_BACKOFF_STEP_MM  # RB-25: occupant step when the incoming one is still blocked
+    shared_stall_band_mm: int = D.SHARED_STALL_BAND_MM  # RB-26: two slots' stalls this close: the shared tube
     withdraw_step_mm: int = D.WITHDRAW_STEP_MM  # RB-25: longest single reverse command of a measured withdrawal
     rest_withdraw_fraction: float = D.REST_WITHDRAW_FRACTION  # RB-25: share of a to-rest withdrawal commanded
     runout_purge_mm: int = 100                  # extruded at the purge position after a spool runs out, to clear the tail
@@ -257,6 +258,8 @@ def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: 
         hub_margin_mm=_whole_mm("openace", "hub_margin_mm", main.get("hub_margin_mm", D.HUB_MARGIN_MM), 20, 300),
         hub_backoff_step_mm=_whole_mm("openace", "hub_backoff_step_mm",
                                       main.get("hub_backoff_step_mm", D.HUB_BACKOFF_STEP_MM), 5, 100),
+        shared_stall_band_mm=_whole_mm("openace", "shared_stall_band_mm",
+                                       main.get("shared_stall_band_mm", D.SHARED_STALL_BAND_MM), 1, 300),
         withdraw_step_mm=_whole_mm("openace", "withdraw_step_mm",
                                    main.get("withdraw_step_mm", D.WITHDRAW_STEP_MM), 50, 300),
         rest_withdraw_fraction=_fraction("openace", "rest_withdraw_fraction",

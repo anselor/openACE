@@ -498,6 +498,7 @@ class AutoUnloadMixin:
             else:
                 # TIP-01: openACE's own tip shaping. `_unload_in_progress` and the operation's
                 # printer:motion lease are held across the whole run (heating through restore).
+                self._progress("step", ("tip_shape", None))
                 try:
                     why = self.run_tip_shape(recipe, op)
                 finally:
@@ -517,6 +518,7 @@ class AutoUnloadMixin:
                 # shape it a second time. In memory only: after a restart the tip is shaped again.
                 self.__dict__.setdefault("_tip_shaped", {})[old.head] = (old, target)
             self.unload_status.update(state="reverse", reverse_limit_mm=bound, target=target)
+            self._progress("step", ("pull_back", "%s:%d" % (old.unit, old.slot)))
             if edge.result == "event" and self._presence(old.head, caps) is not False:
                 return UnloadFailure({C.INSPECT}, "inlet changed back after its clear edge; assess the path manually "
                                      "(head sensor reading unstable on %s: clear edge, then %s; possible causes: "
@@ -671,6 +673,7 @@ class AutoUnloadMixin:
         phase retries here, from where the filament is; nothing is fed back to the head)."""
         old = recipe["source"]
         self.unload_status["state"] = "clearance"
+        self._progress("step", ("pull_back", "%s:%d" % (old.unit, old.slot)))
         clearance_timeout = (self.config.adaptive_timeout_s if recipe.get("adaptive")
                              else self.config.retract_timeout_s)
         deadline = self.clock.now() + clearance_timeout

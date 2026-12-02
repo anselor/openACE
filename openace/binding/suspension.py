@@ -76,6 +76,17 @@ class NativeSuspension:
         host = self.host
         if not host.job_active or host.printer.is_shutdown():
             return False
+        if getattr(host, "_hold", None) is not None:
+            # RB-14: a start-up hold owns the pause flags. Clearing `is_paused` as stale here would
+            # undo the hold's pause; the fault itself stays latched and the retry's first checkpoint
+            # consumes it. The hold clears the whole suspension unit before every retry (R2-3).
+            logging.info("openace: native suspension not requested during the start-up hold: %s", reason)
+            hold = host._hold
+            if getattr(hold, "state", None) == "retrying":
+                # A fault reported while the retry moved (review 14): the hold holds again after
+                # the attempt returns, even if the attempt itself succeeded.
+                hold.retry_faults.append(str(reason))
+            return True
         if self.ticket is not None and self._current(self.ticket):
             if self._handshake():
                 return True

@@ -104,7 +104,7 @@ def test_state_document_carries_tip_profiles(book):
     store = StateStore(topology, 4)
     candidate = store.tip_profiles_candidate(book.to_state())
     doc = to_document(candidate)
-    assert doc["features"] == FEATURE_LEVEL == 9          # 7: RB-28 strands, 8: dryer_derated, 9: drying
+    assert doc["features"] == FEATURE_LEVEL == 10         # 7: RB-28 strands, 8: dryer_derated, 9: drying, 10: RB-26
     assert doc["tip_profiles"]["slots"] == {"ace0:0": "mine"}
     store.apply_tip_profiles(candidate)
     restarted = StateStore(topology, 4)

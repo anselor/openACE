@@ -5,7 +5,7 @@ executed explicitly because FakeGCodeMacro does not render vendor Jinja.
 """
 import pytest
 
-from tests.klipper.test_full_extra import rig  # noqa: F401
+from tests.klipper.test_full_extra import rig, replay_start_policy  # noqa: F401
 from tests.klipper.test_start_boundary import vendor_printer, START_LINE
 from tests.klipper.fake_klippy import FakeGCodeMacro
 
@@ -396,3 +396,8 @@ def test_native_safety_from_inner_assist_stop_is_not_swallowed(rig, tmp_path, mo
     assert c.buffer_status()['h0']['state'] == 'uncertain'
     assert c.stop_pending['ace0'] and 'vendor_resume' not in events
     assert not r.obj.resume_transaction.running
+
+
+@pytest.fixture(autouse=True)
+def _replay_policy(replay_start_policy):
+    """RB-14: these tests cover the start-macro replay path; the hold is in test_start_hold.py."""

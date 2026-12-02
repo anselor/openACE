@@ -28,7 +28,7 @@ if getattr(core, "__file__", "").replace("\\", "/").endswith("extras/openace.py"
 from openace.binding.commands import CORRUPT_STATE, NO_PERSISTENCE, Editor, EditError, resolve_lane_key  # noqa: E402
 from openace.binding.unit_settings import UnitSettingsEditor
 from openace.binding.ui_status import UiPublication, build_ui, same_filament_source, source_key, user_text
-from openace.binding.progress_status import ID_PATTERN, Progress
+from openace.binding.progress_status import ID_PATTERN, PHASE_STEPS, Progress, step_words
 from openace.binding.config_model import ConfigError, build_topology, parse_config, parse_paths, parse_unload_modes   # noqa: E402
 from openace.binding.target import FILAMENT_ROLES, resolve_target                    # noqa: E402
 from openace.binding.refusal import RAISE, UNWIND, UNWIND_UNPROTECTED, decide                  # noqa: E402
@@ -72,9 +72,9 @@ MAIN_KEYS = ("printer_adapter", "max_virtual_tools", "own_tool_commands", "stock
              "adaptive_timeout_s", "adaptive_probe_s", "adaptive_attempts", "adaptive_corrections",
              "adaptive_backoff_mm", "adaptive_clearance_mm", "adaptive_travel_mm",
              "load_attempts", "load_verify_fraction", "unload_attempts",
-             "hub_spring_mm", "preclear_mm", "retract_mm", "hub_margin_mm", "hub_backoff_step_mm",
+             "hub_spring_mm", "preclear_mm", "retract_mm", "hub_margin_mm", "hub_backoff_step_mm", "shared_stall_band_mm",
              "withdraw_step_mm", "rest_withdraw_fraction", "runout_purge_mm", "assisted_reverse_step_mm", "fast_load_speed",
-             "fast_load_fraction", "feed_to_sensor_mm")
+             "fast_load_fraction", "feed_to_sensor_mm", "hold_resume_commands")
 # Options that no longer do anything but are still accepted: an old config that sets one starts.
 UNBOUND_RETRY_S = 10.0   # how often a unit that was absent at start is looked for
 # How often the attached USB devices are listed for units nobody has added yet (a few sysfs reads).
@@ -220,6 +220,8 @@ class _MacroFacade:
 
 # Marks a value `_json_safe` removed from printer status.
 _DROPPED = object()
+# Exactly these types (not subclasses) are JSON leaves `_json_safe` returns as they are.
+_JSON_LEAF_TYPES = frozenset((str, bool, int, float, type(None)))
 
 
 class OpenACE:
@@ -459,6 +461,13 @@ class OpenACE:
                                      {"__doc__": "An obsolete vendor PAUSE dispatch must unwind"})
         self.FilamentActionInterrupted = type("FilamentActionInterrupted", (self.printer.command_error,),
                                              {"__doc__": "An owned filament refusal inside a target action"})
+        # RB-14: a start-up hold that left because the print was stopped from outside (path C). A
+        # SelectionInterrupted so every boundary that unwinds today unwinds it too.
+        self.HoldStoodDown = type("HoldStoodDown", (self.SelectionInterrupted,),
+                                  {"__doc__": "A start-up hold stood down after an outside stop"})
+        self._hold = None                  # RB-14: the StartHold while a start-up swap is held in place
+        self._hold_lend = False            # a lent command is running: openACE's own from-file view is off
+        self._hold_unwinding = False       # a hold has released a stop and the start boundary has not returned
         self.heater_routing = "unavailable"
         self.heater_routing_reason = "not decided until klippy:ready"
         self.heater_primitive = None
@@ -1110,24 +1119,49 @@ class OpenACE:
             self.coordinator.config.source_settings = sources
 
     def _unit_settings_status(self):
+        cfgs = list(self._unit_cfgs)
+        origins = self.store.all_setting_origins("registration", [cfg.id for cfg in cfgs])
         return {cfg.id: {"effective": {key: value for key, value in vars(cfg).items() if key != "id"},
-                         "origins": {key: self.store.setting_origins("registration", cfg.id).get(key, "default")
+                         "origins": {key: origins[cfg.id].get(key, "default")
                                      for key in vars(cfg) if key != "id"}}
-                for cfg in self._unit_cfgs}
+                for cfg in cfgs}
 
     def _source_settings_status(self):
+        keys = ["%s:%d" % (uid, slot) for uid, unit in self.store.topology.units.items()
+                for slot in range(unit.slots)]
+        if not keys:
+            return {}       # as before REL-03: with no slots, no settings are merged or validated
+        # One merge and validation of every slot's settings, not one per slot (REL-03): values are
+        # scalars, so a shallow copy per slot is as detached as the per-key result it replaces.
+        sources = self.store.effective_source_settings()
+        all_origins = self.store.all_setting_origins("source", keys)
         result = {}
-        for uid, unit in self.store.topology.units.items():
-            for slot in range(unit.slots):
-                key = "%s:%d" % (uid, slot)
-                effective = self.store.effective_source_settings(key)
-                effective.setdefault("feeder_hold_mm", DEFAULT_FEEDER_HOLD_MM)
-                origins = self.store.setting_origins("source", key)
-                origins.setdefault("feeder_hold_mm", "default")
-                result[key] = {"effective": effective, "origins": origins,
-                               "geometry": "declared" if "feeder_to_inlet_mm" in effective else "unestablished"}
+        for key in keys:
+            effective = dict(sources.get(key, {}))
+            effective.setdefault("feeder_hold_mm", DEFAULT_FEEDER_HOLD_MM)
+            origins = all_origins[key]
+            origins.setdefault("feeder_hold_mm", "default")
+            result[key] = {"effective": effective, "origins": origins,
+                           "geometry": "declared" if "feeder_to_inlet_mm" in effective else "unestablished"}
         return result
 
+    def _settings_status_sections(self):
+        """(`unit_settings`, `source_settings`) for printer.openace, rebuilt only when an input changed.
+
+        Inputs: the store object (a reset replaces it), its config revision, the parsed unit configs
+        (`_refresh_effective_settings` replaces the list) and `StateStore.settings_inputs()` -- every
+        registration/source record, override and the topology, each replaced, never edited in place.
+        The key holds those objects, so a freed object's id can never be mistaken for a live one. The
+        cached sections are only ever handed to `_json_safe`, which copies every container."""
+        store = self.store
+        key = (store, store.config_revision, self._unit_cfgs) + store.settings_inputs()
+        cached = self.__dict__.get("_settings_status_cache")
+        if (cached is not None and len(cached[0]) == len(key)
+                and all(a is b or (type(a) is int and a == b) for a, b in zip(cached[0], key))):
+            return cached[1]
+        sections = (self._unit_settings_status(), self._source_settings_status())
+        self._settings_status_cache = (key, sections)
+        return sections
     def _unit_settings_busy(self, unit_id):
         if self.operation is not None:
             return "%s is in progress" % self.operation
@@ -1283,7 +1317,7 @@ class OpenACE:
         same listing OPENACE_UNIT_SCAN does, on a timer; published only when it changed."""
         try:
             if self._refresh_candidates()[2]:
-                self._publish()
+                self._publish(verify=False)
         except Exception:
             logging.exception("openace: scanning for newly attached units failed")
         return self.reactor.monotonic() + CANDIDATE_SCAN_S
@@ -1550,7 +1584,7 @@ class OpenACE:
         `unknown` is never written: it is what a disconnect, a shutdown or a cancel says about the
         SESSION, not about the head, and the disk keeps the last verified fact (loaded X / empty) for
         recovery to weigh against the sensor after the restart -- exactly as before this hook existed."""
-        self._publish()                  # lane_data `loaded` / `load_evidence` follow every record change
+        self._publish(verify=False)      # lane_data `loaded` / `load_evidence` follow every record change
         self._log_hand_loaded(head)
         if load.state == "unknown" and not interrupted:
             return None
@@ -1760,15 +1794,28 @@ class OpenACE:
                                  if self.coordinator is not None else None)
         status["path_clear_mm"] = dict(self.path_clear_mm)
         status["unload_modes"] = dict(self.unload_modes)
-        status["unit_settings"] = self._unit_settings_status()
-        status["source_settings"] = self._source_settings_status()
+        status["unit_settings"], status["source_settings"] = self._settings_status_sections()
         status["unit_discovery"] = list(getattr(self, "unit_candidates", ()))
         status["unload"] = getattr(self.coordinator, "unload_status", {})
         status["edge_feed"] = getattr(self.coordinator, "edge_feed_status", {})
+        status["hub_check"] = getattr(self.coordinator, "hub_check_status", {})
         status["assist"] = self.coordinator.buffer_status() if self.coordinator else {}
         status["alerts"] = self._alerts()
         status["tip_shaping"] = self._tip_status()
+        status["printer_target"] = self._printer_target_status()
         return self._json_safe(status)
+
+    def _printer_target_status(self):
+        """`printer_target`: the printer target's own facts (e.g. the ZR-Ultra purge position it last
+        used). Never raises: status is read mid-print."""
+        target_status = getattr(getattr(self, "printer_actions", None), "target_status", None)
+        if target_status is None:
+            return {}
+        try:
+            return dict(target_status() or {})
+        except Exception:
+            logging.exception("openace: printer target status failed")
+            return {}
 
     def _tip_status(self):
         """`tip_shaping` (TIP-01 section 4): no move lists (a screen reads them with
@@ -1803,12 +1850,30 @@ class OpenACE:
             self.progress.plan(value)
         elif event == "phase":
             self.progress.phase(value)
+            if value in PHASE_STEPS and not (value == "unload" and (self.progress.operation or {}).get("kind") != "unload"):
+                # (a swap's unload names the OUTGOING slot: the coordinator says it)
+                self._progress_step(PHASE_STEPS[value])
         elif event == "attempt":
             self.progress.attempt(*value)
         elif event == "detail":
             self.progress.detail(value)
+            # (a hub check probes the head's OTHER slots: until the first probe it names the head only)
+            self._progress_step(value, own_source=value != "hub_check")
         elif event == "phase_done":
             self.progress.phase_done(value)
+        elif event == "step":
+            key, source = value if isinstance(value, tuple) else (value, None)
+            self._progress_step(key, source)
+
+    def _progress_step(self, key, source=None, own_source=True):
+        """UX-11: the running row says what is happening now, in labels ("Feeding B1 to Head 4").
+        `source` names the slot that moves when it is not the operation's own."""
+        if not self.progress.running():
+            return
+        op = self.progress.operation
+        words = step_words(key, op.get("head"), source or (op.get("source") if own_source else None))
+        if words:
+            self.progress.step(key, self._say(words))
 
     def _operation_id(self, gcmd):
         """The caller's ID= (echoed in openace_progress), or None for openACE's own."""
@@ -2004,6 +2069,11 @@ class OpenACE:
                         job_tools=job_tools, editor_revision=self._editor_revision, spent=spent,
                         resuming=getattr(self.resume_transaction, "stage", None),
                         tip_slots=dict(self.tip_book.slots), tip_heads=dict(self.tip_book.heads))
+        # RB-14: the start-up hold, kept local here so ui_status.py stays untouched.
+        if isinstance(content.get("job"), dict):
+            content["job"]["hold"] = self._hold_status()
+        if isinstance(content.get("features"), list) and "start_hold" not in content["features"]:
+            content["features"].append("start_hold")
         content["retired_warnings"] = list(self._warnings_retired)
         content["unclaimed_candidates"] = sum(
             row["claimed_by"] is None and bool(row["usb_serial"] or row["usb_path"])
@@ -2090,13 +2160,21 @@ class OpenACE:
     def _json_safe(self, value, path="openace"):
         """The last boundary before Klipper's JSON encoder, where an unencodable value is a SHUTDOWN
         (live 2026-09-27: a Waiter in an owner record ended a print). Plain data is copied through;
-        anything else is dropped and its path logged once, so a defect is visible but never fatal."""
+        anything else is dropped and its path logged once, so a defect is visible but never fatal.
+
+        The path is carried as a chain of (parent, separator, part) links and only formatted into
+        text when something is dropped (REL-03: formatting ~500 paths per build that nobody read was
+        a third of the build). `_json_path_text` produces exactly the text the eager form did."""
+        return self._json_clean(value, path)
+
+    def _json_clean(self, value, path):
         if value is None or isinstance(value, (str, bool, int, float)):
             return value
         if isinstance(value, (list, tuple)):
             out = []
             for i, v in enumerate(value):
-                clean = self._json_safe(v, "%s[%d]" % (path, i))
+                # The exact built-in scalar types are returned unchanged by the call, so they skip it.
+                clean = v if type(v) in _JSON_LEAF_TYPES else self._json_clean(v, (path, "[", i))
                 if clean is not _DROPPED:
                     out.append(clean)
             return out
@@ -2104,14 +2182,24 @@ class OpenACE:
             out = {}
             for k, v in value.items():
                 if not isinstance(k, (str, int, float, bool)) and k is not None:
-                    self._note_dropped("%s.<%s key>" % (path, type(k).__name__))
+                    self._note_dropped("%s.<%s key>" % (self._json_path_text(path), type(k).__name__))
                     continue
-                clean = self._json_safe(v, "%s.%s" % (path, k))
+                clean = v if type(v) in _JSON_LEAF_TYPES else self._json_clean(v, (path, ".", k))
                 if clean is not _DROPPED:
                     out[k] = clean
             return out
-        self._note_dropped("%s (%s)" % (path, type(value).__name__))
+        self._note_dropped("%s (%s)" % (self._json_path_text(path), type(value).__name__))
         return _DROPPED
+
+    @staticmethod
+    def _json_path_text(path):
+        """A lazy `_json_clean` path as text: `parent[i]` for a list index, `parent.key` for a key."""
+        parts = []
+        while not isinstance(path, str):
+            path, separator, part = path
+            parts.append("[%d]" % part if separator == "[" else ".%s" % (part,))
+        parts.append(path)
+        return "".join(reversed(parts))
 
     def _note_dropped(self, where):
         seen = self.__dict__.setdefault("_dropped_status_paths", set())
@@ -3799,8 +3887,30 @@ class OpenACE:
         self.progress.begin("select", head=getattr(target, "head", None), source=source_key(target),
                             tool=tool, op_id=op_id, origin=self.__dict__.pop("_next_select_origin", None))
         try:
-            ok = self._select_impl(gcmd, tool, stream)
+            while True:
+                try:
+                    ok = self._select_impl(gcmd, tool, stream)
+                except self.SelectionInterrupted as exc:
+                    # RB-14: inside a hold-policy start macro, hold here (the operation stays open)
+                    # and run the same attempt again on Resume. Raises when the hold is left by a stop.
+                    if not self._hold_eligible(exc):
+                        raise
+                    self._hold_in_place(gcmd, exc, tool=tool, destination=target)
+                    continue
+                except self.printer.command_error:
+                    # Path C during the retry: the print was stopped from outside, the running
+                    # attempt was aborted and no longer pauses (the job ended). Stand down quietly.
+                    hold = self._hold
+                    if (hold is not None and not self.printer.is_shutdown()
+                            and (hold.stand_down or self._hold_outside_stop())):
+                        self._hold_stand_down(gcmd)
+                    raise
+                if self._hold is not None and self._hold_after_retry(gcmd, ok, tool, target):
+                    continue                       # a fault during the successful retry: held again
+                break
         except Exception as exc:
+            if self._hold is not None:
+                self._hold_abandon()              # review blocker 1: never leave a stale hold behind
             self._progress_result(False, exc)
             raise
         else:
@@ -4188,6 +4298,8 @@ class OpenACE:
         uses it the same way). It stays true through nested macro expansion, and the gcode mutex stops a
         console command being mistaken for file input. No object, or no accessor: treat as operator
         input, because a target without virtual_sdcard must never silently get pause semantics."""
+        if self._hold_lend:
+            return False            # RB-14: a command lent during a start-up hold is a person's, not the file's
         sd = self.printer.lookup_object("virtual_sdcard", None)
         accessor = getattr(sd, "is_cmd_from_sd", None)
         if accessor is None:
@@ -4678,7 +4790,7 @@ class OpenACE:
             outer = self._start_boundary
             entry_macros = self._macros_in_script()
             ctx = {"name": name, "raw": gcmd.get_raw_command_parameters(), "job": self._job_identity(),
-                   "kind": kind}
+                   "kind": kind, "outer": outer}
             self._start_boundary = ctx
             try:
                 # C4: entry, before the vendor macro moves anything. A checkpoint that PAUSED (rather
@@ -4690,7 +4802,10 @@ class OpenACE:
                 if kind != "guard" and self._checkpoint(gcmd):
                     return
                 prev(gcmd)
-                if kind != "guard" and self._checkpoint(gcmd):   # C4: exit, before startup is declared complete
+                if kind == "start" and outer is None and self._hold_policy(name) == "hold":
+                    if self._exit_checkpoint_after_hold_macro(gcmd, name):
+                        return
+                elif kind != "guard" and self._checkpoint(gcmd):   # C4: exit, before startup is declared complete
                     return
             except self.SelectionInterrupted as exc:
                 if not isinstance(getattr(exc, 'fault', None), OpenACEFault):
@@ -4714,6 +4829,13 @@ class OpenACE:
                     if self.resume_transaction.command_scope_is_retired(admitted):
                         return
                     raise  # invalid retirement evidence retains native error handling
+                stood_down = isinstance(exc, self.HoldStoodDown)
+                if stood_down and self._print_terminal():
+                    # RB-14 path C: the print was stopped from outside during the hold. Nothing to
+                    # pause and nothing to replay; any G-code here could be dropped by a quick stop.
+                    gcmd.respond_info("openace: the print was stopped during the start-up hold")
+                    return
+                hold_stop = stood_down or getattr(exc, "hold_release", None) == "stop"
                 fault = exc.fault
                 replay_name, replay_raw = name, ctx["raw"]
                 if kind == "guard":
@@ -4744,7 +4866,12 @@ class OpenACE:
                 record = self._interrupted_start
                 self.resume_transaction.retain(record["tool"], replay=record)
                 pause_scope = self.resume_transaction.capture_command_scope()
-                paused = self._verified_pause(gcmd, native_first=True)
+                if hold_stop:
+                    # RB-14 path B: the stock quick stop. Native pause only, no vendor park; the
+                    # replay is still recorded in case the stop does not end the print (R2-5).
+                    paused = self._native_pause_only(gcmd)
+                else:
+                    paused = self._verified_pause(gcmd, native_first=True)
                 # Vendor parking can yield. A retired START must neither clear a
                 # replacement replay nor report its old pause result against that job.
                 if self.resume_transaction.command_scope_is_retired(pause_scope):
@@ -4752,7 +4879,11 @@ class OpenACE:
                 if not paused:
                     self._interrupted_start = None
                     raise gcmd.error("%s. The print could NOT be paused; erroring out instead." % exc)
-                if kind == "guard":
+                if hold_stop:
+                    gcmd.respond_info("openace: stopped at start-up; %s did not continue" % name)
+                elif getattr(exc, "hold_release", None) == "cancel":
+                    gcmd.respond_info("openace: start-up hold cancelled; %s did not continue" % name)
+                elif kind == "guard":
                     gcmd.respond_raw("!! %s. %s was interrupted there and its remaining lines did not run. "
                                      "Fix the cause and RESUME: %s is retried and the print continues."
                                      % (exc, name, replay_name))
@@ -4766,6 +4897,8 @@ class OpenACE:
                 return
             finally:
                 self._start_boundary = outer
+                if outer is None and kind == "start":
+                    self._hold_unwinding = False
             if kind == "guard":
                 return        # a guard owns no replay record: nothing to mark complete
             if kind == "heater":
@@ -4773,6 +4906,10 @@ class OpenACE:
             record = self._interrupted_start
             if record is not None and record["macro"] == name and record["job"] == self._job_identity():
                 self._interrupted_start = None                # the replay completed
+        if kind == "heater":
+            # RB-14 catch point 2: a routed heat/wait nested in a held start macro is re-run whole
+            # on Resume ("heat/wait is repeatable readiness") instead of replaying the start macro.
+            return lambda gcmd: self.run_holdable(gcmd, lambda: handler(gcmd))
         return handler
 
     def _install_start_macro_boundaries(self):
@@ -4930,6 +5067,728 @@ class OpenACE:
         self._interrupted_start = dict(record, replayed=True, refresh_done=True)
         return True
 
+    # ----------------------------------------------------------------- RB-14 start-up hold
+    # docs/design/2026-12-02-startup-swap-hold.md. A filament failure inside a hold-policy start
+    # macro holds in place: the print shows paused, nothing moves, the steppers stay locked, and
+    # Resume runs the same attempt again so the macro continues from where it was.
+    HOLD_TICK_S = 0.25
+    HOLD_QUICK_STOP_IDLE_S = 5.0       # R2-1: wait this long for idle_timeout to leave Printing
+    HOLD_QUICK_STOP_CAP_S = 30.0       # R2-4: then heaters off, and keep waiting for the line
+    HOLD_BACKSTOP_S = 30.0             # path B backstop: heaters off if nothing turned them off
+    HOLD_HEAT_BAND_C = 2.0
+    TERMINAL_PRINT_STATES = ("cancelled", "error", "complete", "standby")
+
+    def _hold_policy(self, macro):
+        policy = getattr(self.adapter, "START_MACRO_FAULT_POLICY", None) or {}
+        return str(policy.get(str(macro).upper(), "") or "").lower()
+
+    def _hold_eligible(self, exc):
+        """May this interruption be held in place instead of unwinding the start macro?"""
+        if isinstance(exc, self.HoldStoodDown) or getattr(exc, "hold_release", None) or self._hold_lend:
+            return False
+        if not isinstance(getattr(exc, "fault", None), OpenACEFault) or getattr(exc, "scope_retired", False):
+            return False
+        if self._hold is not None:
+            return True                       # a retry inside a hold: the hold decides what follows
+        if not self.job_active or self.printer.is_shutdown() or getattr(self.printer, "quick_stop_flag", False):
+            return False
+        boundary = self._start_boundary
+        if boundary is None or boundary.get("kind") != "start" or boundary.get("outer") is not None:
+            return False
+        if self._hold_policy(boundary.get("name")) != "hold" or not self._cmd_from_sd():
+            return False
+        if self._macros_in_script() - (self._protected_macros() | self._guarded_macros):
+            return False                      # an unprotected macro would continue after a return
+        return True
+
+    def _hold_outside_stop(self):
+        """Path C evidence: the print was stopped by something that did not go through the hold."""
+        return self._print_terminal() or bool(getattr(self.printer, "quick_stop_flag", False))
+
+    def _hold_abandon(self):
+        """An exception other than a hold release is leaving the held command. Drop the hold so no
+        wrapper, suspension hook or later failure acts on it; the exception keeps today's meaning."""
+        hold = self._hold
+        self._hold = None
+        self._hold_unwinding = False
+        if hold is not None:
+            hold.end()
+            # The hold's display and the native suspension go as one unit, as on every other exit;
+            # the print no longer reads paused because of a hold that no longer exists.
+            try:
+                self._hold_clear_flags(printing=True)
+            except Exception:
+                logging.exception("openace: clearing the start-up hold's pause flags failed")
+            self._hold_finish_own_op(hold, "failed", "start-up hold ended by an error")
+            logging.warning("openace: start-up hold abandoned by an error")
+        self.state_revision += 1
+
+    def _print_terminal(self):
+        try:
+            if self.lifecycle._print_state() in self.TERMINAL_PRINT_STATES:
+                return True
+        except Exception:
+            pass
+        vsd = self.printer.lookup_object("virtual_sdcard", None)
+        return vsd is not None and hasattr(vsd, "current_file") and vsd.current_file is None
+
+    def _hold_pump(self):
+        bridge = getattr(self, "bridge", None)
+        if bridge is not None:
+            bridge.pump()
+        else:
+            self.reactor.pause(self.reactor.monotonic() + self.HOLD_TICK_S)
+
+    def _hold_status(self, eventtime=None):
+        """Status must always be JSON and must never raise (a bad value shuts Klipper down)."""
+        try:
+            hold = self._hold
+            if hold is None:
+                return None
+            return hold.status(self.reactor.monotonic() if eventtime is None else eventtime)
+        except Exception:
+            logging.exception("openace: start-up hold status unavailable")
+            return None
+
+    def _hold_labels(self, destination):
+        if destination is None:
+            return None, None
+        head = self._say(destination.head)
+        source = None if destination.is_direct else self._slot_label(destination)
+        return head, source
+
+    def _hold_show_paused(self):
+        pr = self.printer.lookup_object("pause_resume", None)
+        if pr is not None:
+            pr.is_paused = True
+        ps = self.printer.lookup_object("print_stats", None)
+        if ps is not None and hasattr(ps, "note_pause"):
+            ps.note_pause()
+
+    def _hold_clear_flags(self, printing):
+        """R2-3: the native suspension is one unit. Clear all of it plus is_paused, and cancel the
+        ticket. A fault still pending is consumed by the retry's first checkpoint."""
+        pr = self.printer.lookup_object("pause_resume", None)
+        if pr is not None:
+            pr.is_paused = False
+            pr.pause_command_sent = False
+            if hasattr(pr, "sd_paused"):
+                pr.sd_paused = False
+        vsd = self.printer.lookup_object("virtual_sdcard", None)
+        if vsd is not None and hasattr(vsd, "must_pause_work"):
+            vsd.must_pause_work = False
+        self.native_suspension.cancel()
+        if printing:
+            ps = self.printer.lookup_object("print_stats", None)
+            if ps is not None and hasattr(ps, "note_start") and self.lifecycle._print_state() == "paused":
+                ps.note_start()
+
+    def _hold_mark_progress(self, held):
+        if self.progress.running():
+            self.progress.operation["held"] = bool(held)
+
+    def _hold_in_place(self, gcmd, exc, tool=None, destination=None):
+        """Hold until Resume (returns: the caller runs the attempt again) or a stop (raises)."""
+        from openace.binding.hold import RESUME, StartHold
+        hold = self._hold
+        now = self.reactor.monotonic()
+        if hold is not None and (hold.stand_down or self._hold_outside_stop()):
+            self._hold_stand_down(gcmd)
+        if hold is not None and hold.stopping():
+            self._hold_exit(gcmd, exc)
+        if hold is None:
+            self._hold_install_wrappers()
+            own_op = not self.progress.running()
+            if own_op:
+                # A heat/wait hold: no selection operation is open, so the hold opens its own.
+                self.progress.begin("hold", tool=tool, head=getattr(destination, "head", None),
+                                    source=source_key(destination) if destination is not None else None)
+            head, source = self._hold_labels(destination)
+            boundary = self._start_boundary or {}
+            # Read when the hold starts: SET_IDLE_TIMEOUT can change it at runtime.
+            nozzle_timeout = self._hold_nozzle_timeout()
+            logging.info("openace: start-up hold: nozzle heaters go off after %.0f s; the bed stays hot",
+                         nozzle_timeout)
+            hold = StartHold(self.progress.operation["id"], now, boundary.get("name") or "START_PRINT",
+                             tool, head, source, self._say(str(exc)), nozzle_timeout)
+            hold.own_op = own_op
+            self._hold = hold
+        else:
+            hold.rehold(self._say(str(exc)), now)
+        hold.exc = exc
+        self._hold_mark_progress(True)
+        self._hold_show_paused()
+        if getattr(exc, "stage", None) == "stopped":
+            # A person's Pause (UX-07) or Stop of the running change: not a fault (spec 3.3).
+            gcmd.respond_info("openace: paused during a filament change at start-up. Press Resume to finish "
+                              "the change and continue.")
+        else:
+            gcmd.respond_raw("!! %s. Print paused at start-up: the printer stays homed and the bed stays "
+                             "hot. Fix the cause and press Resume to try again." % self._say(str(exc)))
+        self.state_revision += 1
+        while True:
+            self._hold_pump()
+            if self.printer.is_shutdown():
+                self._hold_end()
+                raise self.printer.command_error("openace: Klipper shut down during the start-up hold")
+            if hold.lending:
+                continue                       # N2: a release is acted on once the lent command returns
+            if hold.stand_down or self._print_terminal() or getattr(self.printer, "quick_stop_flag", False):
+                self._hold_stand_down(gcmd)
+            if hold.stopping():
+                self._hold_exit(gcmd, exc)
+            if hold.release == RESUME:
+                if self._hold_resume(gcmd):
+                    return
+                continue
+            if hold.nozzle_due(self.reactor.monotonic()):
+                self._hold_nozzles_off()
+
+    def _hold_after_retry(self, gcmd, ok, tool=None, destination=None):
+        """The attempt ran again and returned. A stop requested during it wins (S5); an outside stop
+        stands the hold down; a fault reported during it (one that only asked for a suspension, such
+        as a feed-assist fault) holds again. True when the caller must run the attempt again."""
+        hold = self._hold
+        if hold.stand_down or self._hold_outside_stop():
+            self._hold_stand_down(gcmd)
+        if hold.stopping():
+            self._hold_exit(gcmd, hold.exc)
+        if ok and hold.retry_faults:
+            reason = hold.retry_faults[-1]
+            hold.retry_faults = []
+            fault = OpenACEFault(SELECTION_FAILED, reason, retry=RETRY_AFTER_RECOVERY)
+            fault.tool = tool
+            exc = self.SelectionInterrupted(self._say("openace: %s" % reason))
+            exc.fault, exc.tool, exc.stage, exc.detail = fault, tool, "assist", reason
+            self._hold_in_place(gcmd, exc, tool=tool, destination=destination)
+            return True
+        if ok:
+            if self.error_scope == "filament":
+                self.last_error = None
+            self.resume_transaction.clear()     # the deferred formal PAUSE sees it is not its record
+            self.retire_warnings()
+            gcmd.respond_info("openace: start-up continues")
+        self._hold_mark_progress(False)
+        self._hold_end()
+        return False
+
+    def _hold_end(self):
+        hold = self._hold
+        self._hold = None
+        if hold is not None:
+            hold.end()
+            self._hold_finish_own_op(hold, "complete")
+        self.state_revision += 1
+
+    def _hold_finish_own_op(self, hold, result, message=""):
+        if getattr(hold, "own_op", False) and self.progress.running() \
+                and self.progress.operation.get("id") == hold.op_id:
+            self.progress.finish(result, message)
+
+    def run_holdable(self, gcmd, run):
+        """Run an openACE heat/wait unit; inside a held start macro, hold on a filament failure
+        and run the unit again on Resume (spec 3.2 row 2)."""
+        while True:
+            try:
+                result = run()
+            except self.SelectionInterrupted as exc:
+                if not self._hold_eligible(exc):
+                    if self._hold is not None and getattr(self._hold, "own_op", False) \
+                            and getattr(exc, "hold_release", None) is None \
+                            and not isinstance(exc, self.HoldStoodDown):
+                        self._hold_abandon()
+                    raise
+                tool = getattr(exc, "tool", None)
+                if tool is None:
+                    tool = self._resume_tool()
+                destination = None
+                if tool is not None:
+                    try:
+                        destination = resolve(int(tool), self._job_map, self.store.default_map)
+                    except Exception:
+                        destination = None
+                self._hold_in_place(gcmd, exc, tool=tool, destination=destination)
+                continue
+            except Exception:
+                if self._hold is not None and getattr(self._hold, "own_op", False):
+                    self._hold_abandon()
+                raise
+            hold = self._hold
+            if hold is not None and getattr(hold, "own_op", False):
+                if self._hold_after_retry(gcmd, True, hold.tool, None):
+                    continue
+            return result
+
+    def _hold_exit(self, gcmd, exc):
+        """Path A (cancel) or B (stop): hand the original interruption to the start boundary."""
+        hold = self._hold
+        hold.begin_stop()
+        exc.hold_release = hold.release
+        self._hold_clear_flags(printing=False)
+        self._hold_unwinding = True
+        self._hold_finish_own_op(hold, "stopped", "stopped at start-up")
+        self._hold = None
+        hold.end()
+        self.state_revision += 1
+        raise exc
+
+    def _hold_stand_down(self, gcmd):
+        """Path C: stopped from outside. No G-code at all; heaters off through the heater API."""
+        hold = self._hold
+        hold.begin_stop()
+        self._hold_heaters_off(include_bed=True)
+        self._hold_clear_flags(printing=False)
+        if self.operation:
+            self.abort_operation("the print was stopped")
+        self._hold_finish_own_op(hold, "stopped", "the print was stopped")
+        self._hold = None
+        hold.end()
+        self.state_revision += 1
+        exc = self.HoldStoodDown("openace: the print was stopped during the start-up hold")
+        exc.fault = getattr(hold.exc, "fault", None)
+        exc.tool = getattr(hold.exc, "tool", None)
+        raise exc
+
+    def _hold_request(self, action, op_id=None, reason=None):
+        """A release from any entry. A stop while the attempt is running stops that operation."""
+        hold = self._hold
+        if hold is None:
+            return False, "nothing is held"
+        ok, why = hold.request(action, op_id)
+        if ok and action in ("cancel", "stop") and hold.state == "retrying" and self.operation:
+            self.abort_operation(reason or "stopped at start-up")
+        if ok:
+            self.state_revision += 1
+        return ok, why
+
+    def _hold_resume(self, gcmd):
+        """Recovery, heat, flags, then the retry. False (still holding) when it cannot go on."""
+        hold = self._hold
+        hold.begin_resume()
+        self.state_revision += 1
+        try:
+            ready = self._hold_recover(gcmd) and not hold.stopping() and self._hold_heat_back(gcmd)
+        except Exception as exc:
+            # Review blocker 1: an error here must not end the print. Only a shutdown propagates;
+            # anything else is reported and the start-up stays held for the next press.
+            if self.printer.is_shutdown():
+                raise
+            logging.exception("openace: start-up hold recovery failed")
+            gcmd.respond_raw(self._resume_words("!! openace: recovery failed: %s; still paused at start-up" % exc))
+            ready = False
+        if hold.stopping() or hold.stand_down or self._hold_outside_stop():
+            return False                         # the loop leaves through the stop path
+        if not ready:
+            hold.state, hold.release = "holding", None
+            self.state_revision += 1
+            return False
+        self._hold_clear_flags(printing=True)
+        hold.begin_retry()
+        self._hold_mark_progress(False)
+        self._hold_watch_retry(hold)
+        self.state_revision += 1
+        return True
+
+    def _hold_watch_retry(self, hold):
+        """Path C while the retry moves: an outside stop stops the running operation at once, so no
+        motion continues after it; the hold then stands down when the attempt returns."""
+        def watch(eventtime):
+            if self._hold is not hold or hold.state != "retrying":
+                return self.reactor.NEVER
+            try:
+                if self._hold_outside_stop():
+                    hold.stand_down = True
+                    if self.operation:
+                        self.abort_operation("the print was stopped")
+                    return self.reactor.NEVER
+            except Exception:
+                logging.exception("openace: start-up retry watch failed")
+                return self.reactor.NEVER
+            return eventtime + self.HOLD_TICK_S
+        self.reactor.register_timer(watch, self.reactor.monotonic() + self.HOLD_TICK_S)
+
+    def _hold_recover(self, gcmd):
+        """The filament half of `_prepare_resume`: units back, obligations and the head settled, and
+        the faults this recovery resolved settled too (R2-7), so one Resume press is enough."""
+        coordinator = self.coordinator
+        if coordinator is None or self.routing is None:
+            return True
+        hold = self._hold
+        captured_fault = self._pending_fault
+        fault_sequence = self._fault_sequence
+        generation = self._job_generation
+        captured_record = self.resume_transaction.pending
+        dependent = self._resume_units()
+        unavailable = sorted(uid for uid in dependent if uid not in self.units or self.units[uid].driver is None)
+        if unavailable:
+            gcmd.respond_raw(self._resume_words("!! openace: required unit %s has no current driver; restore "
+                                                "its connection, then press Resume" % ", ".join(unavailable)))
+            return False
+        deadline = self.reactor.monotonic() + self.runtime.REOPEN_DEADLINE_S
+        while any(getattr(rt, "_auto_reopen_pending", False) for uid, rt in self.units.items()
+                  if uid in dependent) and self.reactor.monotonic() < deadline:
+            self._hold_pump()
+            if hold.stopping() or self.printer.is_shutdown() or self._hold_outside_stop():
+                return False
+        down = [uid for uid, rt in sorted(self.units.items())
+                if uid in dependent and rt.driver is not None and not rt.driver.snapshot().connected]
+        for uid in down:
+            self._reconnect_units(gcmd, uid)
+            if hold.stopping():
+                return False
+        still = [uid for uid in down if not self.units[uid].driver.snapshot().connected]
+        if still:
+            gcmd.respond_raw(self._resume_words("!! openace: unit %s is still disconnected; check its USB "
+                                                "cable and press Resume again" % ", ".join(still)))
+            return False
+        self.routing.refresh()
+        destination = None
+        if hold.tool is not None:
+            destination = resolve(int(hold.tool), self._job_map, self.store.default_map)
+        report = coordinator.recover(destination.head if destination is not None else None)
+        self._report_recovery(gcmd, report.applied)
+        if not report.ok:
+            gcmd.respond_raw(self._resume_words("!! openace: recovery incomplete; still paused at start-up: %s"
+                                                % "; ".join(report.waiting)))
+            return False
+        if (self._job_generation != generation or self._fault_sequence != fault_sequence
+                or not self.job_active or self.resume_transaction.pending is not captured_record):
+            # A fault merged or escalated while recovery yielded: this recovery did not cover it.
+            gcmd.respond_raw("!! openace: a new fault arrived during recovery; still paused at start-up. "
+                             "Press Resume again.")
+            return False
+        record = self.resume_transaction.pending
+        if record is not None:
+            nonretryable = [entry for entry in record.faults
+                            if not entry.resolved and entry.retry == RETRY_NEVER]
+            if nonretryable:
+                gcmd.respond_raw(self._resume_words("!! openace: %s. No automatic retry is permitted"
+                                                    % nonretryable[0].reason))
+                return False
+        if captured_fault is not None and self._pending_fault is captured_fault:
+            if captured_fault["fault"].retry == RETRY_NEVER:
+                gcmd.respond_raw(self._resume_words("!! openace: %s. No automatic retry is permitted"
+                                                    % captured_fault["fault"].describe()))
+                return False
+            self._pending_fault = None
+        self.resume_transaction.acknowledge(self._fault_sequence)
+        if getattr(coordinator, "paused", None):
+            coordinator.resume()                 # the retry is ours now
+        return True
+
+    # ---- heat (owner 2026-12-02: the bed stays hot for the whole hold; nozzles follow idle_timeout)
+    def _hold_nozzle_timeout(self):
+        idle = self.printer.lookup_object("idle_timeout", None)
+        try:
+            value = float(getattr(idle, "idle_timeout", None))
+            if math.isfinite(value) and value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+        return float(getattr(self.adapter, "HOLD_NOZZLE_TIMEOUT_FALLBACK_S", 600.0))
+
+    def _hold_extruders(self):
+        names = []
+        for head in sorted(self.store.topology.heads.values(), key=lambda h: h.id):
+            if head.extruder and head.extruder not in names:
+                names.append(head.extruder)
+        return names
+
+    def _hold_heater(self, name):
+        try:
+            obj = self.printer.lookup_object(name, None)
+            if obj is not None and hasattr(obj, "get_heater"):
+                return obj.get_heater()
+            heaters = self.printer.lookup_object("heaters", None)
+            return heaters.lookup_heater(name) if heaters is not None else None
+        except Exception:
+            return None
+
+    def _hold_set_target(self, name, target):
+        heater = self._hold_heater(name)
+        heaters = self.printer.lookup_object("heaters", None)
+        if heater is None or heaters is None:
+            return False
+        heaters.set_temperature(heater, float(target), False)
+        return True
+
+    def _hold_heater_status(self, name):
+        heater = self._hold_heater(name)
+        if heater is None:
+            return None
+        return heater.get_status(self.reactor.monotonic())
+
+    def _hold_nozzles_off(self):
+        lowered = {}
+        for name in self._hold_extruders():
+            status = self._hold_heater_status(name)
+            if status is None:
+                continue
+            lowered[name] = float(status.get("target") or 0.0)
+            if lowered[name] > 0:
+                try:
+                    self._hold_heater_off(name)
+                except Exception:
+                    logging.exception("openace: start-up hold could not turn %s off", name)
+        self._hold.note_nozzles_off(self.reactor.monotonic(), lowered)
+        self.gcode.respond_info("openace: still paused at start-up; nozzle heaters turned off after %.0f s "
+                                "(the bed stays hot). Resume heats them back first." % self._hold.nozzle_timeout)
+        self.state_revision += 1
+
+    def _hold_heat_back(self, gcmd):
+        hold = self._hold
+        current = {}
+        for name in hold.lowered:
+            status = self._hold_heater_status(name)
+            current[name] = float((status or {}).get("target") or 0.0)
+        plan = hold.restore_plan(current)
+        if not plan:
+            hold.heat_restored()
+            return True
+        gcmd.respond_info(self._say("openace: heating %s back before trying again" % ", ".join(sorted(plan))))
+        for name, target in plan.items():
+            self._hold_set_target(name, target)
+        while True:
+            if self.printer.is_shutdown() or hold.stopping() or self._hold_outside_stop():
+                return False
+            done = True
+            for name, target in plan.items():
+                status = self._hold_heater_status(name) or {}
+                if abs(float(status.get("temperature") or 0.0) - target) > self.HOLD_HEAT_BAND_C:
+                    done = False
+            if done:
+                hold.heat_restored()
+                return True
+            self._hold_pump()
+
+    def _hold_heater_off(self, name):
+        """Turn one heater off with `heater.set_temp(0.)`, as Klipper's TURN_OFF_HEATERS does: safe
+        from a reactor timer, unlike `set_temperature`, which registers a toolhead lookahead callback
+        that can flush outside the G-code mutex holder (review 6)."""
+        heater = self._hold_heater(name)
+        if heater is None:
+            return False
+        heater.set_temp(0.0)
+        return True
+
+    def _hold_heaters_off(self, include_bed=False):
+        names = list(self._hold_extruders())
+        if include_bed:
+            names.append("heater_bed")
+        for name in names:
+            try:
+                status = self._hold_heater_status(name)
+                if status is not None and float(status.get("target") or 0.0) > 0:
+                    self._hold_heater_off(name)
+            except Exception:
+                logging.exception("openace: could not turn %s off after a start-up stop", name)
+
+    # ---- the start macro's exit checkpoint (a latched fault after the macro finished)
+    def _exit_checkpoint_after_hold_macro(self, gcmd, name):
+        """The macro has finished, so nothing in it remains to run or hold. A fault latched in its
+        last instants is the ordinary between-lines case: the checkpoint pauses and records the
+        print's tool, so Resume re-selects it and the file continues. Recording the macro itself
+        would make Resume re-run it whole (homing, meshing): the thing RB-14 removes."""
+        if self._pending_fault is None or not self._cmd_from_sd():
+            return self._checkpoint(gcmd)
+        tool = self._resume_tool()
+        if tool is None:
+            return self._checkpoint(gcmd)
+        line = "T%d" % int(tool)
+        return self._checkpoint(self.gcode.create_gcode_command(line, line, {}))
+
+    def _native_pause_only(self, gcmd):
+        """Path B: Klipper's own pause (suspend the reader, save PAUSE_STATE), no vendor park."""
+        pr = self.printer.lookup_object("pause_resume", None)
+        if pr is None:
+            return self.lifecycle._print_state() == "paused"
+        try:
+            pr.cmd_PAUSE(gcmd)
+        except Exception as exc:
+            logging.warning("openace: native pause after a start-up stop raised: %s", exc)
+            if self.printer_actions.is_safety_exception(exc):
+                raise
+        return bool(getattr(pr, "is_paused", False))
+
+    # ---- release entries
+    def _webhook_hold(self, web_request):
+        """`openace/hold {"id", "action": "resume"|"cancel"|"run"}`. Runs on the reactor; never raises."""
+        try:
+            hold = self._hold
+            action = (web_request.get_str("action", "") or "").lower()
+            op_id = web_request.get_str("id", None)
+            if hold is None:
+                web_request.send({"accepted": False, "reason": "nothing is held at start-up"})
+                return
+            if not op_id:
+                web_request.send({"accepted": False, "reason": "id is required: the held operation's id"})
+                return
+            if action == "run":
+                web_request.send(self._hold_lend_command(hold, op_id, web_request.get_str("command", ""),
+                                                         web_request.get("params", None) or {}))
+                return
+            if action not in ("resume", "cancel"):
+                web_request.send({"accepted": False, "reason": "action must be resume, cancel or run"})
+                return
+            ok, why = self._hold_request(action, op_id)
+            web_request.send({"accepted": bool(ok), "reason": why})
+        except Exception as exc:
+            logging.exception("openace: openace/hold failed")
+            try:
+                web_request.send({"accepted": False, "reason": "%s: %s" % (type(exc).__name__, exc)})
+            except Exception:
+                pass
+
+    def _hold_lend_command(self, hold, op_id, command, params):
+        """Run one allowlisted command for a person while held (section 3.8). It runs while the hold
+        owns the G-code line; openACE's own from-file view and the start boundary are masked."""
+        from openace.binding.hold import HOLDING, lend_line
+        if op_id is not None and op_id != hold.op_id:
+            return {"accepted": False, "reason": "hold %s is not the one held" % op_id}
+        if hold.state != HOLDING or hold.lending or hold.release is not None:
+            return {"accepted": False, "reason": "the start-up hold is busy; try again"}
+        if getattr(self.printer, "quick_stop_flag", False):
+            return {"accepted": False, "reason": "the printer is stopping"}
+        try:
+            line = lend_line(command, params)
+        except ValueError as exc:
+            return {"accepted": False, "reason": str(exc)}
+        saved = self._start_boundary
+        hold.lending = True
+        self._hold_lend = True
+        self._start_boundary = None
+        try:
+            self.gcode.run_script_from_command(line)
+            return {"accepted": True, "reason": ""}
+        except self.printer.command_error as exc:
+            return {"accepted": True, "reason": "", "error": str(exc)}
+        finally:
+            self._start_boundary = saved
+            self._hold_lend = False
+            hold.lending = False
+
+    def _hold_install_wrappers(self):
+        """Wrap the endpoints a front end's Resume, Pause and Stop arrive through (section 3.5). They
+        fall through to the original whenever nothing is held, and on any openACE error (S4)."""
+        webhooks = self.printer.lookup_object("webhooks", None)
+        table = getattr(webhooks, "_endpoints", None)
+        if not isinstance(table, dict):
+            if not getattr(self, "_hold_wrap_warned", False):
+                self._hold_wrap_warned = True
+                logging.warning("openace: webhooks endpoint table unavailable; start-up hold releases only "
+                                "through openace/hold and openace/abort")
+            return
+        for path, decide in (("pause_resume/resume", self._hold_decide_resume),
+                             ("pause_resume/pause", self._hold_decide_pause),
+                             ("pause_resume/cancel", self._hold_decide_cancel),
+                             ("gcode/script", self._hold_decide_script),
+                             ("quick_stop", self._hold_decide_quick_stop)):
+            original = table.get(path)
+            if original is None or getattr(original, "_openace_hold", False):
+                continue
+            table[path] = self._hold_wrapper(path, original, decide)
+
+    def _hold_wrapper(self, path, original, decide):
+        def handler(web_request):
+            try:
+                handled = decide(web_request, original)
+            except Exception:
+                logging.exception("openace: start-up hold check on %s failed; passing it through", path)
+                handled = False
+            if handled:
+                return None
+            return original(web_request)
+        handler._openace_hold = True
+        handler._openace_original = original
+        return handler
+
+    def _hold_decide_resume(self, web_request, original):
+        if self._hold is None:
+            return False
+        self._hold_request("resume")
+        return True
+
+    def _hold_decide_pause(self, web_request, original):
+        hold = self._hold
+        if hold is None:
+            return False
+        if hold.state == "retrying":
+            self.stop_operation(hold.op_id, "paused from a front end", "pause")
+            return True
+        self.gcode.respond_info("openace: already paused (held at start-up)")
+        return True
+
+    def _hold_decide_cancel(self, web_request, original):
+        if self._hold is None:
+            return False
+        self._hold_request("cancel", reason="cancelled at start-up")
+        return False                           # CANCEL_PRINT still queues and runs after the boundary
+
+    def _hold_resume_commands(self):
+        """A screen's own resume commands, from the target config (`hold_resume_commands:`, comma
+        separated). Like the screen's RESUME macro they assume a PAUSE ran, so during a hold they
+        release it instead of running (spec W11)."""
+        raw = (getattr(self, "_main_options", None) or {}).get("hold_resume_commands", "") or ""
+        return tuple(n.strip().upper() for n in str(raw).split(",") if n.strip())
+
+    def _hold_decide_script(self, web_request, original):
+        if self._hold is None:
+            return False
+        from openace.binding.hold import CANCEL, RESUME, script_release
+        kind = script_release(web_request.get_str("script", ""), self._hold_resume_commands())
+        if kind == RESUME:
+            self._hold_request("resume")
+            return True
+        if kind == CANCEL:
+            self._hold_request("cancel", reason="cancelled at start-up")
+        return False
+
+    def _hold_decide_quick_stop(self, web_request, original):
+        """Path B (R2-1, R2-4): release as a stop, and call the stock quick stop only once the line
+        is free and idle_timeout has left Printing, so its flag does not drop the cancel macro."""
+        if self._hold is None and not self._hold_unwinding:
+            return False
+        if self._hold is not None:
+            self._hold_request("stop", reason="stopped from the screen")
+        start = self.reactor.monotonic()
+        state = {"capped": False, "free_at": None}
+
+        def fire(eventtime):
+            try:
+                mutex = getattr(self.gcode, "get_mutex", None)
+                busy = (self._hold is not None or self._hold_unwinding
+                        or (mutex is not None and mutex().test()))
+                if busy:
+                    state["free_at"] = None            # the line was taken again: wait afresh (review 11)
+                    if not state["capped"] and eventtime - start >= self.HOLD_QUICK_STOP_CAP_S:
+                        state["capped"] = True
+                        self._hold_heaters_off(include_bed=True)
+                        hold = self._hold
+                        if hold is not None and hold.state != "retrying":
+                            hold.stand_down = True
+                    return eventtime + 0.1
+                if state["free_at"] is None:
+                    state["free_at"] = eventtime
+                idle = self.printer.lookup_object("idle_timeout", None)
+                if (idle is not None and idle.get_status(eventtime).get("state") == "Printing"
+                        and eventtime - state["free_at"] < self.HOLD_QUICK_STOP_IDLE_S):
+                    return eventtime + 0.1
+                original(web_request)
+                self.reactor.register_timer(self._hold_backstop, eventtime + self.HOLD_BACKSTOP_S)
+            except Exception:
+                logging.exception("openace: deferred quick stop failed")
+            return self.reactor.NEVER
+        self.reactor.register_timer(fire, self.reactor.monotonic())
+        return True
+
+    def _hold_backstop(self, eventtime):
+        try:
+            if self._print_terminal():
+                self._hold_heaters_off(include_bed=True)
+        except Exception:
+            logging.exception("openace: start-up stop heater backstop failed")
+        return self.reactor.NEVER
+
     def _register_abort_endpoint(self):
         """`openace/abort`: the interrupt path that does NOT go through the G-code stream (R28-amended).
 
@@ -4951,6 +5810,7 @@ class OpenACE:
             return
         try:
             webhooks.register_endpoint("openace/abort", self._webhook_abort)
+            webhooks.register_endpoint("openace/hold", self._webhook_hold)
         except Exception as e:
             self.abort_endpoint = None
             logging.warning("openace: could not register the abort endpoint: %s", e)
@@ -4961,6 +5821,27 @@ class OpenACE:
         """Runs on the reactor, holds no G-code mutex. Sets the flag the operation checks (R28)."""
         reason = web_request.get_str("reason", None) or "abort requested through openace/abort"
         op_id = web_request.get_str("id", None)
+        try:
+            hold = self._hold
+            if hold is not None and (op_id is None or op_id == hold.op_id):
+                # RB-14: a print Pause is a no-op while held (releasing as cancel would replay and
+                # re-home); any other abort is a cancel of the hold (path A).
+                if web_request.get_str("intent", None) == "pause":
+                    if hold.state == "retrying":
+                        # The retry is moving and the print reads printing: a Pause stops it with
+                        # the pause wording, and the hold holds again (review 3).
+                        answer = self.stop_operation(hold.op_id, reason, "pause")
+                        web_request.send({"aborting": answer["accepted"], "reason": answer["reason"] or reason,
+                                          "deferred": bool(answer.get("deferred", False))})
+                        return
+                    web_request.send({"aborting": False, "reason": "already paused at start-up",
+                                      "deferred": False})
+                    return
+                ok, why = self._hold_request("cancel", op_id, reason)
+                web_request.send({"aborting": bool(ok), "reason": why or reason, "deferred": False})
+                return
+        except Exception:
+            logging.exception("openace: start-up hold abort handling failed; ordinary abort follows")
         if op_id is not None:
             answer = self.stop_operation(op_id, reason, web_request.get_str("intent", None))
             web_request.send({"aborting": answer["accepted"], "reason": answer["reason"] or reason,
@@ -6360,12 +7241,18 @@ class OpenACE:
 
     # ----------------------------------------------------------------- Orca / AFC interop (2026-09-22)
     AFC_LANE_COMMANDS = ("SET_COLOR", "SET_MATERIAL")
-    # Presence can also become UNKNOWN without an insert/remove edge (a stale or unreadable slot word), so
-    # every unit event republishes; the publisher coalesces, and a projection is a handful of dict rows.
     # Device-reported events that mean a running print can no longer be trusted to continue. A slot
     # simply appearing or going is NOT here: an inactive slot changing must never disturb a print.
     _LATCHING_EVENT_KINDS = (EventKind.CONNECTION_LOST, EventKind.MOTION_FAULT, EventKind.ACTION_FAILED)
-    _PUBLISH_EVENT_KINDS = None
+    # Unit events that can change a lane_data row (REL-03). A row (`project_lane_data`) is built from
+    # the tool map, the topology, unit names, the loaded registry and `identity_view()`; of those only
+    # `identity_view()` reads the device, through each slot snapshot's `identity`. A driver changes what
+    # a slot reports only with the slot itself (inserted, removed, its presence word changed) or with
+    # its connection. Motion, assist, sensor, heater and selection events change no row; a load
+    # result reaches lane_data through `_persist_loaded`, which publishes on every record change.
+    _PUBLISH_EVENT_KINDS = frozenset((EventKind.SLOT_INSERTED, EventKind.SLOT_REMOVED,
+                                      EventKind.SLOT_PRESENCE_CHANGED, EventKind.CONNECTION_LOST,
+                                      EventKind.CONNECTION_RESTORED))
 
     def _register_afc_lane_commands(self):
         """AFC's lane-keyed filament commands as an interop surface: Orca (and AFC-aware front ends)
@@ -6426,8 +7313,15 @@ class OpenACE:
                 host.reactor.register_async_callback(
                     lambda et, ev=ev: host._latch_fault(host._fault_for_event(ev), getattr(ev, "session", None))
                     if current() else None)
-            if host._PUBLISH_EVENT_KINDS is None or ev.kind in host._PUBLISH_EVENT_KINDS:
-                host.reactor.register_async_callback(lambda et: host._publish() if current() else None)
+            if ev.kind in host._PUBLISH_EVENT_KINDS:
+                # A reconnect is a moment to check Moonraker again; the rest only follow row changes.
+                verify = ev.kind == EventKind.CONNECTION_RESTORED
+                host.reactor.register_async_callback(
+                    lambda et, verify=verify: host._publish(verify=verify) if current() else None)
+            else:
+                # The screen shows slot motion and assist state: any unit event still refreshes it,
+                # as it did when every event republished.
+                host.reactor.register_async_callback(lambda et: host._invalidate_ui() if current() else None)
         try:
             driver.subscribe(on_event)
             watched.add(driver)
@@ -6513,11 +7407,18 @@ class OpenACE:
             return self.UI_INTERVAL_ACTIVE_S
         return self.UI_INTERVAL_IDLE_S
 
-    def _publish(self):
+    def _invalidate_ui(self):
         ui = getattr(self, "ui_status", None)
         if ui is not None:
             ui.invalidate()
-        return self.publication.publish()
+
+    def _publish(self, verify=True):
+        """Republish lane_data. `verify=False` is for the automatic, frequent triggers (unit events,
+        loaded-record changes, discovery): they skip the request when Moonraker already confirmed the
+        same rows. Everything else -- startup, a unit coming up, a reconnect, any command -- sends, so
+        the publisher's GET finds and repairs rows changed behind openACE's back (REL-03)."""
+        self._invalidate_ui()
+        return self.publication.publish(verify=verify)
 
 
 def load_config(config):

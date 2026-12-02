@@ -230,6 +230,9 @@ def default_printer(extruder="extruder", temperature=210.0, homed="xyz", min_ext
             extruder: {"temperature": temperature, "target": temperature},
             # both exist on every ZR-Ultra; idle unless a test says otherwise
             "print_stats": {"state": "standby"},
+            # upstream gcode_move status: the machine `position` and the G-code `gcode_position`
+            "gcode_move": {"position": {"x": 0.0, "y": 0.0, "z": 0.0},
+                           "gcode_position": {"x": 0.0, "y": 0.0, "z": 0.0}},
             "pause_resume": {"is_paused": False}}
 
 

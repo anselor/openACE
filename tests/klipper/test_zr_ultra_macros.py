@@ -178,7 +178,7 @@ def test_park_needs_only_x_and_y_homed(harness):
 def test_park_declares_the_target_it_moves_to_as_variables(harness):
     """The park target is a contract of the park macro (C1 reads it back): the rendered move is the
     declared variables, not a literal that could drift away from them."""
-    assert MACROS["_OPENACE_ZRU_PARK"]["variables"] == {"park_x": -13, "park_y": 80}
+    assert MACROS["_OPENACE_ZRU_PARK"]["variables"] == {"park_x": -13, "park_y": 80, "lane_y": 260}
     harness.run("_OPENACE_ZRU_PARK")
     assert harness.moves == [dict(X=-13.0, Y=80.0, F=15000.0, absolute_coordinates=True,
                                   absolute_extrude=True, speed_factor=1.0, extrude_factor=1.0)]

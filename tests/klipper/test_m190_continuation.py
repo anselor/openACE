@@ -8,7 +8,7 @@ No runtime source/handler mutation attacks.
 from tests.klipper.klipper_helpers import remembered
 from pathlib import Path
 import jinja2
-from tests.klipper.test_full_extra import rig
+from tests.klipper.test_full_extra import rig, replay_start_policy  # noqa: F401
 from tests.klipper.test_m109_continuation import setup, lose_driver_during_wait
 from tests.klipper.fake_klippy import FakeGCodeMacro
 from tests.klipper.macro_harness import load_macros
@@ -131,3 +131,8 @@ def test_native_bed_error_is_not_converted_to_recoverable_filament_fault(rig, tm
     assert r.obj.resume_transaction.pending is not None
     assert r.obj.resume_transaction.pending.internal_error_id is None
     assert 'vendor_resume' not in events
+
+
+@pytest.fixture(autouse=True)
+def _replay_policy(replay_start_policy):
+    """RB-14: these tests cover the start-macro replay path; the hold is in test_start_hold.py."""

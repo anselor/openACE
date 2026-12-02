@@ -9,7 +9,7 @@ and RECOVER handle correction. Temperature ramps remain an emulator model.
 import jinja2
 import pytest
 import time
-from tests.klipper.test_full_extra import rig
+from tests.klipper.test_full_extra import rig, replay_start_policy  # noqa: F401
 from tests.klipper.ace_reconnect import recover_after_reconnect
 from tests.klipper.test_start_boundary import vendor_printer, START_LINE
 from tests.klipper.fake_klippy import FakeGCodeMacro
@@ -291,3 +291,8 @@ def test_final_readiness_wait_handles_fault_without_releasing_file(native_error,
         assert heater.base.target == 230.
         sd.run_sd_line(gcode, 'G1 X7 Y8')
         assert r.printer.lookup_object('gcode_move').gcode_position[:2] == [7., 8.]
+
+
+@pytest.fixture(autouse=True)
+def _replay_policy(replay_start_policy):
+    """RB-14: these tests cover the start-macro replay path; the hold is in test_start_hold.py."""

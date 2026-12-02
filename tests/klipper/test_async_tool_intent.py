@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 
 import pytest
-from tests.klipper.test_full_extra import rig
+from tests.klipper.test_full_extra import rig, replay_start_policy  # noqa: F401
 from tests.klipper.test_start_boundary import vendor_printer
 from openace.interfaces.faults import OpenACEFault, MOTION_UNRESOLVED, RETRY_AFTER_RECOVERY
 
@@ -219,3 +219,8 @@ def test_a_tool_typed_while_paused_does_not_change_what_resume_establishes(rig, 
     except Exception:
         pass
     assert host.resume_transaction.pending.required_tool == 0
+
+
+@pytest.fixture(autouse=True)
+def _replay_policy(replay_start_policy):
+    """RB-14: these tests cover the start-macro replay path; the hold is in test_start_hold.py."""

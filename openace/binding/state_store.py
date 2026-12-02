@@ -81,17 +81,38 @@ class StateStore:
         return result if key is None else result.get(key, {})
 
     def setting_origins(self, kind, key):
+        return self.all_setting_origins(kind, (key,))[key]
+
+    def all_setting_origins(self, kind, keys):
+        """`setting_origins` for many keys at once. The configured registrations are validated ONCE
+        here: per key, that validation covered every unit, so a status build asking per setting per
+        unit was quadratic in units (REL-03)."""
+        if kind not in ("registration", "source"):
+            raise ValueError("setting kind must be registration or source")
+        result = {}
+        if not keys:
+            return result   # nothing is validated for nothing asked: a status with no units never raises here
         if kind == "registration":
             stored, overrides = self.registrations, self.registration_overrides
-            origins = {name: "config" for name in self._registrations_with_overrides({}).get(key, {})}
-        elif kind == "source":
-            stored, overrides = self.source_settings, self.source_overrides
-            origins = {}
+            configured = self._registrations_with_overrides({})
         else:
-            raise ValueError("setting kind must be registration or source")
-        origins.update({name: "persisted" for name in stored.get(key, {})})
-        origins.update({name: "config" for name in overrides.get(key, {})})
-        return origins
+            stored, overrides, configured = self.source_settings, self.source_overrides, {}
+        for key in keys:
+            origins = {name: "config" for name in configured.get(key, {})}
+            origins.update({name: "persisted" for name in stored.get(key, {})})
+            origins.update({name: "config" for name in overrides.get(key, {})})
+            result[key] = origins
+        return result
+
+    def settings_inputs(self):
+        """Everything effective settings, their origins and the slot inventory are computed from.
+
+        Each is REPLACED when it changes and never edited in place (edits build a candidate from
+        copies and `apply_*`/`load_document` assign the result), so an unchanged tuple, compared item
+        by item with `is`, means unchanged settings. A cache keyed on this must hold the tuple itself:
+        holding the objects keeps their ids from being reused."""
+        return (self.registrations, self.source_settings, self.registration_overrides,
+                self.source_overrides, self._legacy_units, self.topology, self.topology.units)
 
     def _config_topology(self, registrations, sources):
         effective = self._registrations_with_overrides(registrations)

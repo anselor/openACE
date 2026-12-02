@@ -27,6 +27,14 @@ class Reservations:
         if keys and self._on_change is not None:
             self._on_change("release", op_id, keys)
 
+    def release_keys(self, keys: Iterable[str], op_id: str) -> None:
+        """Give back only `keys` (those `op_id` holds), keeping the rest of its reservation."""
+        keys = [k for k in keys if self._held.get(k) == op_id]
+        for k in keys:
+            del self._held[k]
+        if keys and self._on_change is not None:
+            self._on_change("release", op_id, keys)
+
     def holder(self, key: str) -> Optional[str]:
         return self._held.get(key)
 
