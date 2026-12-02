@@ -42,6 +42,8 @@ class StateStore:
         # Per unit: the dryer target a person had set before openACE lowered it for a print (see
         # persistence.RuntimeState.dryer_derated).
         self.dryer_derated = {}  # type: Dict[str, dict]
+        # DRY-01: user drying profiles and each unit's humidity-drying plan (persistence.RuntimeState.drying).
+        self.drying = {}  # type: Dict[str, dict]
         self.loaded = LoadedRegistry(list(topology.heads))
         self.layout = "head_major"
         self.config_revision = 0
@@ -322,6 +324,17 @@ class StateStore:
         self.tip_profiles = dict(st.tip_profiles)
         self.loaded.restore_strands(st.strands)
         self.dryer_derated = {u: dict(v) for u, v in st.dryer_derated.items() if u in self.topology.units}
+        plans = {}
+        for unit_id, record in sorted((st.drying.get("plans") or {}).items()):
+            if unit_id not in self.topology.units:
+                warnings.append("dropped the drying plan of unknown unit %s" % unit_id)
+                continue
+            plans[unit_id] = copy.deepcopy(record)
+            if self.dryer_derated.pop(unit_id, None) is not None:
+                # One owner per unit (DRY-01 §2): a unit with a plan belongs to the plan.
+                warnings.append("dropped the dryer derate record of %s: a drying plan owns that unit" % unit_id)
+        self.drying = {"profiles": copy.deepcopy(st.drying.get("profiles") or {}), "plans": plans} \
+            if st.drying else {}
         self.loaded.demote_to_persisted()
         self.layout = st.layout
         self.document_status = "ok"
@@ -339,7 +352,8 @@ class StateStore:
                             copy.deepcopy(self.registrations), copy.deepcopy(self.source_settings),
                             dict(self.unit_letters), copy.deepcopy(self.slot_distances),
                             self.loaded.parked_records(), copy.deepcopy(self.tip_profiles),
-                            self.loaded.strand_records(), copy.deepcopy(self.dryer_derated))
+                            self.loaded.strand_records(), copy.deepcopy(self.dryer_derated),
+                            copy.deepcopy(self.drying))
 
     # ----- learned slot distances (RB-25; persist first, then cache-only apply) -----
     @staticmethod
@@ -431,7 +445,8 @@ class StateStore:
                                              copy.deepcopy(self.registrations), copy.deepcopy(self.source_settings),
                                              assign_unit_letters(self.unit_letters, topology.units),
                                              distances, parked, copy.deepcopy(self.tip_profiles),
-                                             self.loaded.strand_records(), copy.deepcopy(self.dryer_derated))))
+                                             self.loaded.strand_records(), copy.deepcopy(self.dryer_derated),
+                            copy.deepcopy(self.drying))))
 
     def apply(self, topology, default_map, identities, unit_names, layout, revision: int) -> None:
         topology.rebuild_routes(default_map.assigned().values())

@@ -210,6 +210,12 @@ class Lifecycle:
                 restore()                           # a dryer lowered for a print that no longer feeds
             except Exception:
                 logging.exception("openace: restoring a lowered dryer failed")
+        derate = getattr(self.host, "derate_dryers_for_print", None)
+        if derate is not None:
+            try:
+                derate()                            # a print that started already loaded is capped too
+            except Exception:
+                logging.exception("openace: lowering a dryer for the print failed")
         return eventtime + self.host.config.job_poll_interval
 
     def _mark_unestablished(self, print_state, detail=None):

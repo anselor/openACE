@@ -3,6 +3,7 @@
 This file is the only place that touches Klipper objects. Everything it decides is decided by a pure
 function in openace/binding/ or openace/model/; this module translates, registers and marshals threads.
 """
+import copy
 import functools
 import importlib
 import importlib.util
@@ -50,10 +51,13 @@ from openace.model.unit_settings import DEFAULT_FEEDER_HOLD_MM
 from openace.binding.state_store import StateStore                                   # noqa: E402
 from openace.binding.status import blocked_tools, build_status, hand_loaded_heads                                     # noqa: E402
 from openace.binding.unit_identity import overlay_unit                              # noqa: E402
-from openace.drivers.runtime import AceConfig                                        # noqa: E402
+from openace.drivers.runtime import AceConfig, MOTION_AFTER_STOP_FAULT               # noqa: E402
 from openace.interfaces.printer import PrinterHead, PrinterHeads, missing_printer_methods  # noqa: E402
 from openace.model.loaded import Evidence, FilamentIdentity, HeadLoad                  # noqa: E402
 from openace.model import drying                                                    # noqa: E402
+from openace.model import drying_plan                                               # noqa: E402
+from openace.drivers.profiles import HumidityReading                                # noqa: E402
+from openace.model.labels import assign_unit_letters                               # noqa: E402
 from openace.model.maps import JobMap, resolve                                               # noqa: E402
 from openace.model.topology import DEFAULT_UNIT_SLOTS, Destination                                       # noqa: E402
 from openace.coordinator.tip_shaping import default_tip_book                       # noqa: E402
@@ -426,6 +430,15 @@ class OpenACE:
         self.tool_maps = _ToolMaps(self)
         self.dryer_status = UiPublication(self._dryer_content, time.monotonic)
         self._dryer_retargeting = set()                 # units with a dryer stop/start in flight
+        self._derate_attempts = {}                      # unit -> the cap last attempted (or "plan") this feeding episode (§2)
+        self._dryer_cap_seen = {}                       # unit -> (cap inputs, the feeding cap computed for them)
+        # DRY-01 humidity drying: one plan per unit, a settle tracker per dryer unit, one timer.
+        self._drying_plans = {}                         # unit id -> drying_plan.Plan
+        self._settle_trackers = {}                      # unit id -> drying_plan.SettleTracker
+        self._plan_cutting = set()                      # units whose in-flight flag a plan's cut-short holds
+        self._drying_timer = None
+        self._drying_boot_id = self._read_boot_id()
+        self._drying_save_warned = False
         self.dryer_status.MIN_INTERVAL_S = 2.0
         if self.printer.lookup_object("openace_dryer", None) is None:
             self.printer.add_object("openace_dryer", self.dryer_status)
@@ -566,6 +579,7 @@ class OpenACE:
         self._start_publication()
         self._publish()
         self._start_units()
+        self._start_drying()
         self._register_abort_endpoint()
         self.reactor.register_timer(self._settle_direct_heads, self.reactor.monotonic() + 3.0)
         self.reactor.register_timer(self._scan_candidates, self.reactor.monotonic() + 4.0)
@@ -587,6 +601,9 @@ class OpenACE:
         self._shut_down_background("klippy:disconnect")
 
     def _on_shutdown(self):
+        # DRY-01 §1.9: first, every drying plan is marked stopped and saved, so nothing heats again by
+        # itself after a fault shutdown.
+        self._drying_on_shutdown()
         self._shut_down_background("klippy:shutdown")
 
     def _on_shutdown_abort(self, reason):
@@ -708,6 +725,8 @@ class OpenACE:
         self._on_shutdown_abort(reason)
         self._stop_publication(reason)
         self._stop_lifecycle_poll(reason)
+        if getattr(self, "_drying_timer", None) is not None:
+            self.reactor.update_timer(self._drying_timer, self.reactor.NEVER)
         timer = getattr(self, "_hotplug_timer", None)
         if timer is not None:
             self.reactor.update_timer(timer, self.reactor.NEVER)   # a deliberate close is not reopened
@@ -2197,6 +2216,10 @@ class OpenACE:
                        "Prepare a directly-fed head for a filament you push in by hand (DONE=1 to confirm)")
         self._register("OPENACE_DRY", self.cmd_DRY, "Start a unit's dryer: UNIT= TEMP= MINUTES=")
         self._register("OPENACE_DRY_STOP", self.cmd_DRY_STOP, "Stop a unit's dryer: UNIT=")
+        self._register("OPENACE_DRY_PROFILE_SET", self.cmd_DRY_PROFILE_SET,
+                       "Save a drying profile: MATERIAL= [TEMP=] [HUMIDITY=] [MIN_HOURS=] [MAX_HOURS=]")
+        self._register("OPENACE_DRY_PROFILE_RESET", self.cmd_DRY_PROFILE_RESET,
+                       "Go back to the built-in drying profile: MATERIAL=")
         self._register("OPENACE_LOADED_DIRECT", self.cmd_LOADED_DIRECT,
                        "Record a hand-fed head as loaded (sensor checked); moves and heats nothing")
         self._register("OPENACE_UNLOADED_DIRECT", self.cmd_UNLOADED_DIRECT,
@@ -2406,6 +2429,8 @@ class OpenACE:
             block = self._dryer_policy(unit_id, limits)
             if block is not None:
                 units[unit_id]["policy"] = block
+            plan = self._drying_plans.get(unit_id)
+            units[unit_id]["plan"] = plan.status() if plan is not None else None
         return {"schema": 1, "session": str(self.session_id), "units": units}
 
     def _dryer_policy(self, unit_id, limits=None):
@@ -2435,35 +2460,101 @@ class OpenACE:
                     feeding = True
         return drying.policy(present, int(low), int(high), int(longest), feeding)
 
+    def _feeding_units(self):
+        """Units a print is feeding from now: cheap (the loaded registry only, no identity walk)."""
+        if not self.job_active:
+            return set()
+        units = set()
+        for load in self.store.loaded.all().values():
+            d = load.destination
+            if load.state == "loaded" and d is not None and not d.is_direct:
+                units.add(d.unit)
+        return units
+
+    def _dryer_cap_inputs(self, unit_id):
+        """What a unit's print cap depends on, cheaply: which unit it is and, per slot, whether it reads
+        present and what material it holds. The cap cache is valid only while this is unchanged (a
+        spool put in or taken out, a material set, another unit at that id). No identity walk."""
+        identities = self.store.identities
+        slots = []
+        for key, there in sorted(self._publication_presence().items()):
+            if key.split(":")[0] == unit_id:
+                held = identities.get(key)
+                slots.append((key, there, getattr(held, "material", None)))
+        return self._unit_identity_key(unit_id), tuple(slots)
+
     def derate_dryers_for_print(self):
         """A print is now feeding from a unit whose dryer is set hotter than filament should sit at
         while gripped in a feeder: lower it, keeping the time that was left (owner, 2026-11-27, after
         Bambu). The unit only accepts a new setting when stopped, so this stops it and starts it again
-        at the lower temperature once it reports stopped. Nothing waits on it."""
-        if not self.job_active:
-            return
-        for unit_id in sorted(self.units):
+        at the lower temperature once it reports stopped. Nothing waits on it.
+
+        Runs on every job poll (DRY-01 §2), so a print that starts with filament already loaded is
+        capped too, and it is cheap first: the cached dryer row and the last cap computed for the same
+        inputs (`_dryer_cap_inputs`) decide whether `_dryer_policy` (which walks identities) is needed at
+        all. A cap is attempted once per feeding episode, and again whenever the cap falls below the last
+        one attempted (a cooler spool put into another slot mid-print). The episode's cache and attempts
+        are forgotten when it ends, so the next print starts afresh. A unit with a humidity plan belongs
+        to the plan (its next tick is brought forward instead)."""
+        feeding = self._feeding_units()
+        for table in (self._derate_attempts, self._dryer_cap_seen):
+            for unit_id in list(table):
+                if unit_id not in feeding:
+                    del table[unit_id]                    # that feeding episode is over
+        for unit_id in sorted(feeding):
             if unit_id in self._dryer_retargeting:
                 continue                                  # a stop/start for it is in flight
+            plan = self._drying_plans.get(unit_id)
+            if plan is not None and plan.watching:
+                # A plan owns the unit: its cap, or a run a disconnect left behind, which the plan stops
+                # (verified, §5). Lowering that run would make the watch take it for a person's dryer.
+                if self._derate_attempts.get(unit_id) != "plan":
+                    self._derate_attempts[unit_id] = "plan"
+                    if self._drying_timer is not None:
+                        self.reactor.update_timer(self._drying_timer, self.reactor.monotonic())
+                continue
+            if self._derate_attempts.get(unit_id) == "plan":
+                del self._derate_attempts[unit_id]        # the plan has ended: the cap is ours again
             driver = self._dryer_driver(unit_id)
-            block = self._dryer_policy(unit_id)
-            if driver is None or block is None or not block["feeding"]:
+            if driver is None:
                 continue
             try:
                 row = driver.dryer_status()
             except Exception:
                 continue
             target, left = row.get("target_c"), row.get("remaining_minutes")
-            cap = block["feeding_limit"]
-            if row.get("state") not in ("starting", "keeping") or target is None or target <= cap:
+            if row.get("state") not in ("starting", "keeping") or target is None:
                 continue
+            inputs = self._dryer_cap_inputs(unit_id)
+            seen = self._dryer_cap_seen.get(unit_id)
+            if seen is not None and seen[0] == inputs and (target <= seen[1]
+                                                           or self._derate_attempts.get(unit_id) == seen[1]):
+                continue                                  # cheap: at or below the cap for these spools, or
+                                                          # that cap was already tried (it may have given up)
+            block = self._dryer_policy(unit_id)
+            if block is None or not block["feeding"]:
+                continue
+            cap = int(block["feeding_limit"])
+            self._dryer_cap_seen[unit_id] = (inputs, cap)
+            if target <= cap:
+                continue
+            tried = self._derate_attempts.get(unit_id)
+            if isinstance(tried, int) and cap >= tried:
+                continue                                  # this cap was tried this episode (it may have failed)
+            # Recorded before anything is sent: a send that raises is not repeated on every poll.
+            self._derate_attempts[unit_id] = cap
             minutes = max(1, int(math.ceil(left or 1)))
-            self.gcode.respond_info(self._say("openace: %s dryer lowered from %d C to %d C while this print "
-                                              "feeds from it" % (unit_id, int(round(target)), cap)))
+            label = self._unit_label(unit_id)
             # What the person had set, so it comes back when this print stops feeding from the unit
-            # (hardware 2026-12-01: after CANCEL_PRINT ACE B stayed at the lowered 40 C).
-            self._set_dryer_derated(unit_id, {"nominal": int(round(target)), "cap": int(cap)})
-            self._retarget_dryer(driver, unit_id, int(cap), minutes, "lowering")
+            # (hardware 2026-12-01: after CANCEL_PRINT ACE B stayed at the lowered 40 C). A second lowering
+            # in the same print keeps the person's temperature, not openACE's first cap.
+            record = self.store.dryer_derated.get(unit_id)
+            nominal = (record["nominal"] if record is not None and record.get("cap") == int(round(target))
+                       else int(round(target)))
+            self.gcode.respond_info("openace: %s dryer lowered from %d C to %d C while this print feeds from it"
+                                    % (label, int(round(target)), cap))
+            self._set_dryer_derated(unit_id, {"nominal": nominal, "cap": cap})
+            self._retarget_dryer(driver, unit_id, cap, minutes, "lowering")
 
     def _set_dryer_derated(self, unit_id, record):
         """Remember (or, with None, forget) what openACE lowered a unit's dryer from, on disk too, so a
@@ -2487,9 +2578,12 @@ class OpenACE:
         """The unit only accepts a new setting when stopped: stop it, then start it again at
         `temperature` for `minutes` once it reports stopped. Nothing waits on it.
 
-        A lowering (the print-time derate to a material cap, `restoring` False) that is refused or
-        raises is tried once more at the cap, never at the hotter target it had: a print feeds from
-        the unit. If that fails too, the dryer is left off and the console says so once.
+        `what` says which: "lowering" (the print-time derate to a material cap), "restoring" (with
+        `restoring` True) or "starting" (OPENACE_DRY's timer replacing a plan on a running unit).
+
+        A lowering that is refused or raises is tried once more at the cap, never at the hotter target
+        it had: a print feeds from the unit. If that fails too, the dryer is left off and the console
+        says so once. A refused timer start leaves the dryer off and says so; it is not a print lowering.
 
         `restoring`: a restore to the person's target, `previous` being the lowered target. If a print
         has started feeding from the unit again meanwhile, it goes back at the lowered target instead,
@@ -2524,20 +2618,19 @@ class OpenACE:
                 if again:
                     logging.warning("openace: lowering the %s dryer to %d C failed (%s, then %s)",
                                     unit_id, target, why, again)
-                    self.gcode.respond_info(self._say(
-                        "openace: %s dryer could not be lowered to %d C for the print; left off"
-                        % (unit_id, target)))
+                    self._drying_alert("%s's dryer could not be set to %d °C for this print, so it is off."
+                                       % (self._unit_label(unit_id), target))
                 return
             if previous is not None:
                 again = start(previous)               # a restore: back to the lowered target, cooler
                 self.gcode.respond_info(self._say(
                     "openace: %s dryer could not be set to %d C (%s); %s" % (
-                        unit_id, target, why,
+                        self._unit_label(unit_id), target, why,
                         "left at %d C" % previous if not again else
                         "it could not go back to %d C either (%s) and is off" % (previous, again))))
                 return
             self.gcode.respond_info(self._say("openace: %s dryer could not be set to %d C (%s); it "
-                                              "is off" % (unit_id, target, why)))
+                                              "is off" % (self._unit_label(unit_id), target, why)))
 
         def step(eventtime):
             try:
@@ -2546,7 +2639,7 @@ class OpenACE:
                 logging.exception("openace: %s the dryer on %s failed", what, unit_id)
                 return self.reactor.NEVER
             if stopped:
-                target, lowering = temperature, not restoring
+                target, lowering = temperature, what == "lowering"
                 if restoring and previous is not None:
                     block = self._dryer_policy(unit_id)
                     if block is not None and block["feeding"]:
@@ -2558,7 +2651,21 @@ class OpenACE:
                 self.dryer_status._at = None
                 return self.reactor.NEVER
             if eventtime > deadline:
-                logging.warning("openace: %s dryer did not report stopped; left off", unit_id)
+                logging.warning("openace: %s dryer did not report stopped; gave up", unit_id)
+                if what == "starting":
+                    self._drying_alert("%s's dryer did not stop, so the new drying time was not started."
+                                       % self._unit_label(unit_id))
+                elif not restoring:
+                    # One alert that says what the person can do; not retried at this cap this feeding
+                    # episode (`_derate_attempts` holds it).
+                    try:
+                        hot = driver.dryer_status().get("target_c")
+                    except Exception:
+                        hot = None
+                    self._drying_alert("%s's dryer could not be lowered for the print; it is still at %s. "
+                                       "Stop drying on the screen if this spool is printing."
+                                       % (self._unit_label(unit_id), "%d °C" % int(round(hot))
+                                          if hot is not None else "its drying temperature"))
                 return self.reactor.NEVER
             return eventtime + 1.0
 
@@ -2595,6 +2702,10 @@ class OpenACE:
         for unit_id in sorted(derated):
             if unit_id in self._dryer_retargeting:
                 continue                                  # a stop/start for it is in flight
+            plan = self._drying_plans.get(unit_id)
+            if plan is not None and plan.watching:
+                self._set_dryer_derated(unit_id, None)    # a plan owns the unit (§2, §5)
+                continue
             record = dict(derated[unit_id])
             driver = self._dryer_driver(unit_id)
             if driver is None:
@@ -2602,6 +2713,8 @@ class OpenACE:
             block = self._dryer_policy(unit_id)
             if block is not None and block["feeding"]:
                 continue                                  # a print still feeds from it
+            self._derate_attempts.pop(unit_id, None)      # that feeding episode is over
+            self._dryer_cap_seen.pop(unit_id, None)
             self._set_dryer_derated(unit_id, None)
             try:
                 row = driver.dryer_status()
@@ -2617,8 +2730,8 @@ class OpenACE:
             if nominal <= record["cap"]:
                 continue
             minutes = max(1, int(math.ceil(left or 1)))
-            self.gcode.respond_info(self._say("openace: %s dryer back to %d C; no print feeds from it now"
-                                              % (unit_id, nominal)))
+            self.gcode.respond_info("openace: %s dryer back to %d C; no print feeds from it now"
+                                    % (self._unit_label(unit_id), nominal))
             self._retarget_dryer(driver, unit_id, nominal, minutes, "restoring", previous=record["cap"],
                                  restoring=True)
 
@@ -2626,8 +2739,13 @@ class OpenACE:
         unit_id = gcmd.get("UNIT")
         driver = self._dryer_driver(unit_id)
         if driver is None:
-            raise gcmd.error("openace: %s: unit %s is not connected or has no dryer control" % (name, unit_id))
+            raise gcmd.error("openace: %s: %s is not connected or has no dryer control"
+                             % (name, self._named_unit(unit_id)))
         self._operation_id(gcmd)                      # ID= is accepted; a dryer request has no progress row
+        plan = self._drying_plans.get(unit_id)
+        if plan is not None and plan.orphan_run is not None:
+            plan.forget_left_behind()                 # the person has the dryer now (§5)
+            self._save_drying()
         answered = []
         submitted = driver.set_dryer(temperature, minutes, answered.append)
         if not submitted.ok:
@@ -2641,43 +2759,461 @@ class OpenACE:
         self.dryer_status._at = None                  # show the new state on the next read
         return unit_id
 
+    def _dry_temperature(self, gcmd, unit_id, block, material, requested):
+        """(nominal, effective, note) for an OPENACE_DRY request under the unit's policy `block`. The
+        materials in the unit decide what it may be heated to (owner, 2026-11-27); checked here, against
+        the slots as they are now, so the console is protected like the screen."""
+        nominal, effective, why = drying.resolve(block, material, requested)
+        if why == "limit":
+            held = self.identity_view().get(block["limited_by"]) if block["limited_by"] else None
+            what = (getattr(held, "material", "") or "filament with no material set") if block["limited_by"] else ""
+            where = ""
+            if block["limited_by"]:
+                unit, slot = block["limited_by"].split(":")
+                where = ", set by slot %s (%s)" % (slot_label(self.store.unit_letters, unit, int(slot)), what)
+            raise gcmd.error("openace: OPENACE_DRY refused: %d C is above this unit's limit of %d C%s"
+                             % (requested, block["limit"], where or " (the unit's maximum)"))
+        if why:
+            raise gcmd.error("openace: OPENACE_DRY refused: %s" % why)
+        note = ""
+        if effective < nominal:
+            note = " (lowered from %d C while a print is feeding from this unit)" % nominal
+        return nominal, effective, note
+
     def cmd_DRY(self, gcmd):
-        """Start a unit's dryer. The spool is never rotated (no auto-roll). Refused when the unit is
-        already drying or reports a dryer fault: stop it and look at the status first."""
-        minutes = gcmd.get_int("MINUTES", minval=1)
+        """Start a unit's dryer. The spool is never rotated (no auto-roll).
+
+        `MINUTES=` alone dries for a set time, as before; refused when the unit is already drying or
+        reports a dryer fault (stop it and look at the status first). `HUMIDITY=<level %>` and/or
+        `MODE=until_dry|keep_dry` start a humidity plan (DRY-01). On a unit that already has a plan the
+        request replaces it: the person always wins."""
+        unit_id = gcmd.get("UNIT")
+        mode = str(gcmd.get("MODE", "") or "").strip().lower()
+        level = gcmd.get_int("HUMIDITY", None, minval=drying.LEVEL_RANGE[0], maxval=drying.LEVEL_RANGE[1])
+        if mode and mode not in ("timer", "until_dry", "keep_dry"):
+            raise gcmd.error("openace: OPENACE_DRY: MODE is timer, until_dry or keep_dry")
+        if not mode:
+            mode = "until_dry" if level is not None else "timer"
+        if mode == "timer" and level is not None:
+            raise gcmd.error("openace: OPENACE_DRY: HUMIDITY= needs MODE=until_dry or MODE=keep_dry")
         requested = gcmd.get_int("TEMP", None, minval=1)
         material = gcmd.get("MATERIAL", None)
         if requested is not None and material is not None:
             raise gcmd.error("openace: OPENACE_DRY takes TEMP or MATERIAL, not both")
+        if mode != "timer":
+            self._start_drying_plan(gcmd, unit_id, mode, level, material, requested)
+            return
+        minutes = gcmd.get_int("MINUTES", minval=1)
         temperature, note = requested, ""
-        block = self._dryer_policy(gcmd.get("UNIT"))
+        block = self._dryer_policy(unit_id)
         if block is not None:
-            # The materials in the unit decide what it may be heated to (owner, 2026-11-27); checked
-            # here, against the slots as they are now, so the console is protected like the screen.
-            nominal, effective, why = drying.resolve(block, material, requested)
-            if why == "limit":
-                unit_id, slot = (block["limited_by"] or ":0").split(":") if block["limited_by"] else ("", "0")
-                held = self.identity_view().get(block["limited_by"]) if block["limited_by"] else None
-                what = (getattr(held, "material", "") or "filament with no material set") if block["limited_by"] else ""
-                raise gcmd.error(
-                    "openace: OPENACE_DRY refused: %d C is above this unit's limit of %d C%s"
-                    % (requested, block["limit"],
-                       ", set by slot %s (%s)" % (slot_label(self.store.unit_letters, unit_id, int(slot)), what)
-                       if block["limited_by"] else " (the unit's maximum)"))
-            if why:
-                raise gcmd.error("openace: OPENACE_DRY refused: %s" % why)
-            temperature = effective
-            if effective < nominal:
-                note = " (lowered from %d C while a print is feeding from this unit)" % nominal
+            _nominal, temperature, note = self._dry_temperature(gcmd, unit_id, block, material, requested)
         elif temperature is None:
             raise gcmd.error("openace: OPENACE_DRY needs TEMP: this unit's limits are not known")
+        plan = self._drying_plans.get(unit_id)
+        if plan is not None and plan.active:
+            # A timer replaces the plan. The unit only takes a new setting when stopped: stop it, then
+            # start the timer once it reports stopped. Nothing waits on it.
+            self._end_drying_plan(unit_id, "replaced")
+            driver = self._dryer_driver(unit_id)
+            if driver is None:
+                raise gcmd.error("openace: OPENACE_DRY: %s is not connected or has no dryer control"
+                                 % self._named_unit(unit_id))
+            state = (driver.dryer_status() or {}).get("state")
+            if state in ("starting", "keeping", "stopping"):
+                self._retarget_dryer(driver, unit_id, temperature, minutes, "starting")
+                gcmd.respond_info(self._relabel("openace: %s drying at %d C for %d minutes once the current "
+                                                "run has stopped%s" % (unit_id, temperature, minutes, note)))
+                return
         unit_id = self._dryer_command(gcmd, "OPENACE_DRY", temperature, minutes)
         gcmd.respond_info(self._relabel("openace: %s drying at %d C for %d minutes%s"
                                         % (unit_id, temperature, minutes, note)))
 
     def cmd_DRY_STOP(self, gcmd):
+        """Stop a unit's dryer, and end its humidity plan if it has one."""
+        self._end_drying_plan(gcmd.get("UNIT"), "stopped")
         unit_id = self._dryer_command(gcmd, "OPENACE_DRY_STOP", 0, 0)
         gcmd.respond_info(self._relabel("openace: %s dryer stopped" % unit_id))
+
+    # ----------------------------------------------------------------- humidity drying (DRY-01)
+    @staticmethod
+    def _boottime():
+        """The boot clock: survives a Klipper restart and does not jump when the wall clock is set."""
+        try:
+            return time.clock_gettime(time.CLOCK_BOOTTIME)
+        except (AttributeError, OSError, ValueError):
+            pass
+        try:
+            with open("/proc/uptime") as handle:
+                return float(handle.read().split()[0])
+        except (OSError, ValueError, IndexError):
+            return time.monotonic()
+
+    @staticmethod
+    def _read_boot_id():
+        try:
+            with open("/proc/sys/kernel/random/boot_id") as handle:
+                return handle.read().strip()
+        except OSError:
+            return ""
+
+    def _unit_label(self, unit_id):
+        """"ACE B": a unit's label for a person, also for a unit that has no letter assigned yet."""
+        letters = self.store.unit_letters
+        if unit_id not in letters:
+            letters = assign_unit_letters(letters, set(self.store.topology.units) | {unit_id})
+        return "ACE %s" % letters[unit_id]
+
+    def _named_unit(self, unit_id):
+        """A configured unit by its label; a UNIT= that names no unit is quoted as it was typed."""
+        if unit_id in self.store.topology.units:
+            return self._unit_label(unit_id)
+        return "unit %s" % unit_id
+
+    @staticmethod
+    def _humidity_reading(row):
+        """The H1 outcome the unit's dryer status carries, or None (the gate is closed)."""
+        reading = row.get("humidity_reading")
+        if not isinstance(reading, dict):
+            return None
+        return HumidityReading(reading["source"], float(reading["resolution_rh"]), int(reading["min_samples"]))
+
+    def _unit_fault(self, unit_id):
+        """The unit's own fault text while it is connected (`UnitSnapshot.fault`), or None."""
+        driver = self._dryer_driver(unit_id)
+        try:
+            snap = driver.snapshot() if driver is not None else None
+        except Exception:
+            return None
+        if snap is None or not snap.connected or not snap.fault or snap.fault == MOTION_AFTER_STOP_FAULT:
+            return None                     # motion after a stop is a feed matter, not a dryer fault (§1.10)
+        return snap.fault
+
+    def _drying_fault(self, unit_id, row):
+        """§1.10: why no humidity plan may start on this unit now, in words, or ""."""
+        label = self._unit_label(unit_id)
+        if row.get("state") in ("ptc_error", "ntc_error"):
+            return "%s's dryer reports a heater fault; it needs a power cycle." % label
+        if row.get("abnormal"):
+            return ("%s's dryer reports a status openACE does not recognise, so it cannot dry now. Check the "
+                    "unit, then try again." % label)
+        fault = self._unit_fault(unit_id)
+        if fault:
+            return "%s reports an error (%s), so it cannot dry now. Try again once it is cleared." % (label, fault)
+        return ""
+
+    def _present_families(self, unit_id):
+        """The material families of the slots that read present ("" for a slot with no material set), or
+        None while any of the unit's slots has not been read (a plan waits for it, §4)."""
+        presence = {k: v for k, v in self._publication_presence().items() if k.split(":")[0] == unit_id}
+        if not presence or any(there is None for there in presence.values()):
+            return None
+        identities = self.identity_view()
+        families = set()
+        for key, there in presence.items():
+            if there is True:
+                families.add(drying.family(getattr(identities.get(key), "material", None)) or "")
+        return sorted(families)
+
+    def _unit_identity_key(self, unit_id):
+        """Which physical unit is at this id (`UnitSnapshot.device.key`), or None until it is identified."""
+        try:
+            driver = self._dryer_driver(unit_id) or self.units[unit_id].driver
+            device = driver.snapshot().device
+        except Exception:
+            failed = self.__dict__.setdefault("_identity_read_failed", set())
+            if unit_id not in failed:               # said once per unit, not on every poll
+                failed.add(unit_id)
+                logging.exception("openace: the identity of %s could not be read", unit_id)
+            return None
+        key = getattr(device, "key", None)
+        return key if isinstance(key, str) and key else None
+
+    def _start_drying(self):
+        """At klippy:ready: load the saved plans (they resume once their unit is read, §4) and start the
+        one drying timer. A plan saved `stopped` (a fault shutdown, §1.9) stays stopped."""
+        bt = self._boottime()
+        for unit_id, record in sorted(((self.store.drying or {}).get("plans") or {}).items()):
+            try:
+                plan = drying_plan.Plan.from_record(record, self._drying_boot_id, bt)
+            except Exception:
+                logging.exception("openace: the saved drying plan of %s could not be read; dropped", unit_id)
+                continue
+            plan.label = self._unit_label(unit_id)
+            self._drying_plans[unit_id] = plan
+        self._drying_timer = self.reactor.register_timer(self._drying_tick,
+                                                         self.reactor.monotonic() + drying_plan.TICK_S)
+
+    def _drying_tick(self, eventtime):
+        if self._background_stopped or self.printer.is_shutdown():
+            return self.reactor.NEVER
+        try:
+            self._drying_pass()
+        except Exception:
+            logging.exception("openace: the drying tick failed")
+        return eventtime + drying_plan.TICK_S
+
+    def _drying_pass(self):
+        """One tick: every dryer unit's reading feeds its settle tracker (cheap: the cached row), and
+        each active plan is ticked. Nothing blocks."""
+        bt = self._boottime()
+        save = False
+        for unit_id in sorted(self.units):
+            driver = self._dryer_driver(unit_id)
+            if driver is None:
+                continue
+            try:
+                row = driver.dryer_status()
+            except Exception:
+                continue
+            if not row.get("supported"):
+                continue
+            tracker = self._settle_trackers.setdefault(unit_id, drying_plan.SettleTracker())
+            tracker.observe(bt, row.get("state") if row.get("connected") else "unknown",
+                            row.get("temperature_c"), row.get("humidity_percent"))
+            plan = self._drying_plans.get(unit_id)
+            if plan is None or not plan.watching:
+                continue                                  # (watching: active, or a run left behind, §5)
+            if unit_id in self._dryer_retargeting and unit_id not in self._plan_cutting:
+                continue                                  # a stop/start for it is in flight
+            save = self._tick_plan(unit_id, plan, driver, row, tracker, bt) or save
+        if save or any(p.save_due(bt) for p in self._drying_plans.values()):
+            self._save_drying(bt)
+
+    def _tick_plan(self, unit_id, plan, driver, row, tracker, bt):
+        """Tick one plan and carry out what it returns. An exception ends that plan (§1.8). The
+        in-flight flag its cut-short holds is released in `finally`, on every exit."""
+        try:
+            try:
+                plan.label = self._unit_label(unit_id)
+                plan.reading = self._humidity_reading(row)
+                actions = plan.tick(self._drying_observation(unit_id, plan, row, tracker, bt))
+                return self._drying_actions(unit_id, plan, driver, actions, bt)
+            except Exception:
+                logging.exception("openace: the drying plan of %s failed", unit_id)
+                return self._drying_internal_error(unit_id, plan, driver)
+        finally:
+            if plan.active and plan.cutting:
+                self._plan_cutting.add(unit_id)
+                self._dryer_retargeting.add(unit_id)
+            elif unit_id in self._plan_cutting:
+                self._plan_cutting.discard(unit_id)
+                self._dryer_retargeting.discard(unit_id)
+
+    def _drying_observation(self, unit_id, plan, row, tracker, bt):
+        connected = bool(row.get("connected"))
+        allowed, feeding = None, False
+        block = self._dryer_policy(unit_id, row.get("limits") or {})
+        if block is not None:
+            feeding = bool(block.get("feeding"))
+            allowed = min(block["limit"], block["feeding_limit"]) if feeding else block["limit"]
+        return drying_plan.Observation(
+            now=plan.now(bt), connected=connected, state=row.get("state") if connected else "unknown",
+            target_c=row.get("target_c"), remaining_min=row.get("remaining_minutes"),
+            duration_min=row.get("duration_minutes"), temp_c=row.get("temperature_c"),
+            rh=row.get("humidity_percent"), allowed_c=allowed, feeding=feeding,
+            identity=self._unit_identity_key(unit_id), families=self._present_families(unit_id),
+            settled=tracker.settled, room_c=tracker.room, settled_rh=tracker.rh,
+            dryer_abnormal=bool(row.get("abnormal")) if connected else False,
+            unit_fault=self._unit_fault(unit_id) if connected else None)
+
+    def _drying_alert(self, text):
+        """An alert in words, on the console (never a dialog), with labels, never ids."""
+        line = self._say("openace: %s" % text)
+        logging.warning("%s", line)
+        try:
+            self.gcode.respond_info(line)
+        except Exception:
+            logging.exception("openace: a drying alert could not be shown")
+
+    def _drying_actions(self, unit_id, plan, driver, actions, bt):
+        save = False
+        for action in actions:
+            kind = action[0]
+            if kind == "save":
+                # Saved before a start is sent (T7); a failed save is reported and the plan goes on.
+                self._save_drying(bt)
+            elif kind == "alert":
+                self._drying_alert(action[1])
+            elif kind in ("start", "stop"):
+                temperature, minutes = (int(action[1]), int(action[2])) if kind == "start" else (0, 0)
+
+                def answered(result, kind=kind):
+                    # "unknown": sent, but no answer (a lost acknowledgement) -- the plan reads the unit.
+                    plan.on_result(kind, result.get("state") == "acknowledged", result.get("reason") or "",
+                                   unanswered=result.get("state") == "unknown")
+                try:
+                    sent = driver.set_dryer(temperature, minutes, answered)
+                except Exception as exc:
+                    logging.exception("openace: the drying plan's %s on %s failed", kind, unit_id)
+                    plan.on_result(kind, False, str(exc), unanswered=True)   # it may have gone out
+                    continue
+                if not sent.ok:
+                    plan.on_result(kind, False, sent.reason or "refused")
+                self.dryer_status._at = None
+        return save
+
+    def _drying_internal_error(self, unit_id, plan, driver):
+        plan.end("internal error")
+        try:
+            driver.set_dryer(0, 0, lambda result: None)       # once, not waited on
+        except Exception:
+            logging.exception("openace: the stop after a drying error on %s failed", unit_id)
+        self._drying_alert("openACE stopped %s's drying after an internal error; the dryer may run until "
+                           "its current run ends." % self._unit_label(unit_id))
+        return True
+
+    def _save_drying(self, bt=None):
+        """Write the plans (and user profiles) with the rest of the saved state. A failed save is said
+        once; the plans go on in memory (T12)."""
+        bt = self._boottime() if bt is None else bt
+        plans = {unit_id: plan.record(bt) for unit_id, plan in sorted(self._drying_plans.items())}
+        state = dict(self.store.drying or {})
+        state["plans"] = plans
+        state.setdefault("profiles", {})
+        self.store.drying = state
+        if self.persistence != "ok" or self.editor.read_only_reason:
+            return False
+        try:
+            self._persist_candidate(self.store.to_literal(), self.store.config_revision)
+        except Exception as exc:
+            if not self._drying_save_warned:
+                self._drying_save_warned = True
+                self._drying_alert("drying plans could not be saved (%s); drying goes on, but a restart "
+                                   "now would lose it." % exc)
+            return False
+        self._drying_save_warned = False
+        for plan in self._drying_plans.values():
+            plan.saved(bt)
+        return True
+
+    def _drying_on_shutdown(self):
+        """§1.9: on a fault shutdown every plan stops starting runs (nothing is sent: a running run ends
+        by itself) and is saved `stopped`, so a restart does not heat again by itself."""
+        try:
+            stopped = False
+            for plan in self._drying_plans.values():
+                if plan.active:
+                    plan.end("printer shutdown")
+                    stopped = True
+            if stopped and not self._save_drying():
+                logging.warning("openace: drying plans were stopped at shutdown but could not be saved; "
+                                "they would resume after a restart")
+        except Exception:
+            logging.exception("openace: drying plans could not be stopped at shutdown")
+        if self._drying_timer is not None:
+            self.reactor.update_timer(self._drying_timer, self.reactor.NEVER)
+
+    def _end_drying_plan(self, unit_id, reason):
+        plan = self._drying_plans.get(unit_id)
+        if plan is None or not plan.active:
+            return False
+        plan.end(reason)
+        if unit_id in self._plan_cutting:
+            self._plan_cutting.discard(unit_id)
+            self._dryer_retargeting.discard(unit_id)
+        self._save_drying()
+        return True
+
+    def _start_drying_plan(self, gcmd, unit_id, mode, level, material, requested):
+        driver = self._dryer_driver(unit_id)
+        label = self._unit_label(unit_id)
+        if driver is None:
+            raise gcmd.error("openace: OPENACE_DRY: %s is not connected or has no dryer control" % label)
+        row = driver.dryer_status()
+        fault = self._drying_fault(unit_id, row)
+        if fault:
+            # No drying with a fault (§1.10); the unit's own fault text may carry an id.
+            raise gcmd.error(self._relabel("openace: %s" % fault))
+        if not row.get("humidity_supported"):
+            raise gcmd.error("openace: %s does not report humidity, so it can only dry for a set time. Choose "
+                             "a time on the Duration button, or use MINUTES=." % label)
+        limits = row.get("limits") or {}
+        block = self._dryer_policy(unit_id, limits)
+        if block is None:
+            raise gcmd.error("openace: OPENACE_DRY: %s's dryer limits are not known yet" % label)
+        nominal, _effective, _note = self._dry_temperature(gcmd, unit_id, block, material, requested)
+        name = material if material is not None else block["recommended"]
+        profile = drying.profile(name, limits["maximum_minutes"], (self.store.drying or {}).get("profiles"))
+        temp_c = nominal if requested is not None else min(profile["temp_c"], nominal)
+        min_min, max_min = profile["min_min"], profile["max_min"]
+        minutes = gcmd.get_int("MINUTES", None, minval=1, maxval=limits["maximum_minutes"])
+        if minutes is not None:
+            max_min = minutes
+            min_min = min(min_min, max_min)
+        level = profile["level_rh"] if level is None else level
+        identity, families = self._unit_identity_key(unit_id), self._present_families(unit_id)
+        if identity is None or families is None:
+            # The plan records which unit and which spools it dries; it is not started on a guess.
+            raise gcmd.error("openace: %s has not been read yet; try again in a moment." % label)
+        self._end_drying_plan(unit_id, "replaced")
+        self._set_dryer_derated(unit_id, None)            # one owner per unit (§2)
+        bt = self._boottime()
+        plan = drying_plan.Plan.new(mode, temp_c, level, min_min, max_min, identity, families,
+                                    self._drying_boot_id, bt)
+        plan.label = label
+        plan.reading = self._humidity_reading(row)
+        self._drying_plans[unit_id] = plan
+        self._save_drying(bt)
+        what = "until dry" if mode == "until_dry" else "and keeping dry"
+        gcmd.respond_info("openace: %s drying %s at %d C, level %d %%; if the printer loses touch with the "
+                          "dryer, it switches itself off within %d hours." % (label, what, temp_c, level,
+                                                                              drying_plan.RUN_MIN // 60))
+        if self._drying_timer is not None:
+            self.reactor.update_timer(self._drying_timer, self.reactor.monotonic())
+
+    def cmd_DRY_PROFILE_SET(self, gcmd):
+        """Save a user drying profile for a material family (saved state only, zero-config)."""
+        name = drying.family(gcmd.get("MATERIAL")) or str(gcmd.get("MATERIAL")).upper()
+        if name not in drying.TABLE:
+            raise gcmd.error("openace: OPENACE_DRY_PROFILE_SET: %s is not a known material family (%s)"
+                             % (name, ", ".join(sorted(drying.TABLE))))
+        low, high, longest = (15, 65, 1440)
+        current = drying.profile(name, longest, (self.store.drying or {}).get("profiles"))
+        temp_c = gcmd.get_int("TEMP", current["temp_c"])
+        level = gcmd.get_int("HUMIDITY", current["level_rh"])
+        min_h = gcmd.get_float("MIN_HOURS", None)
+        max_h = gcmd.get_float("MAX_HOURS", None)
+        if any(h is not None and not h > 0 for h in (min_h, max_h)):
+            raise gcmd.error("openace: OPENACE_DRY_PROFILE_SET: MIN_HOURS and MAX_HOURS must be above 0")
+        min_min = int(round(min_h * 60)) if min_h is not None else current["min_min"]
+        max_min = int(round(max_h * 60)) if max_h is not None else (current["max_min"] if min_h is None
+                                                                       else min(2 * min_min, longest))
+        why = drying.check_profile(name, temp_c, level, min_min, max_min, low, high, longest)
+        if why:
+            raise gcmd.error("openace: OPENACE_DRY_PROFILE_SET refused: %s" % why)
+        self._change_drying_profiles(gcmd, name, {"temp_c": temp_c, "level_rh": level, "min_min": min_min,
+                                                  "max_min": max_min})
+        gcmd.respond_info("openace: %s drying profile: %d C, level %d %%, %d to %d minutes"
+                          % (name, temp_c, level, min_min, max_min))
+
+    def cmd_DRY_PROFILE_RESET(self, gcmd):
+        name = drying.family(gcmd.get("MATERIAL")) or str(gcmd.get("MATERIAL")).upper()
+        if name not in drying.TABLE:
+            raise gcmd.error("openace: OPENACE_DRY_PROFILE_RESET: %s is not a known material family" % name)
+        self._change_drying_profiles(gcmd, name, None)
+        gcmd.respond_info("openace: %s drying profile is the built-in one again" % name)
+
+    def _change_drying_profiles(self, gcmd, name, entry):
+        before = copy.deepcopy(self.store.drying or {})
+        state = copy.deepcopy(before)
+        profiles = dict(state.get("profiles") or {})
+        if entry is None:
+            profiles.pop(name, None)
+        else:
+            profiles[name] = entry
+        state["profiles"] = profiles
+        state.setdefault("plans", {u: p.record(self._boottime()) for u, p in self._drying_plans.items()})
+        self.store.drying = state
+        if self.persistence != "ok" or self.editor.read_only_reason:
+            self.store.drying = before
+            raise gcmd.error("openace: drying profiles cannot be saved now: %s"
+                             % (self.editor.read_only_reason or "saved state is not writable"))
+        try:
+            self._persist_candidate(self.store.to_literal(), self.store.config_revision)
+        except Exception as exc:
+            self.store.drying = before
+            raise gcmd.error("openace: the drying profile could not be saved: %s" % exc)
 
     def cmd_LOADED_DIRECT(self, gcmd):
         """Record that a hand-fed head now holds filament. Nothing moves and no heater is touched.

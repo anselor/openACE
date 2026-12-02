@@ -38,7 +38,8 @@ def test_the_published_dryer_row_carries_humidity_or_null():
            "remaining_minutes": 0, "limits": {"minimum_c": 15, "maximum_c": 65, "maximum_minutes": 1440}}
     driver = types.SimpleNamespace(dryer_status=lambda: dict(row))
     host = types.SimpleNamespace(units={"ace0": None}, session_id=1, _DRYER_STATES=cls._DRYER_STATES,
-                                 _dryer_driver=lambda unit: driver, _dryer_policy=lambda unit, limits=None: None)
+                                 _dryer_driver=lambda unit: driver, _dryer_policy=lambda unit, limits=None: None,
+                                 _drying_plans={})
     out = cls._dryer_content(host)
     assert out["units"]["ace0"]["humidity"] == 38 and out["units"]["ace0"]["temp"] == 30
     json.dumps(out)

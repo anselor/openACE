@@ -38,6 +38,8 @@ def drying(r, monkeypatch, target=45, cap=40, minutes=120):
     monkeypatch.setattr(r.obj, "_dryer_driver", lambda unit_id: dryer if unit_id == "ace0" else None)
     monkeypatch.setattr(r.obj, "_dryer_policy", lambda unit_id, limits=None: {
         "feeding": feeding["ace0"] and r.obj.job_active, "feeding_limit": cap, "limit": 55})
+    monkeypatch.setattr(r.obj, "_feeding_units",
+                        lambda: {"ace0"} if feeding["ace0"] and r.obj.job_active else set())
     return dryer, feeding
 
 
@@ -154,6 +156,7 @@ def derating(r, monkeypatch, dryer, cap=40):
     monkeypatch.setattr(r.obj, "_dryer_driver", lambda unit_id: dryer if unit_id == "ace0" else None)
     monkeypatch.setattr(r.obj, "_dryer_policy", lambda unit_id, limits=None: {
         "feeding": r.obj.job_active, "feeding_limit": cap, "limit": 55})
+    monkeypatch.setattr(r.obj, "_feeding_units", lambda: {"ace0"} if r.obj.job_active else set())
     r.obj.job_active = True
 
 
@@ -180,7 +183,7 @@ def test_a_double_refused_lowering_leaves_the_dryer_off_with_one_labelled_messag
     assert dryer.state == "stop"
     said = [m for m in r.printer.lookup_object("gcode").responses if "could not" in m]
     assert len(said) == 1, said
-    assert "ACE A dryer could not be lowered to 40 C for the print; left off" in said[0], said
+    assert "ACE A's dryer could not be set to 40 °C for this print, so it is off." in said[0], said
     assert "ace0" not in said[0]
 
 
@@ -242,6 +245,9 @@ def test_the_in_flight_guard_clears_after_an_exception(rig, monkeypatch, where):
     assert "ace0" not in r.obj._dryer_retargeting
     broken["on"] = False
     dryer.state, dryer.target = "keeping", 45
+    r.obj.job_active = False                              # that feeding episode ends ...
+    r.obj.derate_dryers_for_print()
+    r.obj.job_active = True                               # ... and the next one may lower it again
     r.obj.derate_dryers_for_print()
     settle(r)
     assert dryer.target == 40, dryer.calls

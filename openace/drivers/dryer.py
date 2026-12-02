@@ -29,7 +29,11 @@ class DryerControl:
                                    maximum_minutes=limits[2]) if limits else None),
                       state='unknown', temperature_c=None, humidity_percent=None,
                       target_c=None, remaining_minutes=None, duration_minutes=None,
-                      sample_age_s=None)
+                      sample_age_s=None, abnormal=False,
+                      # DRY-01: whether this unit reports its box humidity, and what hardware run H1
+                      # established about that reading (None until H1 has passed).
+                      humidity_supported=bool(getattr(r.profile, 'dryer_humidity', False)),
+                      humidity_reading=self._reading(r.profile))
         if self.sample is not None:
             session, observed_at, values = self.sample
             if session == r.session.session:
@@ -38,6 +42,14 @@ class DryerControl:
                 if connected and age <= DRYER_FRESH_S:
                     result.update(deepcopy(values))
         return result
+
+    @staticmethod
+    def _reading(profile):
+        reading = getattr(profile, 'humidity_reading', None)
+        if reading is None:
+            return None
+        return dict(source=reading.source, resolution_rh=reading.resolution_rh,
+                    min_samples=reading.min_samples)
 
     def observe(self, raw):
         r = self.runtime
@@ -51,13 +63,17 @@ class DryerControl:
         # only a submessage that failed to decode is unknown (the decoder marks it so).
         reported = isinstance(dryer, dict)
         values = dict(state='unknown', target_c=None, remaining_minutes=None,
-                      duration_minutes=None, temperature_c=None, humidity_percent=None)
+                      duration_minutes=None, temperature_c=None, humidity_percent=None, abnormal=False)
         def number(value):
             return value if type(value) in (int, float) and math.isfinite(value) else None
         if reported:
             state = dryer.get('status')
             if state in ('stop','starting','keeping','stopping','ptc_error','ntc_error'):
                 values['state'] = state
+            else:
+                # A dryer status that is present but not a state openACE knows (undecodable, or an
+                # enum outside the known set): not normal, so no humidity plan may run (DRY-01 §1.10).
+                values['abnormal'] = True
             for key, source in (('target_c','target_temp'), ('remaining_minutes','remain_time'),
                                 ('duration_minutes','duration')):
                 values[key] = number(dryer.get(source))

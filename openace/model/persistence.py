@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import math
 from typing import Any, Dict, Tuple
 
+from .drying_plan import drying_state_from
 from .labels import valid_letter
 from .loaded import Evidence, FilamentIdentity, HeadLoad, route_key
 from .topology import Destination
@@ -30,12 +31,14 @@ SCHEMA_VERSION = 1
 # tube). Optional on read and additive on write.
 # 8 (2026-12-01): `dryer_derated` (per unit, the dryer target a person had set before openACE lowered it
 # for a print, and the lowered target), so it comes back after a restart too. Optional and additive.
-FEATURE_LEVEL = 8
+# 9 (2026-12-01): `drying` (DRY-01: user drying profiles and each unit's humidity-drying plan). Optional
+# and additive: a level-8 document loads with no plans and the built-in profiles.
+FEATURE_LEVEL = 9
 
 _ROOT_KEYS = {"schema", "features", "layout", "wiring", "default_map", "identities", "loads",
               "units", "unit_identities", "registrations", "source_settings",
               "unit_letters", "slot_distances", "parked", "tip_profiles", "strands",
-              "dryer_derated"}
+              "dryer_derated", "drying"}
 _STRAND_KEYS = {"unit", "slot"}
 _DRYER_DERATED_KEYS = {"nominal", "cap"}
 _DEST_KEYS = {"head", "unit", "slot"}
@@ -86,6 +89,8 @@ class RuntimeState:
     # Per unit: {"nominal", "cap"} -- the dryer target a person had set, and the lower one openACE set
     # while a print fed from that unit. Restored when no print feeds from it (dryer restore).
     dryer_derated: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    # DRY-01: {"profiles": {family: {...}}, "plans": {unit: plan record}} (model/drying_plan.py).
+    drying: Dict[str, Any] = field(default_factory=dict)
 
 
 def tip_profiles_from(records):
@@ -366,6 +371,7 @@ def to_document(state: RuntimeState) -> Dict[str, Any]:
         "tip_profiles": tip_profiles_from(state.tip_profiles),
         "strands": strands_from(state.strands),
         "dryer_derated": dryer_derated_from(state.dryer_derated),
+        "drying": drying_state_from(state.drying),
     }
 
 
@@ -448,7 +454,8 @@ def from_document(doc: Dict[str, Any]) -> RuntimeState:
                             _parked_from(doc.get("parked")),
                             tip_profiles_from(doc.get("tip_profiles")),
                             strands_from(doc.get("strands")),
-                            dryer_derated_from(doc.get("dryer_derated")))
+                            dryer_derated_from(doc.get("dryer_derated")),
+                            drying_state_from(doc.get("drying")))
     except PersistenceError:
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as e:

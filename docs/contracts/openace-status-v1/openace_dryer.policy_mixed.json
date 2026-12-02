@@ -13,12 +13,16 @@
           {
             "effective": 45,
             "material": "PLA",
+            "max_min": 720,
+            "min_min": 360,
             "minutes": 480,
             "temp": 45
           },
           {
             "effective": 45,
             "material": "PVA",
+            "max_min": 960,
+            "min_min": 480,
             "minutes": 480,
             "temp": 45
           }
@@ -44,12 +48,16 @@
           {
             "effective": 40,
             "material": "PLA",
+            "max_min": 720,
+            "min_min": 360,
             "minutes": 480,
             "temp": 45
           },
           {
             "effective": 40,
             "material": "PVA",
+            "max_min": 960,
+            "min_min": 480,
             "minutes": 480,
             "temp": 45
           }

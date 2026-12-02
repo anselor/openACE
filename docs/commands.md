@@ -112,7 +112,10 @@ always an id. Its answer says which letter the unit got ("ACE B registered (ace1
 | Command | Purpose | Slicer |
 |---|---|---|
 | `OPENACE_DRY UNIT= MINUTES= [TEMP=<c> \| MATERIAL=<name>]` | Start a unit's dryer. Give `TEMP` or `MATERIAL`, not both; with neither, openACE uses the setting it recommends for what is in the unit. The filament in the unit sets the limit: the unit may not be heated above the drying temperature of the lowest-temperature material present (PLA beside PETG holds the unit at PLA's 45 C), and a slot with no material set counts as the most cautious one. A `TEMP` above the limit is refused with the slot that sets it. While a print is feeding from the unit the temperature is lowered further, and a dryer already running hotter is lowered when the print starts. When the unit's own limits are not known, `TEMP` is required. Refused when the dryer is already running or reports a fault. The spool is not rotated. | no |
-| `OPENACE_DRY_STOP UNIT=` | Stop a unit's dryer. | no |
+| `OPENACE_DRY UNIT= [MATERIAL=\|TEMP=] HUMIDITY=<5-60> [MODE=until_dry\|keep_dry] [MINUTES=<max>]` | Dry by the unit's humidity reading (DRY-01). `HUMIDITY` is the level as it would read at room temperature (default from the material's drying profile, 20 %). `until_dry` stops once the box stays below the level, or when the humidity levels off above it, or after the material's usual time when the reading cannot decide; `keep_dry` then keeps the box dry, re-drying when it rises, at most 8 hours of heat a day, until stopped. `MINUTES` sets the maximum. Replaces any plan the unit has. Refused in words for a unit that reports no humidity (ACE 1), and while the unit reports a dryer fault, a dryer status openACE does not recognise, or an error of its own (no drying with a fault). If the printer loses touch with the dryer, it switches itself off within 2 hours. | no |
+| `OPENACE_DRY_STOP UNIT=` | Stop a unit's dryer and end its humidity plan. | no |
+| `OPENACE_DRY_PROFILE_SET MATERIAL= [TEMP=] [HUMIDITY=] [MIN_HOURS=] [MAX_HOURS=]` | Save your own drying profile for a material family (temperature within the material's ceiling, humidity 5-60 %, 0 < min <= max <= 24 h). | no |
+| `OPENACE_DRY_PROFILE_RESET MATERIAL=` | Go back to the built-in drying profile. | no |
 
 ## Configuration and topology (persisted)
 

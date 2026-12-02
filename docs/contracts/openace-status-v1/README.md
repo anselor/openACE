@@ -132,7 +132,7 @@ three strings; treat any other value as `"rest"`. Fixture: `openace_ui.slot_at_h
 
 ## `openace_dryer` — units with a controllable dryer
 
-`units: {"ace0": {state, target, temp, humidity, remaining_min, remaining_s, min, max, max_min}}`, whole numbers; `humidity` is the relative humidity in the box in percent, or null when the unit does not report one (hide the reading then, do not draw "-- %"); a unit
+`units: {"ace0": {state, target, temp, humidity, remaining_min, remaining_s, min, max, max_min, policy, plan}}`, whole numbers; `humidity` is the relative humidity in the box in percent, or null when the unit does not report one (hide the reading then, do not draw "-- %"); a unit
 without dryer control is absent. `remaining_s` (optional) is whole seconds and is present only inside the
 last hour (show mm:ss from it); above an hour it is null and `remaining_min` is the value to show as h:mm. `state`: `off`, `heating`, `holding`, `error`, `unknown` (no fresh
 reading). `min`/`max` are degrees C and `max_min` minutes: the limits a start must respect.
@@ -148,12 +148,48 @@ applied.
 | `limited_by` | The source (`ace0:1`) whose material sets `limit`, or null when the unit's own maximum does. A present slot with no material set counts as the most cautious material. |
 | `feeding`, `feeding_limit` | A print is feeding from this unit now; the ceiling applied while it does. |
 | `recommended` | The `choices[].material` to preselect, or null. |
-| `choices[]` | `{material, temp, effective, minutes}`, highest first, only those at or below `limit`. `material` is a stable token (`PLA`, `PVA`, `TPU`, `PETG`, `ABS`, `ASA`, `PA`, `PC`); `temp` is the nominal selection; `effective` is what the unit would be set to right now; `minutes` the default duration. |
+| `choices[]` | `{material, temp, effective, minutes, min_min, max_min}`, highest first, only those at or below `limit`. `material` is a stable token (`PLA`, `PVA`, `TPU`, `PETG`, `ABS`, `ASA`, `PA`, `PC`); `temp` is the nominal selection; `effective` is what the unit would be set to right now; `minutes` the default duration of a timer dry; `min_min` the material's usual drying time (a humidity plan's fallback time) and `max_min` the most a humidity plan dries for (twice `min_min`, capped by the unit), both minutes, from the user's drying profile when one is saved. |
 
 Show `effective`; send `OPENACE_DRY UNIT= MINUTES= [MATERIAL=<token> | TEMP=<nominal>]` (neither means
 `recommended`). The backend validates against the slots as they are at execution, refuses a nominal
 above `limit` naming the limiting slot, applies the feeding reduction itself, and lowers a running dryer
 when a print starts feeding from the unit. Fixture: `openace_dryer.policy_mixed.json`.
+
+### `plan` (per unit): humidity drying (DRY-01)
+
+`plan` is null when the unit has no humidity plan, otherwise an object of strings, whole numbers and
+null. It changes at most about once a minute. Timer drying (`MINUTES=` alone) is not a plan.
+
+| Field | Meaning |
+|---|---|
+| `mode` | `until_dry` (stops when the box is dry) or `keep_dry` (dries, then keeps the box dry until a person turns it off). |
+| `kind` | `full` (continuous heat, back-to-back 2-hour unit timers), `maintenance` (one 1-hour heat, when the box started within 5 points of the level), or null when not heating. |
+| `phase` | `drying`, `settling` (below the level, checking it stays there), `keeping` (Keep dry, heater off), `done`, `stopped`. |
+| `level` | The selected level, % RH as it would read at room temperature. |
+| `humidity_room` | The box's humidity converted to room temperature (whole %), comparable with `level` whether the heater is on or off; null when the room temperature is not known yet (the box was warm at the start) or there is no reading. Show "Humidity: `humidity_room` / `level` %". When null, show the raw `humidity` with "box warm; target applies once it has cooled". |
+| `room_temp` | The room temperature the conversion uses (whole C, taken from a settled box), or null. |
+| `target_temp` | The plan's drying temperature. |
+| `commanded_temp` | What the unit is set to now: lower than `target_temp` while a print feeds from the unit or a cooler spool sits in it ("Temperature: `temp` / `commanded_temp` °C (lowered while printing)"). |
+| `humidity_trend` | `falling`, `rising`, `level` or `unknown`. |
+| `elapsed_min` | Minutes of the current drying episode (downtime is never counted). |
+| `min_min`, `max_min` | The material's usual time (the fallback) and the maximum, minutes. |
+| `run_min` | The length of one unit timer (120, or 60 for a maintenance heat): if the printer loses touch with the dryer it switches itself off within this. |
+| `reason` | Why the plan is where it is: `""`, `no humidity reading`, `humidity reading not changing`, `maximum time reached`, `dryer did not start`, `dryer did not heat`, `dryer not reaching its temperature`, `dryer not holding its temperature`, `dryer stopped early`, `dryer did not stop`, `dryer fault`, `dryer status not recognised`, `unit error`, `unit could not be read`, `capped while printing`, `daily heating limit reached`, `replaced`, `stopped`, `a different unit is connected`, `a cooler spool was added`, `resumed after the printer restarted`, `printer shutdown`, `humidity too coarse to judge; dried for the set time`, `levelled off above the selected level`, `internal error`, `unit disconnected`. Treat an unknown reason as plain text. |
+
+Phase lines (never a dialog): `drying` + `full` "Drying (full)", `drying` + `maintenance` "Drying (1-hour
+top-up)", `humidity_trend` `rising` early in a full dry "Humidity rising as the spool warms", `settling`
+"Checking it stays below `level` %", `keeping` "Keeping dry (heater off)" or, with reason `daily heating
+limit reached`, "Keeping dry: daily heating limit reached", `done` "Done: `humidity_room` %" or "Done:
+`reason`", `stopped` with `printer shutdown` "Stopped: the printer shut down (a fault such as a heater
+problem). Press Start to dry again." No drying with a fault: a plan stopped by a printer shutdown, a dryer fault or unrecognised dryer status, a unit error, a unit disconnect, a start that did not start, heat or reach its temperature, a dryer not holding its temperature or stopped early, or a missing or stuck humidity reading (phase `stopped`, the reason names it) never restarts by itself, not even after a restart; Start begins a new plan, and is refused in words while the fault is still present. Slot errors, an empty slot, runout or a print pause do not stop drying.
+
+Commands: `OPENACE_DRY UNIT= [MATERIAL=|TEMP=] [HUMIDITY=<5-60>] [MODE=until_dry|keep_dry] [MINUTES=<max>]`
+starts a plan (`HUMIDITY=` alone means `until_dry`; `MINUTES=` overrides `max_min`) and replaces any plan
+the unit has; `OPENACE_DRY_STOP UNIT=` ends it and stops the dryer (always available). A unit without a
+humidity reading (ACE 1) refuses a humidity mode in words. `OPENACE_DRY_PROFILE_SET MATERIAL= [TEMP=]
+[HUMIDITY=] [MIN_HOURS=] [MAX_HOURS=]` and `OPENACE_DRY_PROFILE_RESET MATERIAL=` edit the user drying
+profiles (saved state). Alerts are console lines in words with labels ("ACE B's dryer did not heat (24 °C
+after 15 minutes); it may need a power cycle."). Fixture: `openace_dryer.plan.json`.
 
 ## `openace_editor` — on-demand editor lookup
 

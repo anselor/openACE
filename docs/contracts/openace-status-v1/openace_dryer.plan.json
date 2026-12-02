@@ -1,0 +1,111 @@
+{
+  "revision": 7,
+  "schema": 1,
+  "session": "268000",
+  "units": {
+    "ace0": {
+      "humidity": 41,
+      "max": 65,
+      "max_min": 1440,
+      "min": 15,
+      "plan": {
+        "commanded_temp": 45,
+        "elapsed_min": 0,
+        "humidity_room": 50,
+        "humidity_trend": "unknown",
+        "kind": "full",
+        "level": 20,
+        "max_min": 720,
+        "min_min": 360,
+        "mode": "keep_dry",
+        "phase": "drying",
+        "reason": "",
+        "room_temp": 22,
+        "run_min": 120,
+        "target_temp": 45
+      },
+      "policy": {
+        "choices": [
+          {
+            "effective": 45,
+            "material": "PLA",
+            "max_min": 720,
+            "min_min": 360,
+            "minutes": 480,
+            "temp": 45
+          },
+          {
+            "effective": 45,
+            "material": "PVA",
+            "max_min": 960,
+            "min_min": 480,
+            "minutes": 480,
+            "temp": 45
+          }
+        ],
+        "feeding": false,
+        "feeding_limit": 40,
+        "limit": 45,
+        "limited_by": "ace0:0",
+        "recommended": "PLA"
+      },
+      "remaining_min": 120,
+      "remaining_s": null,
+      "state": "heating",
+      "target": 45,
+      "temp": 30
+    },
+    "ace1": {
+      "humidity": 15,
+      "max": 65,
+      "max_min": 1440,
+      "min": 15,
+      "plan": {
+        "commanded_temp": 45,
+        "elapsed_min": 89,
+        "humidity_room": 50,
+        "humidity_trend": "level",
+        "kind": "full",
+        "level": 20,
+        "max_min": 720,
+        "min_min": 360,
+        "mode": "until_dry",
+        "phase": "drying",
+        "reason": "",
+        "room_temp": 22,
+        "run_min": 120,
+        "target_temp": 45
+      },
+      "policy": {
+        "choices": [
+          {
+            "effective": 45,
+            "material": "PLA",
+            "max_min": 720,
+            "min_min": 360,
+            "minutes": 480,
+            "temp": 45
+          },
+          {
+            "effective": 45,
+            "material": "PVA",
+            "max_min": 960,
+            "min_min": 480,
+            "minutes": 480,
+            "temp": 45
+          }
+        ],
+        "feeding": false,
+        "feeding_limit": 40,
+        "limit": 45,
+        "limited_by": "ace1:0",
+        "recommended": "PLA"
+      },
+      "remaining_min": 50,
+      "remaining_s": 3000,
+      "state": "holding",
+      "target": 45,
+      "temp": 45
+    }
+  }
+}

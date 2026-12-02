@@ -29,6 +29,17 @@ class UnitIdentity:
         return "serial:%s" % self.usb_serial if self.usb_serial else "none"
 
 
+@dataclass(frozen=True)
+class HumidityReading:
+    """What hardware run H1 establishes about a unit's humidity reading (DRY-01 §0, T26): which message
+    pairs the box temperature with the AHT20's RH (`status`: GET_STATUS fields 3/4; `env`: GET_TEMP's env
+    pair), the size of one RH step in %, and how many fresh readings a trend needs. A code constant,
+    never a printer.cfg option."""
+    source: str
+    resolution_rh: float
+    min_samples: int
+
+
 @dataclass
 class OpenReport:
     ok: bool
@@ -132,9 +143,13 @@ class AceProfile:
     identity: Any
     unloaded_probe_firmware: Tuple[str, ...] = ()
     dryer_limits: Optional[Tuple[int, int, int]] = None    # (min C, max C, max minutes) when controllable
+    dryer_humidity: bool = False          # the unit reports its box humidity (humidity drying possible)
+    # H1's outcome; None until H1 has passed, which keeps humidity drying on its time fallback (§1.4).
+    humidity_reading: Optional[HumidityReading] = None
 
 
 ACE2 = AceProfile("ACE 2", "ace2", False, normalize_v2, True, True, True, True, True, True, True,
-                  DelayedDuplicateStops, Ace2Identity(), ("V1.1.31",), dryer_limits=(15, 65, 1440))
+                  DelayedDuplicateStops, Ace2Identity(), ("V1.1.31",), dryer_limits=(15, 65, 1440),
+                  dryer_humidity=True)
 ACE1 = AceProfile("ACE 1", "ace", True, normalize_v1, False, False, False, False, True, True, False,
                   QuietStops, Ace1Identity())

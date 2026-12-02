@@ -71,6 +71,11 @@ MOTION_METHODS = ("feed_filament", "unwind_filament", "stop_feed_filament", "sta
                   "stop_feed_assist", "start_rollback_assist", "update_feeding_speed")
 
 
+# The unit's fault while it reports motion after a confirmed stop: a filament-motion matter (a print
+# feed), not a dryer fault (DRY-01 §1.10 leaves it out).
+MOTION_AFTER_STOP_FAULT = "the unit moved after it was told to stop; check it, then try again"
+
+
 @dataclass
 class AceConfig:
     """Settings shared by the ACE protocol runtimes."""
@@ -885,8 +890,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         self._seq += 1
         self._dryer.observe(status)
         self._observe_tail(status)
-        self._fault = ("the unit moved after it was told to stop; check it, then try again"
-                       if self._unexpected_motion else None)
+        self._fault = MOTION_AFTER_STOP_FAULT if self._unexpected_motion else None
         self._status = self._normalize(status, self.config.slots)
         for entry in self._status.slots:
             if entry.present != self._reported_presence[entry.index]:
