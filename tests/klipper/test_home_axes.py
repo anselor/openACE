@@ -96,10 +96,10 @@ def harness():
 
 
 def homing(h):
-    return [l for l in h.lines if l.startswith(("G28", "_WMP"))]
+    return [l for l in h.lines if l.startswith(("G28", "_OPENACE_PRE_HOME"))]
 
 
-def test_without_the_screen_software_it_is_one_stock_g28_for_the_axes(harness):
+def test_without_a_pre_home_hook_it_is_one_stock_g28_for_the_axes(harness):
     harness.printer["toolhead"]["homed_axes"] = ""
     harness.run("_OPENACE_ZRU_HOME AXIS=XY")
     assert homing(harness) == ["G28 X Y"]
@@ -109,14 +109,35 @@ def test_without_the_screen_software_it_is_one_stock_g28_for_the_axes(harness):
     assert "G28" not in harness.lines                          # never a bare G28 (it would change heads)
 
 
-def test_with_the_screen_software_its_bottom_z_reference_comes_first(harness):
-    harness.printer["wmp_recovery"] = {"z_reference_valid": False, "homing": False}
+def with_pre_home(h, body="RESPOND MSG=pre_home_{params.AXIS}"):
+    """A screen (or the user) defines the hook in its own config: openACE ships no such macro."""
+    h.macros["_OPENACE_PRE_HOME"] = {"gcode": body, "variables": {}}
+    h.printer["gcode_macro _OPENACE_PRE_HOME"] = {}
+    return h
+
+
+def test_a_pre_home_hook_runs_once_before_the_g28_with_the_axes(harness):
+    with_pre_home(harness)
     harness.run("_OPENACE_ZRU_HOME AXIS=XY")
-    assert homing(harness) == ["_WMP_HOME_Z_BOTTOM", "G28 X Y"]
+    assert homing(harness) == ["_OPENACE_PRE_HOME AXIS=XY", "G28 X Y"]
+    assert "RESPOND MSG=pre_home_XY" in harness.lines
     harness.lines.clear()
-    harness.printer["wmp_recovery"] = {"z_reference_valid": True, "homing": False}
     harness.run("_OPENACE_ZRU_HOME AXIS=X")
-    assert homing(harness) == ["G28 X"]
+    assert homing(harness) == ["_OPENACE_PRE_HOME AXIS=X", "G28 X"]
+
+
+def test_the_hook_name_is_exact_a_lower_case_section_is_never_called(harness):
+    harness.macros["_openace_pre_home"] = {"gcode": "RESPOND MSG=lower", "variables": {}}
+    harness.printer["gcode_macro _openace_pre_home"] = {}
+    harness.run("_OPENACE_ZRU_HOME AXIS=Y")
+    assert homing(harness) == ["G28 Y"]
+
+
+def test_the_hook_never_runs_inside_a_print(harness):
+    with_pre_home(harness)
+    harness.printer["print_stats"] = {"state": "printing"}
+    refuses(harness, "_OPENACE_ZRU_HOME AXIS=Y", "never home inside a print")
+    assert not any(l.startswith("_OPENACE_PRE_HOME") for l in harness.lines)
 
 
 @pytest.mark.parametrize("line,fragment", [("_OPENACE_ZRU_HOME", "needs AXIS=XY"),

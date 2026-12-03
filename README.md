@@ -95,6 +95,36 @@ cp .env.example .env        # then edit .env for your printer
 The installer checks everything it needs before it writes anything, records what it did, and rolls the
 whole run back if a step fails. `--dry-run` shows the plan without touching the machine.
 
+### Two config files
+
+The installer sets up two files in the printer's config directory, and `printer.cfg` includes them in
+this order:
+
+| File | Whose | What is in it |
+|---|---|---|
+| `openace-target.cfg` | openACE's: a link into this checkout | the printer's openACE settings and macros. A pull updates it. **Do not edit it**, not even from the Fluidd or Mainsail editor: a save there writes into the checkout, the installer then refuses to run, and the screen reports the changed macro. |
+| `openace.cfg` | yours | created once with no settings; the installer never changes it. Put only what you change here, for example a section `[gcode_macro _OPENACE_ZRU_PURGE]` with just `variable_load_mm: 95`. It overrides that one shipped value. |
+
+Never copy a whole shipped macro into `openace.cfg`: the installer refuses a `gcode:` for a macro
+openACE ships, because your copy would hide every later fix. A setting this version does not use
+never stops Klipper: openACE ignores it and says so on the screen. Run `--dry-run` to see which
+shipped values your `openace.cfg` overrides.
+
+### Upgrading from an install made before the two-file layout (one time, by hand)
+
+An older install copied the whole target file into `openace.cfg` and linked every module separately.
+The installer refuses that layout and says what to change. With the printer idle:
+
+1. Back up `printer.cfg`, `openace.cfg` and the variables file.
+2. Compare `openace.cfg` with `config/openace-zr_ultra.cfg` from the commit it was copied from. Keep
+   only lines you really changed, each under its own section header, and delete the rest, including
+   every `gcode:` of an `_OPENACE_ZRU_*` macro.
+3. In `printer.cfg`, replace everything between `# >>> openACE include >>>` and
+   `# <<< openACE include <<<` with the two lines the installer prints.
+4. Remove the old links: `klipper/klippy/openace` and every `klipper/klippy/extras/openace_*.py`
+   link (keep `extras/openace.py`).
+5. Run the installer again, then restart Klipper.
+
 To remove it:
 
 ```sh
@@ -107,7 +137,7 @@ To remove it:
 
 After restarting Klipper, register your ACE, define your tools, say what is in them, and then swap.
 The installed config has no ACE sections: units are registered by command and saved in openACE's own
-state. A tool is a source plus a head: defining one is how openACE learns which head an ACE slot
+state, never in a config file. A tool is a source plus a head: defining one is how openACE learns which head an ACE slot
 reaches.
 
 Command arguments are 0-based: `SLOT=0` is the first slot and `h0` is the first head. Messages meant

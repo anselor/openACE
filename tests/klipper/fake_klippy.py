@@ -73,6 +73,9 @@ class FakeConfig:
 
     def _raw(self, key, default):
         if key in self._values:
+            # Klipper records every option read (configfile.py:41-42); check_unused_options() below
+            # refuses a config with an option nobody read, as klippy does at start.
+            getattr(self._printer, "config_access", set()).add((self._name.lower(), key.lower()))
             return self._values[key]
         if default is _SENTINEL:
             raise FakeConfigError("Option '%s' in section '%s' must be specified" % (key, self._name))
@@ -104,6 +107,10 @@ class FakeConfig:
 
     def get_prefix_sections(self, prefix):
         return [FakeConfig(self._printer, n, v, self._all) for n, v in self._all.items() if n.startswith(prefix)]
+
+    def get_prefix_options(self, prefix):
+        """Every option of this section that starts with `prefix` (configfile.py:122-124)."""
+        return [o for o in self._values if o.startswith(prefix)]
 
     def getsection(self, name):
         return FakeConfig(self._printer, name, self._all.get(name, {}), self._all)
@@ -1016,8 +1023,24 @@ class FakeGCodeMacro:
             self.in_script = False
 
 
+def check_unused_options(printer, sections):
+    """Klipper's start-up check (configfile.py:294-313): every section must be a loaded object or have
+    had an option read, and every option must have been read. `sections` maps section name -> options.
+    Raises FakeConfigError with Klipper's own wording."""
+    access = getattr(printer, "config_access", set())
+    valid = {s for s, _o in access}
+    for name, options in sections.items():
+        section = name.lower()
+        if section not in valid and section not in printer.objects:
+            raise FakeConfigError("Section '%s' is not a valid config section" % section)
+        for option in options:
+            if (section, option.lower()) not in access:
+                raise FakeConfigError("Option '%s' is not valid in section '%s'" % (option.lower(), section))
+
+
 class FakePrinter:
     def __init__(self):
+        self.config_access = set()   # (section, option) pairs read through FakeConfig
         self.objects = {}     # type: Dict[str, Any]
         self._handlers = {}   # type: Dict[str, List[Callable]]
         self._reactor = FakeReactor()

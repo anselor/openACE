@@ -456,21 +456,83 @@ def test_a_fault_latched_as_start_print_finishes_pauses_between_lines_and_resume
     assert not ns.pr.is_paused and r.obj._interrupted_start is None
 
 
-def test_wm_plus_retry_macro_during_a_hold_releases_it_and_never_runs(rig, tmp_path):
-    """W11: WM+'s prompt may send WMP_RECOVERY_RETRY_TOOL; like its RESUME macro it assumes a PAUSE
-    ran, so during a hold it must release the hold and never run."""
-    r = rig()
+SCREEN_RETRY = """
+[gcode_macro SCREEN_HOLD_RESUME]
+variable_openace_hold_resume: True
+gcode:
+  RESPOND MSG=screen_retry
+"""
+
+
+def test_a_screen_marked_resume_macro_during_a_hold_releases_it_and_never_runs(rig, tmp_path):
+    """W11 / REL-02: a screen's retry macro, like its RESUME macro, assumes a PAUSE ran, so during a
+    hold it must release the hold and never run. The screen marks the macro in its own config with
+    `variable_openace_hold_resume: True`; openACE names no screen's commands."""
+    r = rig(extra=SCREEN_RETRY)
+    r.setup_map()
+    ns = hold_printer(r, tmp_path)
+    macro = r.printer.lookup_object("gcode_macro SCREEN_HOLD_RESUME")
+    block_slot(r)
+    at(r, 1.0, lambda e: (at(r, 0.2, when_slot_back_then(r, lambda: ns.webhooks.call(
+        "gcode/script", {"script": "SCREEN_HOLD_RESUME TOOL=0"}))), r.printer.get_reactor().NEVER)[1])
+    start_from_file(r)
+    assert "start_macro_done" in ns.events and macro.calls == [] and ns.gcode.external_queue == []
+
+
+def test_a_user_listed_resume_command_still_releases_a_hold(rig, tmp_path):
+    """`hold_resume_commands` stays a plain user option (empty by default): a user may name a screen
+    command while that screen has not marked a macro yet. It adds to the marked names."""
+    r = rig(extra="hold_resume_commands: SCREEN_RETRY_TOOL\n")
     r.setup_map()
     ns = hold_printer(r, tmp_path)
     ran = []
-    r.obj._main_options["hold_resume_commands"] = "WMP_RECOVERY_RETRY_TOOL"   # config/openace-zr_ultra.cfg
-    ns.gcode.register_command("WMP_RECOVERY_RETRY_TOOL", lambda g: ran.append(g))
+    ns.gcode.register_command("SCREEN_RETRY_TOOL", lambda g: ran.append(g))
     block_slot(r)
     at(r, 1.0, lambda e: (at(r, 0.2, when_slot_back_then(r, lambda: ns.webhooks.call(
-        "gcode/script", {"script": "WMP_RECOVERY_RETRY_TOOL TOOL=0"}))), r.printer.get_reactor().NEVER)[1])
+        "gcode/script", {"script": "SCREEN_RETRY_TOOL TOOL=0"}))), r.printer.get_reactor().NEVER)[1])
     start_from_file(r)
     assert "start_macro_done" in ns.events and ran == [] and ns.gcode.external_queue == []
 
+
+def test_marked_macros_are_collected_at_ready_and_unmarked_ones_are_not(rig):
+    extra = SCREEN_RETRY + """
+[gcode_macro NOT_MARKED]
+gcode:
+  RESPOND MSG=x
+
+[gcode_macro MARKED_FALSE]
+variable_openace_hold_resume: False
+gcode:
+  RESPOND MSG=y
+"""
+    r = rig(extra="hold_resume_commands: user_cmd\n" + extra)
+    assert r.obj._hold_resume_commands() == ("USER_CMD", "SCREEN_HOLD_RESUME")
+
+
+def test_the_bare_gcode_macro_module_object_is_skipped():
+    """Klipper's lookup_objects("gcode_macro") also returns the module object itself (klippy.py:82-90),
+    which has no `variables`."""
+    from tests.klipper.loader import load_extra
+    mod = load_extra()
+
+    class Module:
+        pass
+
+    class Macro:
+        variables = {"openace_hold_resume": True}
+
+    class Printer:
+        def lookup_objects(self, module=None):
+            return [("gcode_macro", Module()), ("gcode_macro Screen_Resume", Macro())]
+    assert mod.marked_hold_resume_macros(Printer()) == ("SCREEN_RESUME",)
+
+
+def test_with_no_marked_macro_and_no_option_only_resume_releases(rig):
+    r = rig()
+    assert r.obj._hold_resume_commands() == ()
+    from openace.binding.hold import RESUME, script_release
+    assert script_release("RESUME", r.obj._hold_resume_commands()) == RESUME
+    assert script_release("SCREEN_HOLD_RESUME", r.obj._hold_resume_commands()) is None
 
 
 # --------------------------------------------------------------------------------------- review of 57255cc

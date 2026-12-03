@@ -73,7 +73,7 @@ def _load_base():
     name = "openace_printer_base"
     module = sys.modules.get(name)
     if module is None:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py")
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), name + ".py")
         spec = importlib.util.spec_from_file_location(name, path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -127,6 +127,27 @@ MACRO_PURGE = "_OPENACE_ZRU_PURGE"            # declares `load_mm`, as any confi
 MACRO_RETRACT = "_OPENACE_ZRU_RETRACT"        # the extruder-alone reverse of a paired unload
 MACRO_HOME = "_OPENACE_ZRU_HOME"              # one axis through the printer's own homing
 OPENACE_MACROS = (MACRO_PARK, MACRO_EXTRUDE, MACRO_PURGE, MACRO_RETRACT, MACRO_HOME)
+# REL-02: every macro config/openace-zr_ultra.cfg ships, with its `variable_openace_rev`, the sha256 of
+# its `gcode` body as Klipper's config reader returns it, and the variables it declares. A change to a
+# body fails tests/klipper/test_shipped_macros.py until the revision and the hash here are updated.
+SHIPPED_MACROS = {
+    "_OPENACE_ZRU_EXTRUDE": (1, "a1b35a623334f8eb59bccb3ad669c6c000fc2fa81d69c5e4f32e00f285df81bc",
+                             ("openace_rev",)),
+    "_OPENACE_ZRU_FEED_POSITION": (1, "f597ce7d543553a9f9e3eaef1ac0b785777ca9992362e851717df6365f9c1b9c",
+                                   ("openace_rev", "positions", "at", "back_y", "edge_margin", "front_y",
+                                    "speed")),
+    "_OPENACE_ZRU_HOME": (1, "08f65225e0f764b9d1557b2cad93c288ad309fe2c65080f2e34316842cc6e419",
+                          ("openace_rev",)),
+    "_OPENACE_ZRU_PARK": (1, "9712493bebe779b4425f54d1a2fd6bfeb0a22829db6064813b1f557d156cd841",
+                          ("openace_rev", "park_x", "park_y", "lane_y")),
+    "_OPENACE_ZRU_PURGE": (1, "9fe4691ff8f6c312eb2cb83fb027b451a26415df684dab140cc8fc89f7b02560",
+                           ("openace_rev", "load_mm", "openace_extruded_mm")),
+    "_OPENACE_ZRU_RETRACT": (1, "c33b43712b6c06b1ce2c854c0df5a1a48976dde5ee28646669b67752f862732c",
+                             ("openace_rev",)),
+}
+MACRO_LABELS = {"_OPENACE_ZRU_EXTRUDE": "extrude macro", "_OPENACE_ZRU_FEED_POSITION": "feed-position macro",
+                "_OPENACE_ZRU_HOME": "home macro", "_OPENACE_ZRU_PARK": "park macro",
+                "_OPENACE_ZRU_PURGE": "purge macro", "_OPENACE_ZRU_RETRACT": "retract macro"}
 # 1.75 mm filament: mm^3 per mm of filament (the slicer's purge volumes are mm^3, the extruder moves mm).
 MM3_PER_MM = 2.405
 # PURGE-01 (docs/design/2026-12-02-purge-position.md): the screen firmware keeps the purge spot in
@@ -158,6 +179,8 @@ class ZrUltraPrinter(KlipperPrinterBase):
     EXTRUDE_MACRO = MACRO_EXTRUDE
     RETRACT_MACRO = MACRO_RETRACT
     OPENACE_MACROS = OPENACE_MACROS
+    SHIPPED_MACROS = SHIPPED_MACROS
+    MACRO_LABELS = MACRO_LABELS
     INSTALL_HINT = "install config/openace-zr_ultra.cfg"
     HEAT_WHILE_PARKED = True          # the ZR-Ultra heats a docked tool without complaint (live since 2026-09-18)
     DIRECT_PRIME_MM = 80              # grip to nozzle for a hand load, with a little over (live 2026-09-27)

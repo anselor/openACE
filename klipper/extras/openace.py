@@ -16,12 +16,33 @@ from types import SimpleNamespace
 import os
 import sys
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_ROOT = os.path.abspath(os.path.join(_HERE, "..", ".."))
-if os.path.isdir(os.path.join(_ROOT, "openace")) and _ROOT not in sys.path:
-    sys.path.insert(0, _ROOT)
+_HERE = os.path.dirname(os.path.realpath(__file__))
+_ROOT = os.path.realpath(os.path.join(_HERE, "..", ".."))
 
-core = importlib.import_module("openace")
+
+def _load_core_package():
+    """The `openace` package from this checkout (REL-02: Klipper loads this file through ONE link,
+    resolved above). Loaded by its own location, never by putting the checkout root on sys.path, so
+    the checkout's other top-level directories (config/, scripts/, install/ ...) can never be imported
+    by name as if they were code. Its submodules resolve through the package's own __path__."""
+    if "openace" in sys.modules:
+        return sys.modules["openace"]
+    package = os.path.join(_ROOT, "openace")
+    init = os.path.join(package, "__init__.py")
+    if not os.path.isfile(init):
+        return importlib.import_module("openace")       # a development layout: whatever sys.path has
+    spec = importlib.util.spec_from_file_location("openace", init, submodule_search_locations=[package])
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["openace"] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop("openace", None)
+        raise
+    return module
+
+
+core = _load_core_package()
 if getattr(core, "__file__", "").replace("\\", "/").endswith("extras/openace.py"):
     raise ImportError("openace core package not found on sys.path; run install/install.sh")
 
@@ -64,26 +85,48 @@ from openace.coordinator.tip_shaping import default_tip_book                    
 from openace.coordinator.motion_executor import MotionExecutor                       # noqa: E402
 
 STATE_KEY = "openace_state"
-MAIN_KEYS = ("printer_adapter", "max_virtual_tools", "own_tool_commands", "stock_temp_policy",
-             "temp_tolerance", "inventory_publication", "moonraker_url", "ready_band_c", "standby_temp",
-             "job_poll_interval", "sensor_fallback_hz", "allow_unsupported_adapter",
-             "shutdown_stop_deadline", "change_tool_macro", "park_macro", "home_macro",
-             "purge_macro", "wipe_macro", "mount_hall", "mount_hall_band", "feed_retry_mm",
-             "adaptive_timeout_s", "adaptive_probe_s", "adaptive_attempts", "adaptive_corrections",
-             "adaptive_backoff_mm", "adaptive_clearance_mm", "adaptive_travel_mm",
-             "load_attempts", "load_verify_fraction", "unload_attempts",
-             "hub_spring_mm", "preclear_mm", "retract_mm", "hub_margin_mm", "hub_backoff_step_mm", "shared_stall_band_mm",
-             "withdraw_step_mm", "rest_withdraw_fraction", "runout_purge_mm", "assisted_reverse_step_mm", "fast_load_speed",
-             "fast_load_fraction", "feed_to_sensor_mm", "hold_resume_commands")
+# The option lists live in config_model so the installer can read them without klippy (REL-02).
 # Options that no longer do anything but are still accepted: an old config that sets one starts.
 UNBOUND_RETRY_S = 10.0   # how often a unit that was absent at start is looked for
 # How often the attached USB devices are listed for units nobody has added yet (a few sysfs reads).
 CANDIDATE_SCAN_S = 10.0
 SETTLE_HEADS_S = 3.0    # after ready, before an unrecorded head is read: a switch's first report can lag ready
-HEAD_KEYS = ("extruder", "feed", "toolhead_sensor", "nozzle", "dock_sensor", "capture_mm",
-             "capture_step_mm", "extruder_index")
-UNIT_KEYS = ("generation", "usb_serial", "usb_path", "slots", "assist_mode",
-             "stop_survives_disconnect", "feed_speed", "retract_speed", "max_feed_mm")
+from openace.binding.config_model import MAIN_KEYS, HEAD_KEYS, UNIT_KEYS, PATH_KEYS, SECTION_KEYS  # noqa: E402
+
+
+def sweep_unknown_options(config):
+    """Read every option of every `openace*` section that this version does not use, so Klipper's
+    start-up check (configfile.py:294-313) does not refuse the config; return them as sorted
+    (section name, option) pairs. `get` only marks the option read (configfile.py:41-42): the value is
+    never parsed, so a malformed stale value cannot raise either. A section of a type openACE does not
+    know is swept whole. An EMPTY section has nothing to read and still stops Klipper."""
+    ignored = []
+    for sec in config.get_prefix_sections("openace"):
+        name = sec.get_name()
+        known = SECTION_KEYS.get(name.split()[0], ())
+        for option in sec.get_prefix_options(""):
+            if option.lower() in known:
+                continue
+            sec.get(option, None)
+            ignored.append((name, option.lower()))
+    return sorted(set(ignored))
+
+
+def marked_hold_resume_macros(printer):
+    """Names of the gcode_macros a screen marked as its hold resume (`variable_openace_hold_resume:
+    True`), upper-cased as G-code commands, in a stable order. `lookup_objects("gcode_macro")` also
+    returns the bare `gcode_macro` module object (klippy.py:82-90), which has no `variables`: skipped.
+    A macro made with `rename_existing` is matched by its own section name, the command the screen
+    sends; the renamed original is never matched."""
+    names = []
+    for name, obj in printer.lookup_objects("gcode_macro"):
+        variables = getattr(obj, "variables", None)
+        if not isinstance(variables, dict) or variables.get("openace_hold_resume") is not True:
+            continue
+        parts = str(name).split(None, 1)
+        if len(parts) == 2 and parts[0] == "gcode_macro":
+            names.append(parts[1].strip().upper())
+    return tuple(sorted(set(names)))
 
 
 def _load_sibling(name):
@@ -325,6 +368,10 @@ class OpenACE:
                 # Such a section used to vanish without a word (driver-interface review, 2026-11-28).
                 logging.warning("openace: [openace_unit %s] has no usb_serial or usb_path and is ignored; "
                                 "register units with OPENACE_UNIT_ADD or from the screen", uid)
+        # REL-02 (owner, 2026-12-02): a stale or unknown option never stops Klipper. Read and drop it,
+        # so klippy's check_unused_options passes; it is reported at ready.
+        self._ignored_options = sweep_unknown_options(config)
+        self._config_notices = []
         try:
             self.config, head_cfgs, unit_cfgs = parse_config(main, heads,
                 {uid: values for uid, values in units.items() if values.get("usb_serial") or values.get("usb_path")},
@@ -334,9 +381,7 @@ class OpenACE:
                 source = sec.get_name().split(" ", 1)[1]
                 if source in paths:
                     raise ConfigError("duplicate source path %s" % source)
-                paths[source] = {key: sec.get(key) for key in
-                                 ("path_clear_mm", "unload_mode", "feeder_hold_mm", "feeder_to_inlet_mm")
-                                 if sec.get(key, None) is not None}
+                paths[source] = {key: sec.get(key) for key in PATH_KEYS if sec.get(key, None) is not None}
             # Raw, explicitly supplied fields remain separate from parser defaults.
             self._main_options, self._head_options = dict(main), heads
             self.path_clear_mm, self.unload_modes = {}, {}
@@ -527,6 +572,105 @@ class OpenACE:
                 "openace: [openace_head %s] names an extruder that is not configured"
                 % ", ".join(missing))
 
+    def _option_label(self, section, option):
+        """A person's name for a config option: "openACE setting x", "Head 2 setting x"."""
+        kind, _sep, ident = section.partition(" ")
+        if kind == "openace":
+            return "openACE setting %s" % option
+        if kind == "openace_head":
+            heads = sorted(getattr(self, "_head_options", None) or {})
+            if ident in heads:
+                return "Head %d setting %s" % (heads.index(ident) + 1, option)
+            return "head setting %s" % option
+        if kind == "openace_unit":
+            return "%s setting %s" % (unit_title(getattr(self.store, "unit_letters", {}), ident), option)
+        if kind == "openace_path":
+            unit_id, _c, slot = ident.partition(":")
+            try:
+                where = slot_label(getattr(self.store, "unit_letters", {}), unit_id, int(slot))
+            except ValueError:
+                where = ident
+            return "Slot %s path setting %s" % (where, option)
+        return "setting %s in a [%s] section" % (option, kind)
+
+    def _note_ignored_options(self):
+        """REL-02: each option swept at start is logged once and becomes a config notice."""
+        self._config_notices = [n for n in getattr(self, "_config_notices", []) if n["kind"] != "ignored_option"]
+        for section, option in getattr(self, "_ignored_options", []):
+            logging.warning("openace: [%s] %s is not used by this version of openACE and was ignored",
+                            section, option)
+            self._config_notices.append({"kind": "ignored_option", "label": self._option_label(section, option)})
+
+    def _note_shipped_macro_problems(self):
+        """REL-02: an old, shadowing or edited copy of a macro this target ships is a config notice,
+        logged once; never a halt, never a refused load."""
+        from openace.binding.shipped_macros import shipped_macro_problems
+        problems = []
+        shipped = getattr(self.printer_actions, "SHIPPED_MACROS", None) or {}
+        if shipped:
+            try:
+                configfile = self.printer.lookup_object("configfile", None)
+                settings = ((configfile.get_status(self.reactor.monotonic()) or {}).get("settings", {})
+                            if configfile is not None else {})
+                problems = shipped_macro_problems(settings, shipped,
+                                                  getattr(self.printer_actions, "MACRO_LABELS", None) or {},
+                                                  with_short=True)
+            except Exception as exc:
+                logging.warning("openace: could not compare the shipped macros: %s", exc)
+        self._config_notices = [n for n in getattr(self, "_config_notices", []) if n["kind"] != "shipped_macro"]
+        for message, short in problems:
+            logging.warning("openace: %s", message)
+            self._config_notices.append({"kind": "shipped_macro", "message": message, "short": short})
+
+    def _config_notice(self):
+        """REL-02: what openACE ignored in the config, or a shipped macro that does not match this
+        version, as {code, head, source, tool, message, resume, detail}; None when there is nothing.
+        `message` is ONE short line (a screen's filament page shows one line); `detail` has every item
+        in full. Published as `openace_ui.config_notice`, and as the attention only when
+        `_config_notice_may_be_attention` allows."""
+        notices = getattr(self, "_config_notices", None) or []
+        if not notices:
+            return None
+        options = [n["label"] for n in notices if n["kind"] == "ignored_option"]
+        long_parts, short_parts = [], []
+        if len(options) == 1:
+            long_parts.append("%s in your openACE config is not used by this version and was ignored. "
+                              "You can remove the line." % options[0])
+        elif options:
+            long_parts.append("%d settings in your openACE config are not used by this version and were "
+                              "ignored: %s. You can remove those lines." % (len(options), ", ".join(options)))
+        short_parts.extend("%s was ignored: not used by this version." % o for o in options)
+        for n in notices:
+            if n["kind"] != "ignored_option":
+                long_parts.append(n["message"])
+                short_parts.append(n.get("short") or n["message"])
+        if len(short_parts) == 1:
+            message = short_parts[0]
+        else:
+            message = "%d openACE config items to check; see the details." % len(short_parts)
+        return {"code": "config_notice", "head": None, "source": None, "tool": None,
+                "message": " ".join(message.split()), "resume": False, "detail": " ".join(long_parts)}
+
+    def _config_notice_may_be_attention(self):
+        """Never while a print is printing or paused, nor while openACE's own pause or start-up hold is
+        active: a screen that reads the attention while paused treats it as the pause reason and may
+        send RESUME. Then the notice lives only in `openace_ui.config_notice`."""
+        try:
+            stats = self.printer.lookup_object("print_stats", None)
+            state = (stats.get_status(self.reactor.monotonic()) or {}).get("state") if stats is not None else None
+        except Exception:
+            state = None
+        if state in ("printing", "paused"):
+            return False
+        if getattr(self, "_hold", None) is not None:
+            return False
+        if self.coordinator is not None and getattr(self.coordinator, "paused", None):
+            return False
+        pause_resume = self.printer.lookup_object("pause_resume", None)
+        if pause_resume is not None and getattr(pause_resume, "is_paused", False):
+            return False
+        return True
+
     def _on_ready(self):
         self._background_stopped = False
         # Only under the real Klipper host: tests read status immediately after changing state.
@@ -535,6 +679,10 @@ class OpenACE:
         self.session_id = int(self.reactor.monotonic())
         self.progress.session = str(self.session_id)
         self._check_head_extruders_exist()
+        self._note_ignored_options()
+        self._marked_hold_resume = marked_hold_resume_macros(self.printer)
+        logging.info("openace: hold resume commands: %s",
+                     ", ".join(("RESUME",) + self._hold_resume_commands()))
         sv = self.printer.lookup_object("save_variables", None)
         try:
             state_warnings = self.store.load_document(sv.allVariables.get(STATE_KEY) if sv else None)
@@ -786,6 +934,7 @@ class OpenACE:
             self.printer_actions = None
             return
         self.printer_actions.start()
+        self._note_shipped_macro_problems()
         # Once the sensors have reported, record an unrecorded head whose sensor reads empty as empty. A
         # short delay, because a switch's first report can land just after ready and reading before it
         # would call a loaded head empty.
@@ -1920,7 +2069,8 @@ class OpenACE:
             # the console's "openace: selecting T6 failed at feed: ..." (owner, 2026-11-29).
             try:
                 shown = (self._ui_content() or {}).get("attention") or {}
-                if shown.get("message"):
+                # A config notice (REL-02) is not this pause's story: never its progress text.
+                if shown.get("message") and shown.get("code") != "config_notice":
                     text = shown["message"]
             except Exception:
                 logging.exception("openace: plain progress message")
@@ -2069,6 +2219,10 @@ class OpenACE:
                         job_tools=job_tools, editor_revision=self._editor_revision, spent=spent,
                         resuming=getattr(self.resume_transaction, "stage", None),
                         tip_slots=dict(self.tip_book.slots), tip_heads=dict(self.tip_book.heads))
+        notice = self._config_notice()
+        content["config_notice"] = notice
+        if content.get("attention") is None and notice is not None and self._config_notice_may_be_attention():
+            content["attention"] = dict(notice)
         # RB-14: the start-up hold, kept local here so ui_status.py stays untouched.
         if isinstance(content.get("job"), dict):
             content["job"]["hold"] = self._hold_status()
@@ -5725,11 +5879,14 @@ class OpenACE:
         return False                           # CANCEL_PRINT still queues and runs after the boundary
 
     def _hold_resume_commands(self):
-        """A screen's own resume commands, from the target config (`hold_resume_commands:`, comma
-        separated). Like the screen's RESUME macro they assume a PAUSE ran, so during a hold they
-        release it instead of running (spec W11)."""
-        raw = (getattr(self, "_main_options", None) or {}).get("hold_resume_commands", "") or ""
-        return tuple(n.strip().upper() for n in str(raw).split(",") if n.strip())
+        """A screen's own resume commands: any the user listed (`hold_resume_commands:`), then every
+        macro a screen marked with `variable_openace_hold_resume: True`, collected at ready (REL-02).
+        Like the screen's RESUME macro they assume a PAUSE ran, so during a hold they release it
+        instead of running (spec W11)."""
+        config = getattr(self, "config", None)
+        listed = tuple(getattr(config, "hold_resume_commands", ()) or ())
+        marked = tuple(n for n in getattr(self, "_marked_hold_resume", ()) if n not in listed)
+        return listed + marked
 
     def _hold_decide_script(self, web_request, original):
         if self._hold is None:

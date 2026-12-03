@@ -99,6 +99,19 @@ openACE command, declare it.
 an operator has to take those with a ruler and no default can be right for them. Say plainly which
 values are verified on hardware and which are guesses.
 
+The installer LINKS this file into the printer's config directory as `openace-target.cfg`, so it is
+openACE's file, updated by every pull, and never the user's. Rules (REL-02,
+`docs/design/2026-12-02-installer-config-upgrade.md`):
+
+- The `[openace]` section sets only `printer_adapter`. Never restate a core default.
+- It names no screen product's commands or objects (`tests/lint/test_no_screen_product_names.py`). A
+  screen extends openACE through openACE-named hooks it defines itself, such as `_OPENACE_PRE_HOME` or
+  a resume macro marked `variable_openace_hold_resume: True`.
+- Every macro declares `variable_openace_rev`. The target's Python lists each macro's revision, the
+  sha256 of its `gcode` body and its variables (`SHIPPED_MACROS`, with `MACRO_LABELS`); change a body,
+  bump the revision and update the hash, or `tests/klipper/test_shipped_macros.py` fails.
+- A user changes a value by writing just that section header and line in their `openace.cfg`.
+
 ## Checking your work
 
 ```sh

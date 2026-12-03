@@ -119,7 +119,7 @@ class Rig:
                 "assist_buffer:ace0:0, assist_buffer:ace0:1, assist_buffer:ace0:2, assist_buffer:ace0:3")
 
     def __init__(self, tmp_path, generation="ace2", motion="true", serial="SN1", extra="",
-                 verified=None, assist_mode=None):
+                 verified=None, assist_mode=None, check_shipped_macros=False):
         self.device = Ace2Device() if generation == "ace2" else Ace1Device()
         self.link = PtyLink(self.device)
         self.device.insert(0, material="PLA")
@@ -149,6 +149,10 @@ class Rig:
         self.module.OpenACE._make_runner = lambda _self: (lambda fn: fn())
         # The unit's port is the pty, and the coordinator pumps the reactor the way it does in klippy.
         self._patch_runtime(generation)
+        if not check_shipped_macros:
+            # The rig's macros are stubs, not the shipped bodies: the REL-02 comparison would report
+            # every one. tests/klipper/test_shipped_macros.py turns it on.
+            self.module.OpenACE._note_shipped_macro_problems = lambda _self: None
         self.obj = self.module.load_config(config)
         self.printer.add_object("openace", self.obj)
         self.printer.send_event("klippy:ready")

@@ -23,6 +23,30 @@ class ConfigError(Exception):
     pass
 
 
+# Every option openACE reads, per section type. The installer imports these (REL-02) to warn about
+# options this version does not use; openace.py reads them and sweeps everything else.
+MAIN_KEYS = ("printer_adapter", "max_virtual_tools", "own_tool_commands", "stock_temp_policy",
+             "temp_tolerance", "inventory_publication", "moonraker_url", "ready_band_c", "standby_temp",
+             "job_poll_interval", "sensor_fallback_hz", "allow_unsupported_adapter",
+             "shutdown_stop_deadline", "change_tool_macro", "park_macro", "home_macro",
+             "purge_macro", "wipe_macro", "mount_hall", "mount_hall_band", "feed_retry_mm",
+             "adaptive_timeout_s", "adaptive_probe_s", "adaptive_attempts", "adaptive_corrections",
+             "adaptive_backoff_mm", "adaptive_clearance_mm", "adaptive_travel_mm",
+             "load_attempts", "load_verify_fraction", "unload_attempts",
+             "hub_spring_mm", "preclear_mm", "retract_mm", "hub_margin_mm", "hub_backoff_step_mm",
+             "shared_stall_band_mm", "withdraw_step_mm", "rest_withdraw_fraction", "runout_purge_mm",
+             "tip_identify_push_mm", "tip_identify_moved_mm", "tip_identify_step_mm",
+             "assisted_reverse_step_mm", "fast_load_speed", "fast_load_fraction", "feed_to_sensor_mm",
+             "hold_resume_commands")
+HEAD_KEYS = ("extruder", "feed", "toolhead_sensor", "nozzle", "dock_sensor", "capture_mm",
+             "capture_step_mm", "extruder_index")
+UNIT_KEYS = ("generation", "usb_serial", "usb_path", "slots", "assist_mode",
+             "stop_survives_disconnect", "feed_speed", "retract_speed", "max_feed_mm")
+PATH_KEYS = ("path_clear_mm", "unload_mode", "feeder_hold_mm", "feeder_to_inlet_mm")
+SECTION_KEYS = {"openace": MAIN_KEYS, "openace_head": HEAD_KEYS, "openace_unit": UNIT_KEYS,
+                "openace_path": PATH_KEYS}
+
+
 @dataclass
 class OpenACEConfig:
     printer_adapter: str
@@ -89,6 +113,10 @@ class OpenACEConfig:
     # inclusive band accepted. None = unset, the target's default applies.
     mount_hall: Optional[str] = None
     mount_hall_band: Optional[tuple] = None
+    # RB-14 / REL-02: extra commands a screen sends to resume a start-up hold, comma separated. Empty by
+    # default: a screen marks its own resume macro with `variable_openace_hold_resume: True` instead,
+    # and openACE names no screen's commands. A user may still list one here.
+    hold_resume_commands: tuple = ()
 
 
 @dataclass
@@ -207,6 +235,19 @@ def _optional_name(section, key, value):
     return str(value).strip()
 
 
+def _command_names(section, key, value):
+    """A comma-separated list of G-code command names, upper-cased; empty entries are dropped."""
+    names = []
+    for part in str(value or "").split(","):
+        name = part.strip()
+        if not name:
+            continue
+        if not all(c.isalnum() or c == "_" for c in name):
+            raise ConfigError("[%s] %s: %r is not a G-code command name" % (section, key, name))
+        names.append(name.upper())
+    return tuple(names)
+
+
 def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: Dict[str, Dict[str, str]],
                  adapters=None):
     if "printer_adapter" not in main:
@@ -273,6 +314,7 @@ def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: 
         fast_load_speed=_whole_mm("openace", "fast_load_speed", main.get("fast_load_speed", D.FAST_LOAD_SPEED), 0, 200),
         fast_load_fraction=_fraction("openace", "fast_load_fraction", main.get("fast_load_fraction", D.FAST_LOAD_FRACTION), 0.1, 0.95),
         feed_to_sensor_mm=_whole_mm("openace", "feed_to_sensor_mm", main.get("feed_to_sensor_mm", D.FEED_TO_SENSOR_MM), 100, 5000),
+        hold_resume_commands=_command_names("openace", "hold_resume_commands", main.get("hold_resume_commands")),
     )
     if cfg.preclear_mm <= cfg.hub_spring_mm:
         raise ConfigError("[openace] preclear_mm (%d) must exceed hub_spring_mm (%d): a withdrawal shorter than "

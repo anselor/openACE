@@ -384,6 +384,12 @@ class KlipperPrinterBase:
         return {}
 
     OPENACE_MACROS = ()
+    # REL-02: DATA ONLY. openACE's own macros this target's shipped config defines, as name ->
+    # (variable_openace_rev, sha256 of the committed `gcode` body, the variables it declares), and a
+    # person's name for each. The comparison lives in openace/binding/shipped_macros.py: GEN-04 keeps
+    # hashing out of printer target and adapter files.
+    SHIPPED_MACROS = {}
+    MACRO_LABELS = {}
     INSTALL_HINT = "install this printer target's openACE macro file"
     PARK_TOLERANCE_MM = PARK_TOLERANCE_MM
     # Whether this machine tolerates heating a head that is parked / not mounted: a fact of the

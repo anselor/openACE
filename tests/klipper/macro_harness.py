@@ -24,7 +24,7 @@ import jinja2
 _NATIVE = ("G90", "G91", "M82", "M83", "M220", "M221", "G92", "G0", "G1", "M400",
            "SAVE_GCODE_STATE", "RESTORE_GCODE_STATE", "SET_GCODE_VARIABLE", "RESPOND", "M109",
            # homing (2026-09-27): recorded only; no modal state is modelled for them
-           "G28", "_WMP_HOME_Z_BOTTOM")
+           "G28")
 
 
 class MacroError(Exception):
@@ -197,9 +197,6 @@ class MacroHarness:
         pass
 
     def _cmd_G28(self, args):
-        pass
-
-    def _cmd__WMP_HOME_Z_BOTTOM(self, args):
         pass
 
     def _cmd_SAVE_GCODE_STATE(self, args):

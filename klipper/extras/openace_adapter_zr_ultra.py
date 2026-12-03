@@ -126,7 +126,7 @@ class ZrUltraAdapter:
         name = "openace_printer_zr_ultra"
         module = sys.modules.get(name)
         if module is None:
-            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py")
+            path = os.path.join(os.path.dirname(os.path.realpath(__file__)), name + ".py")
             spec = importlib.util.spec_from_file_location(name, path)
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)

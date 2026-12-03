@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # openACE additive installer.
 #
-#   * The openace PACKAGE is symlinked to <KLIPPER_DIR>/klippy/openace. That directory is sys.path[0] for
-#     klippy.py, so `import openace` resolves on both printers without touching site-packages - which
-#     matters because the U1 runs Klipper on the system interpreter with no venv at all.
+#   * ONE link goes into Klipper: <KLIPPER_DIR>/klippy/extras/openace.py -> the checkout. openace.py
+#     resolves that link (realpath), loads every sibling module from the checkout and puts the checkout
+#     root on sys.path, so `import openace` works on both printers without site-packages or a package
+#     link - which matters because the U1 runs Klipper on the system interpreter with no venv at all.
+#   * The shipped target config is LINKED as <config>/openace-target.cfg, so a pull updates it; the
+#     user's <config>/openace.cfg is created once from a template with no settings and never touched.
+#     printer.cfg includes the target file first, then openace.cfg, so a line there overrides one
+#     shipped value (REL-02, docs/design/2026-12-02-installer-config-upgrade.md).
 #   * Every destination is computed and every conflict is checked BEFORE anything is written (preflight).
 #   * Each change is recorded in a manifest with a sha256 of what was installed and what was there before,
 #     so uninstall.sh removes only what is still openACE's.
@@ -16,6 +21,7 @@ set -Eeuo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE="$(cd "$HERE/.." && pwd)"
 HELPER="$HERE/openace_install_helper.py"
+USER_TEMPLATE="config/openace-user.cfg"
 ROOT=""; DRY=0; PRINTER=""; FAIL_AFTER=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -46,7 +52,7 @@ TAB="$(printf '\t')"
 log() { echo "openace-install: $*"; }
 ARMED=0   # set to 1 once the rollback journal/trap exist; fail() must roll back from that point on
 fail() { echo "openace-install: $*" >&2; [ "$ARMED" = 1 ] && rollback; exit 1; }
-helper() { python3 "$HELPER" "$@"; }
+helper() { "$PY" "$HELPER" "$@"; }   # Klipper's own interpreter: no separate python3 needed
 drop() { command rm -f -- "$@"; }
 
 [ "${VERIFIED:-0}" = 1 ] || log "WARNING: profile '$PRINTER' is not verified on hardware; paths may be wrong"
@@ -60,25 +66,44 @@ case "$PYVER" in 3.8|3.9|3.10|3.11) ;; *) fail "precondition failed: Klipper's P
 [ -f "$EXTRAS/save_variables.py" ] || fail "precondition failed: Klipper lacks save_variables.py"
 [ -d "$CONFIG_DIR" ] && [ -w "$CONFIG_DIR" ] || fail "precondition failed: $CONFIG_DIR not writable"
 [ -f "$PCFG" ] || fail "precondition failed: $PCFG missing"
-command -v python3 >/dev/null 2>&1 || fail "precondition failed: python3 (used by the installer helper) not found"
-# The package goes next to klippy.py, which is sys.path[0] for klippy: no site-packages, no venv needed.
-PKG_LINK="$KLIPPY/openace"
 PKG_SOURCE="$SOURCE/openace"
 [ -d "$PKG_SOURCE" ] || fail "precondition failed: $PKG_SOURCE is not a directory; is --source the repo root?"
-if [ -e "$PKG_LINK" ] || [ -L "$PKG_LINK" ]; then
-  [ -L "$PKG_LINK" ] || fail "precondition failed: $PKG_LINK exists and is not a symlink; refusing to replace it"
-  [ "$(readlink "$PKG_LINK")" = "$PKG_SOURCE" ] || fail "precondition failed: $PKG_LINK is a symlink to $(readlink "$PKG_LINK"), not to this checkout"
+# The one extras link. Klipper loads only extras/openace.py; every other module is found through it.
+EXTRA_SRC="$SOURCE/klipper/extras/openace.py"
+EXTRA_LINK="$EXTRAS/openace.py"
+[ -f "$EXTRA_SRC" ] || fail "precondition failed: $EXTRA_SRC missing; is --source the repo root?"
+NEED_EXTRA=1
+if [ -e "$EXTRA_LINK" ] || [ -L "$EXTRA_LINK" ]; then
+  [ -L "$EXTRA_LINK" ] || fail "precondition failed: $EXTRA_LINK exists and is not a symlink; refusing to replace it"
+  target="$(readlink "$EXTRA_LINK")"
+  [ "$target" = "$EXTRA_SRC" ] || fail "precondition failed: $EXTRA_LINK is a symlink to $target, not to this checkout"
+  NEED_EXTRA=0
 fi
-EXTRA_FILES=()
-for f in "$SOURCE"/klipper/extras/openace*.py; do
-  dest="$EXTRAS/$(basename "$f")"
-  if [ -e "$dest" ] || [ -L "$dest" ]; then
-    [ -L "$dest" ] || fail "precondition failed: $dest exists and is not a symlink; refusing to replace it"
-    target="$(readlink "$dest")"
-    [ "$target" = "$f" ] || fail "precondition failed: $dest is a symlink to $target, not to this checkout"
-  fi
-  EXTRA_FILES+=("$f")
+# Links an older install made and this one no longer uses: harmless, but say so (the one-time hand
+# conversion removes them; see the README).
+for old in "$KLIPPY/openace" "$EXTRAS"/openace_*.py; do
+  if [ -L "$old" ]; then log "note: $old is a link from an older openACE install and is no longer used; remove it by hand"; fi
 done
+# The shipped target file, linked into the config directory.
+TARGET_SRC="$SOURCE/$TEMPLATE"
+TARGET_LINK="$CONFIG_DIR/openace-target.cfg"
+USER_CFG="$CONFIG_DIR/openace.cfg"
+[ -f "$TARGET_SRC" ] || fail "precondition failed: $TARGET_SRC missing"
+[ -f "$SOURCE/$USER_TEMPLATE" ] || fail "precondition failed: $SOURCE/$USER_TEMPLATE missing"
+NEED_TARGET=1
+if [ -e "$TARGET_LINK" ] || [ -L "$TARGET_LINK" ]; then
+  [ -L "$TARGET_LINK" ] || fail "precondition failed: $TARGET_LINK exists and is not a symlink (openACE links its shipped file there); move it aside"
+  target="$(readlink "$TARGET_LINK")"
+  [ "$target" = "$TARGET_SRC" ] || fail "precondition failed: $TARGET_LINK is a symlink to $target, not to this checkout"
+  NEED_TARGET=0
+fi
+# The shipped file must be exactly what this checkout committed: an edit (a save from the web editor
+# writes through the link) would be lost on the next pull or hide a fix. Changes belong in openace.cfg.
+if git -C "$SOURCE" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if [ -n "$(git -C "$SOURCE" status --porcelain -- "$TEMPLATE" 2>/dev/null)" ]; then
+    fail "precondition failed: $TARGET_SRC has local changes; openACE's shipped file must not be edited. Move your change into openace.cfg (a section with just the line you change), then restore the file with: git -C $SOURCE checkout -- $TEMPLATE"
+  fi
+fi
 # Sections must be searched in printer.cfg AND in every file it includes.
 NEED_SAVE_VARIABLES=1
 SAVE_VARS_FILE=""
@@ -102,29 +127,70 @@ if OWNER="$(helper has-section save_variables "$PCFG")"; then
     log "WARNING: [save_variables] has no filename option; openACE cannot back up the variables file"
   fi
 fi
-if OWNER="$(helper has-section openace "$PCFG")"; then
-  if [ "$(basename "$OWNER")" != "openace.cfg" ]; then
-    fail "precondition failed: an [openace] section already exists in $OWNER; remove it or install by hand"
-  fi
-fi
+# printer.cfg's openACE include block: the target file first, then the user's file.
+INCLUDE_LINES=("[include openace-target.cfg]" "[include openace.cfg]")
+WANT_BLOCK="$(printf '%s\n' "${INCLUDE_LINES[@]}")"
 NEED_INCLUDE=1
-grep -q '^\[include openace.cfg\]' "$PCFG" && NEED_INCLUDE=0
+if HAVE_BLOCK="$(helper block-body "$PCFG" include)"; then
+  if [ "$HAVE_BLOCK" = "$WANT_BLOCK" ]; then
+    NEED_INCLUDE=0
+  else
+    fail "precondition failed: printer.cfg's openACE include block is not the current one. Replace everything between '# >>> openACE include >>>' and '# <<< openACE include <<<' with these two lines, in this order:
+$WANT_BLOCK"
+  fi
+elif grep -Eq '^\[include openace(-target)?\.cfg\]' "$PCFG"; then
+  fail "precondition failed: $PCFG includes openACE's config outside openACE's include block; remove those [include] lines and run the installer again"
+fi
 NEED_TEMPLATE=1
-[ -f "$CONFIG_DIR/openace.cfg" ] && NEED_TEMPLATE=0
+[ -f "$USER_CFG" ] && NEED_TEMPLATE=0
+# The user's config against the shipped file, across every active include (REL-02): a copy of a whole
+# shipped macro, or a setting the shipped macro no longer has, is refused; an option this version does
+# not use is a warning (openACE ignores it and shows it on the screen); every override is listed.
+FINDINGS="$(helper config-check "$SOURCE" "$TARGET_SRC" "$PCFG" "$USER_CFG" "$TARGET_LINK")" \
+  || fail "precondition failed: could not check your config against $TARGET_SRC"
+REFUSALS=0
+OVERRIDES=()
+while IFS="$TAB" read -r kind message; do
+  case "$kind" in
+    "") ;;
+    refuse) echo "openace-install: $message" >&2; REFUSALS=$((REFUSALS + 1));;
+    warn) log "$message";;
+    override) OVERRIDES+=("$message");;
+  esac
+done <<< "$FINDINGS"
+[ "$REFUSALS" = 0 ] || fail "precondition failed: $REFUSALS problem(s) in your config (listed above); nothing was written"
+report_overrides() {
+  if [ -f "$USER_CFG" ]; then
+    if [ "${#OVERRIDES[@]}" = 0 ]; then
+      log "${1}openace.cfg: yours, left as it is; it overrides no shipped setting"
+    else
+      log "${1}openace.cfg: yours, left as it is; it overrides ${#OVERRIDES[@]} shipped setting(s):"
+      for o in "${OVERRIDES[@]}"; do log "    $o"; done
+    fi
+  fi
+}
 NEED_MOONRAKER=0
 if [ -n "${MOONRAKER_CONF:-}" ] && [ -f "$MOONRAKER_CONF" ] && ! grep -q '^\[update_manager openace\]' "$MOONRAKER_CONF"; then
   NEED_MOONRAKER=1
 fi
-log "Klipper Python $PYVER at $PY; package link $PKG_LINK -> $PKG_SOURCE"
+log "Klipper Python $PYVER at $PY; checkout $SOURCE"
+NEED_SV_COPY=0
+if [ -n "$SAVE_VARS_FILE" ] && ! ls "$CONFIG_DIR"/openace-save-variables-backup-* >/dev/null 2>&1; then NEED_SV_COPY=1; fi
 if [ "$DRY" = 1 ]; then
-  log "(dry-run) symlink $PKG_LINK -> $PKG_SOURCE"
-  for f in "${EXTRA_FILES[@]}"; do log "(dry-run) symlink $EXTRAS/$(basename "$f") -> $f"; done
-  [ -n "$SAVE_VARS_FILE" ] && log "(dry-run) copy $SAVE_VARS_FILE to $CONFIG_DIR/openace-save-variables-backup-<stamp>"
+  [ "$NEED_EXTRA" = 1 ] && log "(dry-run) link $EXTRA_LINK -> $EXTRA_SRC"
+  [ "$NEED_TARGET" = 1 ] && log "(dry-run) link $TARGET_LINK -> $TARGET_SRC"
+  [ "$NEED_SV_COPY" = 1 ] && log "(dry-run) copy $SAVE_VARS_FILE to $CONFIG_DIR/openace-save-variables-backup-<stamp>"
   [ "$NEED_SAVE_VARIABLES" = 1 ] && log "(dry-run) append [save_variables] filename: $CONFIG_DIR_ON_PRINTER/openace-variables.cfg to $PCFG"
-  [ "$NEED_INCLUDE" = 1 ] && log "(dry-run) append [include openace.cfg] block to $PCFG"
-  [ "$NEED_TEMPLATE" = 1 ] && log "(dry-run) copy $SOURCE/$TEMPLATE to $CONFIG_DIR/openace.cfg"
+  [ "$NEED_INCLUDE" = 1 ] && log "(dry-run) append the openACE include block (openace-target.cfg, then openace.cfg) to $PCFG"
+  [ "$NEED_TEMPLATE" = 1 ] && log "(dry-run) create $USER_CFG from $SOURCE/$USER_TEMPLATE (no settings)"
   [ "$NEED_MOONRAKER" = 1 ] && log "(dry-run) append [update_manager openace] block to $MOONRAKER_CONF"
+  report_overrides "(dry-run) "
   log "(dry-run) nothing was written"
+  exit 0
+fi
+if [ "$NEED_EXTRA$NEED_TARGET$NEED_SV_COPY$NEED_SAVE_VARIABLES$NEED_INCLUDE$NEED_TEMPLATE$NEED_MOONRAKER" = "0000000" ]; then
+  report_overrides ""
+  log "nothing to do: openACE is installed and up to date with this checkout"
   exit 0
 fi
 
@@ -182,25 +248,23 @@ if [ -n "$SAVE_VARS_FILE" ]; then
 fi
 checkpoint savevars
 
-# --- the package link, so `import openace` works from klippy.py's own directory
-if [ ! -L "$PKG_LINK" ]; then
-  note drop "$PKG_LINK"
-  ln -sfn "$PKG_SOURCE" "$PKG_LINK"
-  record package "$PKG_LINK" "$(helper sha256-text "$PKG_SOURCE")" absent
-  log "linked $PKG_LINK"
+# --- the one extras link
+if [ "$NEED_EXTRA" = 1 ]; then
+  note drop "$EXTRA_LINK"
+  ln -sfn "$EXTRA_SRC" "$EXTRA_LINK"
+  record symlink "$EXTRA_LINK" "$(helper sha256-text "$EXTRA_SRC")" absent
+  log "linked $EXTRA_LINK"
 fi
-checkpoint package
-
-# --- extras symlinks
-for f in "${EXTRA_FILES[@]}"; do
-  dest="$EXTRAS/$(basename "$f")"
-  if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$f" ]; then continue; fi
-  note drop "$dest"
-  ln -sfn "$f" "$dest"
-  record symlink "$dest" "$(helper sha256-text "$f")" absent
-  log "linked $dest"
-done
 checkpoint symlinks
+
+# --- the shipped target file, linked so a pull updates it
+if [ "$NEED_TARGET" = 1 ]; then
+  note drop "$TARGET_LINK"
+  ln -sfn "$TARGET_SRC" "$TARGET_LINK"
+  record target "$TARGET_LINK" "$(helper sha256-text "$TARGET_SRC")" absent
+  log "linked $TARGET_LINK (openACE's shipped file: do not edit it; changes go in openace.cfg)"
+fi
+checkpoint target
 
 # --- printer.cfg: back up once, then append delimited blocks
 if [ "$NEED_SAVE_VARIABLES" = 1 ] || [ "$NEED_INCLUDE" = 1 ]; then
@@ -228,15 +292,16 @@ if [ "$NEED_SAVE_VARIABLES" = 1 ]; then
 fi
 checkpoint save_variables
 if [ "$NEED_INCLUDE" = 1 ]; then
-  append_block "$PCFG" include "[include openace.cfg]"
+  append_block "$PCFG" include "${INCLUDE_LINES[@]}"
 fi
 checkpoint include
 if [ "$NEED_TEMPLATE" = 1 ]; then
-  note drop "$CONFIG_DIR/openace.cfg"
-  cp "$SOURCE/$TEMPLATE" "$CONFIG_DIR/openace.cfg"
-  record template "$CONFIG_DIR/openace.cfg" "$(helper sha256-file "$CONFIG_DIR/openace.cfg")" absent
-  log "installed $CONFIG_DIR/openace.cfg"
+  note drop "$USER_CFG"
+  cp "$SOURCE/$USER_TEMPLATE" "$USER_CFG"
+  record template "$USER_CFG" "$(helper sha256-file "$USER_CFG")" absent
+  log "created $USER_CFG (your settings; it starts with none)"
 fi
+report_overrides ""
 checkpoint template
 if [ "$NEED_MOONRAKER" = 1 ]; then
   ORIGIN="$(git -C "$SOURCE" remote get-url origin 2>/dev/null || echo unknown)"
@@ -245,10 +310,18 @@ if [ "$NEED_MOONRAKER" = 1 ]; then
 fi
 checkpoint moonraker
 
-# --- prove the import actually works under the interpreter Klipper will use. sys.path[0] for `python -c`
-# --- is the working directory, which is exactly how klippy.py sees its own directory.
-IMPORTED="$(cd "$KLIPPY" && "$PY" -c 'import openace, os, sys; sys.stdout.write(os.path.realpath(openace.__file__))')" \
-  || fail "the openace package is not importable by $PY from $KLIPPY"
+# --- prove the import works under the interpreter Klipper will use, the way extras/openace.py does it:
+# --- resolve the link and load the package by its own location (the checkout root is never on sys.path).
+IMPORTED="$("$PY" -I -c 'import importlib.util, os, sys
+link = sys.argv[1]
+package = os.path.join(os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(link)), "..", "..")), "openace")
+spec = importlib.util.spec_from_file_location("openace", os.path.join(package, "__init__.py"), submodule_search_locations=[package])
+module = importlib.util.module_from_spec(spec)
+sys.modules["openace"] = module
+spec.loader.exec_module(module)
+import openace.binding.config_model
+sys.stdout.write(os.path.realpath(openace.__file__))' "$EXTRA_LINK")" \
+  || fail "the openace package is not importable by $PY through $EXTRA_LINK"
 case "$IMPORTED" in
   "$(cd "$PKG_SOURCE" && pwd -P)"/*) log "verified: $PY imports openace from $IMPORTED" ;;
   *) fail "verification failed: $PY imported openace from $IMPORTED, not from $PKG_SOURCE" ;;

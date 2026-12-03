@@ -157,15 +157,17 @@ def test_purge_refuses_a_cold_hotend_and_a_missing_purge(harness):
 # ================================================================== _OPENACE_ZRU_PARK
 
 
-@pytest.mark.parametrize("wmp", [False, True])
-def test_park_never_homes_and_refuses_while_unhomed(harness, wmp):
+@pytest.mark.parametrize("hook", [False, True])
+def test_park_never_homes_and_refuses_while_unhomed(harness, hook):
     """Owner, 2026-12-01: the printer target homes (through the printer's own homing) before it parks;
-    the park macro itself never homes, with or without Wondermaker+, and never moves unhomed."""
+    the park macro itself never homes, with or without a screen's pre-home hook, and never moves
+    unhomed."""
     harness.printer["toolhead"]["homed_axes"] = "x"
-    if wmp:
-        harness.printer["wmp_recovery"] = {"z_reference_valid": False, "homing": False}
+    if hook:
+        harness.macros["_OPENACE_PRE_HOME"] = {"gcode": "RESPOND MSG=pre", "variables": {}}
+        harness.printer["gcode_macro _OPENACE_PRE_HOME"] = {}
     refuses(harness, "_OPENACE_ZRU_PARK", "x and y are not homed")
-    assert not any(line.startswith(("G28", "_WMP")) for line in harness.lines)
+    assert not any(line.startswith(("G28", "_OPENACE_PRE_HOME")) for line in harness.lines)
 
 
 def test_park_needs_only_x_and_y_homed(harness):
@@ -178,7 +180,9 @@ def test_park_needs_only_x_and_y_homed(harness):
 def test_park_declares_the_target_it_moves_to_as_variables(harness):
     """The park target is a contract of the park macro (C1 reads it back): the rendered move is the
     declared variables, not a literal that could drift away from them."""
-    assert MACROS["_OPENACE_ZRU_PARK"]["variables"] == {"park_x": -13, "park_y": 80, "lane_y": 260}
+    # REL-02: every shipped macro also declares its body revision, `openace_rev`.
+    assert MACROS["_OPENACE_ZRU_PARK"]["variables"] == {"park_x": -13, "park_y": 80, "lane_y": 260,
+                                                        "openace_rev": 1}
     harness.run("_OPENACE_ZRU_PARK")
     assert harness.moves == [dict(X=-13.0, Y=80.0, F=15000.0, absolute_coordinates=True,
                                   absolute_extrude=True, speed_factor=1.0, extrude_factor=1.0)]
