@@ -371,6 +371,7 @@ class SerialSession:
         self._session = 0
         self._connected = False
         self._shutdown = False
+        self._writer_waits = 0       # REL-04 F5 test hook: how many times a writer has gone to sleep
 
     # ------------------------------------------------------------------ reactor-thread API
     @property
@@ -752,12 +753,25 @@ class SerialSession:
                     candidate.committed = True
                     pending = candidate
                     break
-                if pending is None and not worker.queue:
+                wait_s = None
+                if pending is None:
+                    # REL-04 F5: nothing written on this pass, so clear `wake` under the lock (not only
+                    # when the queue is empty: a request held behind the one on the wire would
+                    # otherwise leave it set and spin the loop), then sleep until there is work:
+                    # forever with an empty queue, the rest of the wire wait (or the post-reply gap)
+                    # when the head of the queue is held. Everything that makes work -- `send`,
+                    # `_complete` of a committed request, `close`, `_lose` -- sets `wake` after its own
+                    # locked change, so no wakeup is lost.
                     worker.wake.clear()
+                    if worker.queue:
+                        wait_s = max(0.0, self._wire_wait_locked())
             for candidate in expired:
                 self._complete(candidate.request.id, None, ERR_TIMEOUT, entry=candidate)
             if pending is None:
-                worker.wake.wait(self._tick_s)
+                if expired:
+                    continue                           # look at the queue again before sleeping
+                self._writer_waits += 1               # test hook: one per sleep
+                worker.wake.wait(wait_s)
                 continue
             try:
                 if worker.stop.is_set():
@@ -801,21 +815,40 @@ class SerialSession:
     # status polls, counter reads and commands overlapped). So the next ordinary request waits for the
     # previous one's reply, or this long in wall-clock time. A stop never waits.
     WIRE_WAIT_S = 0.25
+    # REL-04 F5: how long the next ordinary request waits after a reply. Replies are now handed over as
+    # they arrive, about 50 ms sooner than when each read ran out its timeout, and nobody has measured
+    # whether the unit accepts a request that soon after it answered. 0 until a walk shows more
+    # timeouts; raise it then rather than reverting F5. A stop never waits.
+    POST_REPLY_GAP_S = 0.0
+
+    def _wire_wait_locked(self) -> float:
+        """Seconds the next ORDINARY request must still wait, 0 when it may go. Called with the lock held.
+
+        It waits while the previous one is on the wire with no reply (up to WIRE_WAIT_S), then for
+        POST_REPLY_GAP_S after the last reply."""
+        on_wire = self.__dict__.get("_on_wire")
+        if on_wire is not None:
+            pending, written_at, clock_at = on_wire
+            # Either clock ending the wait is enough: the session clock is the reactor's in production and
+            # a simulated one under test, where wall-clock waiting would outlast simulated deadlines.
+            remaining = min(self.WIRE_WAIT_S - (time.monotonic() - written_at),
+                            self.WIRE_WAIT_S - (self._now() - clock_at))
+            if (pending.completed or self._pending.get(pending.request.id) is not pending
+                    or remaining <= 0):
+                self._on_wire = None
+            else:
+                return remaining
+        gap = self.POST_REPLY_GAP_S
+        replied_at = self.__dict__.get("_replied_at")
+        if gap > 0 and replied_at is not None:
+            remaining = gap - (time.monotonic() - replied_at)
+            if remaining > 0:
+                return remaining
+        return 0.0
 
     def _awaiting_reply(self) -> bool:
         """Called with the lock held."""
-        on_wire = self.__dict__.get("_on_wire")
-        if on_wire is None:
-            return False
-        pending, written_at, clock_at = on_wire
-        # Either clock ending the wait is enough: the session clock is the reactor's in production and
-        # a simulated one under test, where wall-clock waiting would outlast simulated deadlines.
-        if (pending.completed or self._pending.get(pending.request.id) is not pending
-                or time.monotonic() - written_at >= self.WIRE_WAIT_S
-                or self._now() - clock_at >= self.WIRE_WAIT_S):
-            self._on_wire = None
-            return False
-        return True
+        return self._wire_wait_locked() > 0
 
     def _encode(self, pending: _Pending) -> Optional[bytes]:
         """Encode, reallocating the request id when the framing refuses this one.
@@ -941,6 +974,13 @@ class SerialSession:
                 except ValueError:
                     pass
             completed_at = self._now()
+            if response is not None and pending.written:
+                self._replied_at = time.monotonic()        # POST_REPLY_GAP_S counts from here
+            # The request on the wire (or one committed to it) is finished: a request held behind it
+            # may go now, so the writer is woken rather than left to its wire-wait deadline.
+            wake = worker.wake if (worker is not None and pending.committed and worker.queue) else None
+        if wake is not None:
+            wake.set()
         if error == ERR_TIMEOUT:
             self.stats.timeout(written=pending.written)
         elif response is not None and pending.written_at is not None:

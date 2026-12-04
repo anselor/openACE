@@ -201,6 +201,9 @@ def test_a_newly_plugged_unit_appears_without_a_scan_command(manual_printer, tmp
     Candidate = namedtuple('Candidate', 'device generation serial_number by_path')
     found = []
     host.runtime.discover = lambda framings: list(found)
+    # REL-04 F4: the tick walks sysfs only when the USB inventory changed, so the fake inventory's
+    # fingerprint follows what is attached.
+    host.runtime.inventory_fingerprint = lambda root='/': tuple(found)
     published = []
     real = host._publish
     host._publish = lambda *a, **k: (published.append(1), real(*a, **k))[1]
@@ -259,3 +262,229 @@ def test_unit_add_saves_the_detected_generation_when_none_is_given(manual_printe
     assert 'generation' not in r.obj.store.registrations['ace1']
     r.run('OPENACE_UNIT_ADD UNIT=ace2 GENERATION=ace2 USB_SERIAL=OTHER')   # an explicit value wins
     assert r.obj.store.registrations['ace2']['generation'] == 'ace2'
+
+
+# ----------------------------------------------------------------------------- REL-04 F4
+
+class Inventory:
+    """A fake USB inventory: what a sysfs walk finds, and the fingerprint the hot-plug scan compares.
+    `during_walk` runs inside a walk, after the fingerprint for it was taken."""
+
+    def __init__(self, monkeypatch, runtime):
+        self.found, self.fp, self.walks, self.during_walk = [], 0, [], None
+        monkeypatch.setattr(runtime, 'discover', self.discover)
+        monkeypatch.setattr(runtime, 'inventory_fingerprint', lambda root='/': self.fp)
+
+    def discover(self, framings, root='/'):
+        names = sorted({f.NAME for f in framings})
+        self.walks.append(names)
+        result = [c for c in self.found if c.generation in names]
+        if self.during_walk is not None:                                  # lands after the walk read it
+            hook, self.during_walk = self.during_walk, None
+            hook()
+        return result
+
+    def plug(self, candidate):
+        self.found.append(candidate)
+        self.fp += 1
+
+
+def _candidate(device='/dev/ttyACM7', generation='ace2', serial='NEW123', by_path=None):
+    from openace.transport.discovery import PortCandidate
+    return PortCandidate(device, '1a86', '55d3', generation, by_path=by_path, serial_number=serial)
+
+
+def test_an_unchanged_inventory_is_not_walked_and_publishes_nothing(manual_printer, monkeypatch):
+    r = manual_printer()
+    host = r.obj
+    inv = Inventory(monkeypatch, host.runtime)
+    inv.plug(_candidate())
+    host._scan_candidates(0.0)                                            # changed: walked
+    host._scan_candidates(0.0)                                            # the confirming walk
+    walks = len(inv.walks)
+    published = []
+    real = host._publish
+    host._publish = lambda *a, **k: (published.append(1), real(*a, **k))[1]
+    for _ in range(5):
+        host._scan_candidates(0.0)
+    assert len(inv.walks) == walks and published == []
+    assert [row['usb_serial'] for row in host.unit_candidates] == ['NEW123']
+    counts = host.cost_report.counters.snapshot()
+    assert counts['candidate_ticks'] >= 7
+
+
+def test_a_plugged_in_device_is_listed_on_the_next_tick(manual_printer, monkeypatch):
+    r = manual_printer()
+    host = r.obj
+    inv = Inventory(monkeypatch, host.runtime)
+    host._scan_candidates(0.0)
+    host._scan_candidates(0.0)
+    assert host.unit_candidates == []
+    inv.plug(_candidate())
+    host._scan_candidates(0.0)
+    assert [row['usb_serial'] for row in host.unit_candidates] == ['NEW123']
+    assert host._ui_content()['unclaimed_candidates'] == 1
+
+
+def test_a_late_by_path_link_is_found_by_the_confirming_walk_and_a_usb_path_unit_binds(manual_printer,
+                                                                                      monkeypatch):
+    r = manual_printer()
+    host = r.obj
+    inv = Inventory(monkeypatch, host.runtime)
+    opened = []
+    monkeypatch.setattr(host.runtime.UnitRuntime, 'open',
+                        lambda rt, on_done, **kw: opened.append((rt.unit.id, kw.get('candidate'))))
+    r.run('OPENACE_UNIT_ADD UNIT=ace0 GENERATION=ace2 USB_PATH=usb-1.4')
+    assert host.units['ace0'].status == 'unbound'
+    host._scan_candidates(0.0)
+    host._scan_candidates(0.0)                                            # settled: nothing attached
+    inv.plug(_candidate(serial=None))                                     # the kernel node, no udev link yet
+    host._scan_candidates(0.0)
+    assert host.unit_candidates[0]['usb_path'] is None
+    # udev makes the link; the fingerprint this fake reports does not move, so only the confirming
+    # walk can see it.
+    inv.found[0] = _candidate(serial=None, by_path='/dev/serial/by-path/usb-1.4')
+    walks = len(inv.walks)
+    host._scan_candidates(0.0)
+    assert len(inv.walks) == walks + 1
+    assert host.unit_candidates[0]['usb_path'] == '/dev/serial/by-path/usb-1.4'
+    host._scan_candidates(0.0)
+    assert len(inv.walks) == walks + 1                                    # one confirming walk, no more
+    walks = len(inv.walks)
+    host._retry_unbound_units_once(r.printer.get_reactor().monotonic())  # from the cached list
+    assert len(inv.walks) == walks
+    assert opened and opened[0][0] == 'ace0' and opened[0][1].by_path.endswith('usb-1.4')
+
+
+def test_binding_or_removing_a_unit_moves_claimed_by_on_the_next_tick_with_no_walk(manual_printer,
+                                                                                   monkeypatch):
+    r = manual_printer()
+    host = r.obj
+    inv = Inventory(monkeypatch, host.runtime)
+    inv.plug(_candidate())
+    monkeypatch.setattr(host.runtime.UnitRuntime, 'open', lambda rt, on_done, **kw: None)
+    host._scan_candidates(0.0)
+    host._scan_candidates(0.0)
+    assert host._ui_content()['unclaimed_candidates'] == 1
+    walks = len(inv.walks)
+    r.run('OPENACE_UNIT_ADD UNIT=ace0 GENERATION=ace2 USB_SERIAL=NEW123')   # binds (its own walk)
+    walks = len(inv.walks)
+    host._scan_candidates(0.0)
+    assert len(inv.walks) == walks
+    assert host.unit_candidates[0]['claimed_by'] == 'ace0'
+    assert host._ui_content()['unclaimed_candidates'] == 0
+    r.run('OPENACE_UNIT_REMOVE UNIT=ace0')
+    walks = len(inv.walks)
+    host._scan_candidates(0.0)
+    assert len(inv.walks) == walks
+    assert host.unit_candidates[0]['claimed_by'] is None
+    assert host._ui_content()['unclaimed_candidates'] == 1
+
+
+def test_openace_unit_scan_always_walks_and_refreshes_the_cache(manual_printer, monkeypatch):
+    r = manual_printer()
+    host = r.obj
+    inv = Inventory(monkeypatch, host.runtime)
+    host._scan_candidates(0.0)
+    host._scan_candidates(0.0)
+    inv.found.append(_candidate())                                        # the fingerprint did not move
+    host._scan_candidates(0.0)
+    assert host.unit_candidates == []
+    walks = len(inv.walks)
+    r.run('OPENACE_UNIT_SCAN')
+    assert len(inv.walks) == walks + 1 and inv.walks[-1] == ['ace', 'ace2']
+    assert [c.serial_number for c in host._candidate_cache().candidates] == ['NEW123']
+    assert [row['usb_serial'] for row in host.unit_candidates] == ['NEW123']
+
+
+def test_bind_without_a_list_walks_every_framing_and_refreshes_the_shared_cache(manual_printer, monkeypatch):
+    """A reopen after the node comes back binds from its own walk, without waiting for the tick."""
+    r = manual_printer()
+    host = r.obj
+    inv = Inventory(monkeypatch, host.runtime)
+    r.run('OPENACE_UNIT_ADD UNIT=ace0 GENERATION=ace2 USB_SERIAL=NEW123')
+    host._scan_candidates(0.0)
+    host._scan_candidates(0.0)
+    runtime = host.units['ace0']
+    assert runtime.candidate_cache is host._candidate_cache()
+    inv.plug(_candidate())                                                # the hub came back
+    walks = len(inv.walks)
+    candidate = runtime.bind()                                            # what reopen does
+    assert candidate.serial_number == 'NEW123'
+    assert len(inv.walks) == walks + 1 and inv.walks[-1] == ['ace', 'ace2']
+    cache = host._candidate_cache()
+    assert cache.fingerprint == inv.fp and [c.serial_number for c in cache.candidates] == ['NEW123']
+    host._scan_candidates(0.0)                                            # the tick sees the walk's result
+    assert [row['usb_serial'] for row in host.unit_candidates] == ['NEW123']
+
+
+def test_only_the_unbound_retry_tick_binds_from_the_cached_list(manual_printer, monkeypatch):
+    r = manual_printer()
+    host = r.obj
+    Inventory(monkeypatch, host.runtime)
+    calls = []
+    real = host.runtime.UnitRuntime.bind
+
+    def spy(rt, claimed=None, candidates=None):
+        calls.append(candidates is not None)
+        return real(rt, claimed=claimed, candidates=candidates)
+    monkeypatch.setattr(host.runtime.UnitRuntime, 'bind', spy)
+    r.run('OPENACE_UNIT_ADD UNIT=ace0 GENERATION=ace2 USB_SERIAL=NEW123')   # unit add: walks
+    assert calls == [False]
+    host._scan_candidates(0.0)
+    host._retry_unbound_units_once(r.printer.get_reactor().monotonic())
+    assert calls == [False, True]
+
+
+def test_a_reopen_walk_by_one_generation_keeps_the_others_candidates(manual_printer, monkeypatch):
+    r = manual_printer()
+    host = r.obj
+    inv = Inventory(monkeypatch, host.runtime)
+    monkeypatch.setattr(host.runtime.UnitRuntime, 'open', lambda rt, on_done, **kw: None)
+    one = _candidate('/dev/ttyUSB0', 'ace', 'ONE')
+    two = _candidate('/dev/ttyACM0', 'ace2', 'TWO')
+    inv.plug(one)
+    inv.plug(two)
+    r.run('OPENACE_UNIT_ADD UNIT=ace0 GENERATION=ace2 USB_SERIAL=TWO')
+    r.run('OPENACE_UNIT_ADD UNIT=ace1 GENERATION=ace USB_SERIAL=ONE')
+    host._scan_candidates(0.0)
+    host._scan_candidates(0.0)
+    for unit_id in ('ace0', 'ace1'):                                      # each reopen walk, in turn
+        assert host.units[unit_id].bind().serial_number == ('TWO' if unit_id == 'ace0' else 'ONE')
+        host._scan_candidates(0.0)
+        assert sorted(row['usb_serial'] for row in host.unit_candidates) == ['ONE', 'TWO']
+
+
+def test_a_device_that_appears_during_a_walk_is_picked_up_on_the_next_tick(manual_printer, monkeypatch):
+    r = manual_printer()
+    host = r.obj
+    inv = Inventory(monkeypatch, host.runtime)
+    host._scan_candidates(0.0)
+    host._scan_candidates(0.0)
+    inv.fp += 1                                                           # something changed
+    inv.during_walk = lambda: inv.plug(_candidate())                      # and a device lands mid-walk
+    host._scan_candidates(0.0)
+    assert host.unit_candidates == []                                     # this walk missed it
+    host._scan_candidates(0.0)
+    assert [row['usb_serial'] for row in host.unit_candidates] == ['NEW123']
+
+
+def test_the_retry_tick_binds_a_hot_plugged_unit_before_the_scan_has_walked(manual_printer, monkeypatch):
+    """The scan and the unbound-unit retry run on separate timers: after a plug event the retry may
+    come first. It must not bind from the list of the walk before the plug."""
+    r = manual_printer()
+    host = r.obj
+    inv = Inventory(monkeypatch, host.runtime)
+    opened = []
+    monkeypatch.setattr(host.runtime.UnitRuntime, 'open',
+                        lambda rt, on_done, **kw: opened.append((rt.unit.id, kw.get('candidate'))))
+    r.run('OPENACE_UNIT_ADD UNIT=ace0 GENERATION=ace2 USB_PATH=usb-1.4')
+    host._scan_candidates(0.0)
+    host._scan_candidates(0.0)                                            # settled: nothing attached
+    assert host.units['ace0'].status == 'unbound' and opened == []
+    inv.plug(_candidate(serial=None, by_path='/dev/serial/by-path/usb-1.4'))
+    walks = len(inv.walks)
+    host._retry_unbound_units_once(r.printer.get_reactor().monotonic())  # before any scan tick
+    assert len(inv.walks) == walks + 1                                    # it walked: the list was stale
+    assert opened and opened[0][0] == 'ace0' and opened[0][1].by_path.endswith('usb-1.4')
+    assert host._candidate_cache().fingerprint == inv.fp                  # and refreshed the cache

@@ -2,7 +2,8 @@
 
 pyserial **3.4** is what the ZR-Ultra's klippy-env ships (docs/research/target-environments.md), so only
 3.4 API is used: the `Serial(...)` constructor keywords below, `read`, `write`, `close`, `in_waiting`,
-`reset_input_buffer`. Nothing from 3.5+ (no `cancel_read`, no `Serial.threaded`).
+`reset_input_buffer`. (3.4 also has `cancel_read` on POSIX; openACE does not need it: a reader parked in
+`read` returns within READ_TIMEOUT_S, and `close` ends it.)
 
 Per-generation keyword defaults are carried over from multiACE's `SERIAL_KWARGS`
 (`ace_protocol_v1.py:32-37`, `ace_protocol_v2.py:136`), GPL-3.0, with one openACE change: V1's upstream
@@ -38,8 +39,19 @@ class SerialPort:
             raise PortError("cannot open %s: %s" % (path, exc))
 
     def read(self, size):
+        """Up to about `size` bytes, handed over as soon as any arrive (REL-04 F5).
+
+        pyserial's `read(size)` returns only when `size` bytes arrived or the timeout ran out, and ACE
+        replies are shorter than a read, so every reply used to wait for the end of the 100 ms window.
+        `read(1)` returns at the first byte (still at most READ_TIMEOUT_S when nothing comes, so
+        `close` behaves as before); whatever else has already arrived is then taken without waiting."""
         try:
-            return self._serial.read(size)
+            data = self._serial.read(1)
+            if data and size > 1:
+                waiting = self._serial.in_waiting
+                if waiting:
+                    data += self._serial.read(min(waiting, max(size - 1, 1)))
+            return data
         except (serial.SerialException, OSError) as exc:
             raise PortError("read failed on %s: %s" % (self.path, exc))
 

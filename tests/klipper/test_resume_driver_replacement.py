@@ -23,7 +23,7 @@ def test_lost_assist_driver_obligations_survive_reopen_and_corrected_resume(rig,
         # Discovery reports no port until the explicit correction. Serial,
         # stop, recovery and selection behavior all remain production code.
         missing.setattr(runtime, 'port_present', lambda: False)
-        def absent(claimed=None):
+        def absent(claimed=None, candidates=None):
             raise BindingNotFound('test cable is still absent')
         missing.setattr(runtime, 'bind', absent)
         old.close('test link interruption while printing')

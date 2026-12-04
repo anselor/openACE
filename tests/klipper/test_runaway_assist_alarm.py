@@ -17,20 +17,29 @@ def test_an_alert_is_listed_at_once_but_said_only_after_it_has_stood_a_while(rig
     r.obj.ALERT_SAY_AFTER_S = (20.0, 6.0)
     unconfirmed_assist_off(r)
     assert len(r.obj.get_status(0)['alerts']) == 1 and alert_lines(r) == []
-    r.printer.get_reactor().advance(7)
+    r.printer.get_reactor().advance(8)                       # the alert timer says it once it has stood
     assert len(r.obj.get_status(0)['alerts']) == 1 and len(alert_lines(r)) == 1
     r.obj.get_status(0)
+    announce(r)
     assert len(alert_lines(r)) == 1
 
 
 def assisted(rig):
     r = rig()
     r.setup_map()
-    r.obj.ALERT_SAY_AFTER_S = (0.0, 0.0)    # these tests are about what is said; the wait has its own test
     r.obj.coordinator.config.print_active = lambda: True   # loaded assist exists only while a print is active
     r.run('OPENACE_SELECT TOOL=0')
     assert r.obj.coordinator.buffer_owners['h0']['state'] == 'enabled'
+    # These tests are about what is said; the wait has its own test. Set after the selection: the
+    # alert timer (REL-04 F3) runs while a selection pumps the reactor, and the selection's own
+    # momentarily unconfirmed stops are exactly what the wait exists to keep off the console.
+    r.obj.ALERT_SAY_AFTER_S = (0.0, 0.0)
     return r
+
+
+def announce(r):
+    """REL-04 F3: alerts are said by their own 1 s timer, never by a status read."""
+    r.printer.get_reactor().advance(r.obj.ALERT_TICK_S + 0.1)
 
 
 def alert_lines(r):
@@ -53,6 +62,8 @@ def test_an_unconfirmed_assist_stop_outside_a_print_is_one_critical_alert_logged
     status = json.loads(json.dumps(r.obj.get_status(0)))
     r.obj.get_status(0)
     r.obj.get_status(0)
+    announce(r)
+    announce(r)
     alerts = status['alerts']
     assert len(alerts) == 1
     alert = alerts[0]
@@ -70,8 +81,10 @@ def test_the_alert_shows_while_printing_and_while_paused(rig):
     ps = r.printer.lookup_object('print_stats')
     ps.note_start()
     assert len(r.obj.get_status(0)['alerts']) == 1
+    announce(r)
     ps.note_pause()
     assert len(r.obj.get_status(0)['alerts']) == 1
+    announce(r)
     assert len(alert_lines(r)) == 1
 
 
@@ -85,7 +98,8 @@ def test_an_ownerless_driver_stop_obligation_is_a_warning_that_does_not_claim_as
     unit.stop_obligations = lambda: tuple(obligations)
     r.printer.lookup_object('print_stats').note_start()
     status = json.loads(json.dumps(r.obj.get_status(0)))
-    r.obj.get_status(0)
+    announce(r)
+    announce(r)
     assert len(status['alerts']) == 1, status['alerts']
     alert = status['alerts'][0]
     assert alert['severity'] == 'warning' and alert['kind'] == 'stop_unconfirmed'
@@ -111,10 +125,12 @@ def test_a_confirmed_stop_clears_the_alert(rig):
     r = assisted(rig)
     unconfirmed_assist_off(r)
     assert len(r.obj.get_status(0)['alerts']) == 1
+    announce(r)
     remembered(r.obj, 'h0', 'ace0', 0)
     r.run('OPENACE_RECOVER HEAD=h0')
     assert 'h0' not in r.obj.coordinator.buffer_owners
     assert r.obj.get_status(0)['alerts'] == []
+    announce(r)
     assert len(alert_lines(r)) == 1
 
 
@@ -123,4 +139,5 @@ def test_no_alert_when_the_assist_off_confirms(rig):
     r.run('OPENACE_ASSIST_OFF HEAD=h0')
     assert not r.obj.coordinator.buffer_owners
     assert r.obj.get_status(0)['alerts'] == []
+    announce(r)
     assert alert_lines(r) == []

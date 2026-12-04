@@ -127,3 +127,70 @@ def test_a_path_binding_is_the_approved_fallback_for_a_unit_with_no_serial(tmp_p
     assert candidates[0].serial_number is None
     bound = resolve_binding("ace0", "usb_path:pci-0000:00:14.0-usb-0:3:1.0", candidates)
     assert bound.device.endswith("ttyACM0")
+
+
+# ----------------------------------------------------------------------------- REL-04 F4
+
+def add_virtual_tty(root, name):
+    """A virtual console or pty: a class entry with no `device` link."""
+    os.makedirs(os.path.join(root, "sys/class/tty", name))
+
+
+def _reference_discover(framings, root):
+    """`discover()` as it was before REL-04: every tty walked, no `device` check."""
+    import openace.transport.discovery as d
+    original = os.path.lexists
+    try:
+        d.os.path.lexists = lambda path: True
+        return d.discover(framings, root)
+    finally:
+        d.os.path.lexists = original
+
+
+def test_virtual_ttys_are_skipped_with_the_same_candidates_as_before(tmp_path, monkeypatch):
+    import openace.transport.discovery as d
+    root = str(tmp_path)
+    add_tty(root, "ttyACM0", "1a86", "55d3", serial="A", by_path="p-3")
+    add_tty(root, "ttyUSB0", "28e9", "018a", levels=2)
+    for n in range(20):
+        add_virtual_tty(root, "tty%d" % n)
+    walked = []
+    real = d.read_usb_ids
+    monkeypatch.setattr(d, "read_usb_ids", lambda name, r: (walked.append(name), real(name, r))[1])
+    found = discover([V1Framing, V2Framing], root)
+    assert sorted(walked) == ["ttyACM0", "ttyUSB0"]                       # no virtual tty is walked
+    monkeypatch.setattr(d, "read_usb_ids", real)
+    assert found == _reference_discover([V1Framing, V2Framing], root)
+
+
+def test_the_inventory_fingerprint_moves_on_a_replug_and_on_udev_links_and_not_otherwise(tmp_path):
+    import shutil
+    from openace.transport.discovery import inventory_fingerprint
+    root = str(tmp_path)
+    add_tty(root, "ttyACM0", "1a86", "55d3", serial="A")
+    add_virtual_tty(root, "tty1")
+    first = inventory_fingerprint(root)
+    assert inventory_fingerprint(root) == first                           # nothing changed
+    add_virtual_tty(root, "tty2")                                         # a virtual tty: not inventory
+    assert inventory_fingerprint(root) == first
+    # A quick re-plug into the same port: the kernel makes a new class node (new inode).
+    class_dir = os.path.join(root, "sys/class/tty", "ttyACM0")
+    os.rename(class_dir, class_dir + ".old")
+    os.makedirs(class_dir)
+    os.symlink(os.path.join(root, "sys/devices/usb1/ttyACM0-dev"), os.path.join(class_dir, "device"))
+    shutil.rmtree(class_dir + ".old")
+    replugged = inventory_fingerprint(root)
+    assert replugged != first and [n for n, _ in replugged[0]] == ["ttyACM0"]
+    by_path = os.path.join(root, "dev/serial/by-path")
+    os.makedirs(by_path)
+    os.symlink("../../ttyACM0", os.path.join(by_path, "p-3"))             # udev makes the by-path link
+    linked = inventory_fingerprint(root)
+    assert linked != replugged
+    by_id = os.path.join(root, "dev/serial/by-id")
+    os.makedirs(by_id)
+    os.symlink("../../ttyACM0", os.path.join(by_id, "usb-ACE_A-if00"))     # and the by-id link
+    both = inventory_fingerprint(root)
+    assert both != linked
+    os.remove(os.path.join(by_path, "p-3"))                               # a link disappears
+    assert inventory_fingerprint(root) != both
+    assert inventory_fingerprint(root) == inventory_fingerprint(root)

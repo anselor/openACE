@@ -357,7 +357,25 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         Before this driver has a status sample, and for any slot the device did not describe, `motion` is
         `"unknown"` -- which `SlotSnapshot.known_idle` answers False for. A stop is confirmed only
         against `known_idle`, so an absent report can never be read as "it has stopped".
+
+        REL-04 F1: the same object is handed back while nothing it is built from has changed: `_seq`
+        (every sample and every event; `_status` is replaced only with a bump, and is compared by object
+        as well), the transport session and its link, `_connected` and `_fault` (both can change without a
+        bump), and the identity and config objects. Values are compared with `==`, objects with `is`.
+        Its `slots` is a tuple, so a reader cannot change the shared snapshot.
         """
+        session = self.session
+        key = (self._seq, session.session, session.connected, self._connected, self._fault)
+        cached = self.__dict__.get("_snapshot_cache")
+        if (cached is not None and cached[0] == key and cached[1] is self.identity
+                and cached[2] is self._status and cached[3] is self.config):
+            return cached[4]
+        snap = self._build_snapshot()
+        self._snapshot_cache = (key, self.identity, self._status, self.config, snap)
+        return snap
+
+    def _build_snapshot(self) -> UnitSnapshot:
+        """A fresh snapshot, never cached (`snapshot()` decides when one is needed)."""
         slots = []
         for index in range(self.config.slots):
             entry = self._status.slot(index)
@@ -365,7 +383,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
                                       None, entry.firmware_identified,
                                       entry.filament_state, entry.filament_word, tag=entry.tag))
         return UnitSnapshot(self.unit_id, self.session.session, self._seq,
-                            self._connected and self.session.connected, slots, self._fault,
+                            self._connected and self.session.connected, tuple(slots), self._fault,
                             self._device_identity())
 
     def _device_identity(self) -> Optional[DeviceIdentity]:

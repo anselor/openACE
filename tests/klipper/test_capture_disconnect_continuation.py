@@ -19,7 +19,7 @@ def test_capture_disconnect_no_stop_confirmation_then_rebind_correct_and_continu
     original = old.feed
     injected = []
     with monkeypatch.context() as missing:
-        def absent(claimed=None):
+        def absent(claimed=None, candidates=None):
             raise BindingNotFound('injected unplug during capture; still absent')
         def feed(slot, mm, timeout, op, **kwargs):
             result = original(slot, mm, timeout, op, **kwargs)

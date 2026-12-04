@@ -129,6 +129,11 @@ def discover(framings: Sequence, root: str = "/") -> List[PortCandidate]:
     except (IOError, OSError):
         return out
     for name in names:
+        # A tty with no `device` link (a virtual console, a pty) has no USB ancestor, so
+        # `read_usb_ids` would return (None, None, None) for it after a realpath and up to 16 failed
+        # opens. One lexists skips it with the same result (REL-04 F4).
+        if not os.path.lexists(os.path.join(tty_root, name, "device")):
+            continue
         vid, pid, serial = read_usb_ids(name, root)
         if vid is None or (vid, pid) not in wanted:
             continue
@@ -139,6 +144,39 @@ def discover(framings: Sequence, root: str = "/") -> List[PortCandidate]:
                                  by_path.get(device),
                                  serial or (_serial_from_by_id(link_id) if link_id else None)))
     return out
+
+
+def _inodes(directory: str, only_with_device: bool = False) -> Tuple[Tuple[str, int], ...]:
+    try:
+        names = sorted(os.listdir(directory))
+    except (IOError, OSError):
+        return ()
+    out = []
+    for name in names:
+        path = os.path.join(directory, name)
+        if only_with_device and not os.path.lexists(os.path.join(path, "device")):
+            continue
+        try:
+            out.append((name, os.lstat(path).st_ino))
+        except OSError:
+            continue
+    return tuple(out)
+
+
+def inventory_fingerprint(root: str = "/") -> Tuple[Tuple[Tuple[str, int], ...], ...]:
+    """What `discover()` reads, cheaply: changes whenever a walk could find something different.
+
+    REL-04 F4. It covers every tty with a `device` link, as (name, inode of its sysfs class entry) -- a
+    re-enumerated device, a quick re-plug into the same port included, gets a new sysfs node and so a
+    new inode -- and every `/dev/serial/by-id` and `/dev/serial/by-path` entry with its inode. The udev
+    links matter: a walk made after the kernel node appeared but before udev made the links records a
+    candidate with no `by_path`, and a `usb_path:` unit matches only on `by_path`.
+
+    Take it immediately BEFORE the walk it is stored with: a change during the walk then differs from
+    the stored value, and the next check walks again."""
+    return (_inodes(os.path.join(root, "sys/class/tty"), only_with_device=True),
+            _inodes(os.path.join(root, "dev/serial", "by-id")),
+            _inodes(os.path.join(root, "dev/serial", "by-path")))
 
 
 def _serial_from_by_id(link: str) -> Optional[str]:

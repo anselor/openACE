@@ -231,3 +231,29 @@ def test_unfinished_window_expires_and_polling_returns_to_idle(driver_rig):
     r.driver.poll()
     assert not r.driver._burst_windows
     assert r.driver.next_poll_interval() == IDLE_POLL_S
+
+
+def test_a_post_stop_window_closes_only_after_the_counters_held_still_for_two_intervals(driver_rig):
+    """REL-04 F5: replies are handed over when they arrive (near zero latency on the pty), so two
+    unchanged samples alone could close the window a reply-latency or two after the last movement.
+    The window closes only once the counters have also held still for 2 x interval_s."""
+    import time
+    r = driver_rig()
+    op = _started(r)
+    r.device.queue_assist_counter_samples(0, [(0, 0, 0), (49, 4, 4)] + [(49, 4, 4)] * 20)
+    ready, done = [], []
+    interval = .2
+    assert r.driver.begin_assist_window(0, op, "window-still", "feed", interval,
+                                        lambda ok, why: ready.append(ok)).ok
+    assert r.run(lambda: ready)
+    window = r.driver._burst_windows["window-still"]
+    assert r.run(lambda: len(window.samples) >= 2, poll_every=0.005)       # the moving sample is in
+    moved_at = window.samples[-1].received_at
+    assert r.driver.finish_assist_window("window-still", 0.9, 1, done.append).ok
+    assert r.run(lambda: done, poll_every=0.005)
+    result = done[0]
+    assert result.verdict == BURST_VERIFIED and result.decoder_lower_bound_mm == 4
+    closed_at = result.samples[-1].received_at
+    assert closed_at - moved_at >= 2 * interval - 0.01                      # held still for 2 intervals
+    assert closed_at - moved_at < 0.9                                       # and closed before the deadline
+    assert time.monotonic() >= closed_at

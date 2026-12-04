@@ -1,6 +1,6 @@
 """Plain-data types shared by the coordinator and the hardware contracts."""
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..domain.identity import FilamentIdentity
 
@@ -327,7 +327,9 @@ class UnitSnapshot:
     session: int
     seq: int
     connected: bool
-    slots: List[SlotSnapshot]
+    # A tuple from the ACE drivers and the identity overlay (REL-04 F1): their snapshots are shared
+    # between readers, so a reader cannot change one. Other units may still build a list.
+    slots: Sequence[SlotSnapshot]
     fault: Optional[str]
     device: Optional[DeviceIdentity] = None
 

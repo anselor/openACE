@@ -1351,3 +1351,138 @@ def test_a_reply_after_its_deadline_counts_as_a_timeout_not_a_reply(link_factory
         assert session.stats.snapshot()["timeouts"] == 1 and session.stats.snapshot()["reply_count"] == 0
     finally:
         session.close()
+
+
+# ----------------------------------------------------------------------------- REL-04 F5
+
+class TimedMarshal(Marshal):
+    """Records when each result was handed to the reactor (the moment the transport finished it)."""
+
+    def __init__(self):
+        super().__init__()
+        self.times = []
+
+    def __call__(self, fn):
+        self.times.append(time.monotonic())
+        super().__call__(fn)
+
+
+@pytest.mark.parametrize("generation", ["ace2", "ace"])
+def test_a_round_trip_is_handed_over_when_the_reply_arrives(link_factory, generation):
+    marshal = TimedMarshal()
+    link = link_factory(generation)
+    session, _ = make_session(link, generation, marshal)
+    connect(session, marshal)
+    try:
+        trips = []
+        for _ in range(10):
+            results = []
+            marshal.times = []
+            sent = time.monotonic()
+            session.send("get_status", {}, 2.0, results.append)
+            assert marshal.wait(lambda: results)
+            trips.append(marshal.times[0] - sent)
+        trips.sort()
+        assert trips[len(trips) // 2] < 0.020, trips           # it was ~100 ms: the read timeout
+    finally:
+        session.close()
+
+
+def test_an_idle_writer_sleeps_until_there_is_work(link_factory):
+    marshal = Marshal()
+    link = link_factory("ace2")
+    session, _ = make_session(link, "ace2", marshal)
+    connect(session, marshal)
+    try:
+        time.sleep(0.1)
+        before = session._writer_waits
+        time.sleep(1.0)
+        assert session._writer_waits == before                # no loop iterations while idle
+        results = []
+        session.send("get_info", {}, 2.0, results.append)       # and work still wakes it at once
+        assert marshal.wait(lambda: results) and results[0].ok
+    finally:
+        session.close()
+
+
+def test_a_request_held_behind_the_one_on_the_wire_does_not_spin_the_writer(link_factory):
+    marshal = Marshal()
+    link = link_factory("ace2")
+    session, _ = make_session(link, "ace2", marshal)
+    connect(session, marshal)
+    try:
+        time.sleep(0.05)
+        link.faults.drop_next = 1                              # the first reply never comes
+        first, second = [], []
+        before = session._writer_waits
+        session.send("get_status", {}, 1.0, first.append)
+        session.send("get_info", {}, 2.0, second.append)
+        assert marshal.wait(lambda: second, timeout=3.0)       # goes after WIRE_WAIT_S
+        assert second[0].ok
+        assert session._writer_waits - before <= 6             # a handful, not a spin
+    finally:
+        session.close()
+
+
+def test_a_finished_request_wakes_the_writer_for_the_one_held_behind_it(link_factory):
+    marshal = TimedMarshal()
+    link = link_factory("ace2")
+    session, _ = make_session(link, "ace2", marshal)
+    connect(session, marshal)
+    try:
+        results = []
+        sent = time.monotonic()
+        session.send("get_status", {}, 2.0, results.append)
+        session.send("get_info", {}, 2.0, results.append)
+        assert marshal.wait(lambda: len(results) == 2)
+        assert all(r.ok for r in results)
+        assert marshal.times[-1] - sent < SerialSession.WIRE_WAIT_S   # not held for the wire wait
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("generation", ["ace2", "ace"])
+def test_a_reply_written_byte_by_byte_completes_its_request(link_factory, generation):
+    """`read(1)` makes split frames the normal case: the decoders keep partial frames, the start
+    marker split across reads included."""
+    import os
+
+    from openace.protocol.v2 import Cmd
+    from tests.emulator.ace_frames import encode_v1_response, encode_v2_response
+
+    marshal = Marshal()
+    link = link_factory(generation)
+    session, _ = make_session(link, generation, marshal)
+    connect(session, marshal)
+    try:
+        results = []
+        link.faults.drop_next = 1                              # the device's own answer is withheld
+        request = session.send("get_status", {}, 3.0, results.append)
+        time.sleep(0.05)
+        frame = (encode_v2_response(request.request_id, Cmd.GET_STATUS, b"") if generation == "ace2"
+                 else encode_v1_response(request.request_id, {"status": "ready"}))
+        for byte in frame:
+            os.write(link._master, bytes([byte]))
+            time.sleep(0.003)
+        assert marshal.wait(lambda: results)
+        assert results[0].error == "" and results[0].response is not None
+    finally:
+        session.close()
+
+
+def test_the_post_reply_gap_holds_the_next_ordinary_request(link_factory):
+    marshal = TimedMarshal()
+    link = link_factory("ace2")
+    session, _ = make_session(link, "ace2", marshal)
+    session.POST_REPLY_GAP_S = 0.2
+    connect(session, marshal)
+    try:
+        first, second = [], []
+        session.send("get_status", {}, 2.0, first.append)
+        accepted = session.send("get_info", {}, 2.0, second.append)
+        assert marshal.wait(lambda: first and second)
+        replied = marshal.times[-2]
+        written = session.delivery_time(accepted.handle)
+        assert written is not None and written - replied >= 0.2 - 0.005
+    finally:
+        session.close()

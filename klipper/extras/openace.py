@@ -73,6 +73,7 @@ from openace.model.unit_settings import DEFAULT_FEEDER_HOLD_MM
 from openace.binding.state_store import StateStore                                   # noqa: E402
 from openace.binding.status import blocked_tools, build_status, hand_loaded_heads                                     # noqa: E402
 from openace.binding.unit_identity import overlay_unit                              # noqa: E402
+from openace.binding.unit_views import UnitViews                                    # noqa: E402
 from openace.drivers.runtime import AceConfig, MOTION_AFTER_STOP_FAULT               # noqa: E402
 from openace.drivers.sensor_log import INTERVAL_S as SENSOR_LOG_INTERVAL_S, MINUTES as SENSOR_LOG_MINUTES  # noqa: E402
 from openace.interfaces.printer import PrinterHead, PrinterHeads, missing_printer_methods  # noqa: E402
@@ -748,6 +749,7 @@ class OpenACE:
         self._register_abort_endpoint()
         self.reactor.register_timer(self._settle_direct_heads, self.reactor.monotonic() + 3.0)
         self.reactor.register_timer(self._scan_candidates, self.reactor.monotonic() + 4.0)
+        self._arm_alert_timer()
 
     def _settle_direct_heads(self, eventtime=None):
         """Shortly after start: a hand-fed head whose sensor reads filament is loaded, with nothing to
@@ -763,6 +765,7 @@ class OpenACE:
         return self.reactor.NEVER
 
     def _on_disconnect(self):
+        self._cancel_alert_timer()
         self._shut_down_background("klippy:disconnect")
 
     def _on_shutdown(self):
@@ -960,6 +963,7 @@ class OpenACE:
                                                driver_config=self._driver_config(unit),
                                                record=self.runtime.IdentityRecord.from_document(
                                                    self.store.unit_identity(unit_id)))
+            runtime.candidate_cache = self._candidate_cache()
             self.units[unit_id] = runtime
             try:
                 candidate = runtime.bind(claimed=claimed)
@@ -1075,12 +1079,21 @@ class OpenACE:
         # 2026-09-20: two runtimes must never open the same endpoint while identification is pending).
         claimed = {rt.candidate.device: uid for uid, rt in self.units.items()
                    if rt.status != "unbound" and rt.candidate is not None}
+        # REL-04 F4: the only bind() that may use the shared list rather than walking sysfs itself, and
+        # only while that list is current. The scan and this retry run on separate 10 s timers, so the
+        # inventory may have changed since the last walk (a hot-plug, udev finishing its links): then
+        # bind() walks, as every other caller does, and refreshes the cache.
+        cache = self._candidate_cache()
+        cached = None if cache.needs_walk(self.runtime.inventory_fingerprint()) else cache.candidates
         resolved = {}
         for unit_id, runtime in sorted(self.units.items()):
             if runtime.status != "unbound":
                 continue
             try:
-                candidate = runtime.bind(claimed=claimed)
+                if cached is not None:
+                    candidate = runtime.bind(claimed=claimed, candidates=cached)
+                else:
+                    candidate = runtime.bind(claimed=claimed)
             except Exception as exc:
                 runtime.error = str(exc)
                 pending = True
@@ -1367,6 +1380,7 @@ class OpenACE:
                 record=self.runtime.IdentityRecord.from_document(self.store.unit_identity(uid)))
             if old is not None and old.unit.generation == unit.generation:
                 runtime.ids = old.ids
+            runtime.candidate_cache = self._candidate_cache()
             self.units[uid] = runtime
             claimed = {rt.candidate.device: other for other, rt in self.units.items()
                        if other != uid and rt.candidate is not None}
@@ -1406,7 +1420,7 @@ class OpenACE:
 
     def _unit_binding_problems(self, candidate):
         topology = self.store.configuration_topology(candidate)
-        discovered = list(self.runtime.discover(list(self.runtime.FRAMINGS.values())))
+        discovered = self._walk_candidates()
         # A connected port's established identity is useful even if sysfs temporarily
         # omitted it. This reads metadata; it never opens a second connection.
         known = {item.device for item in discovered}
@@ -1460,11 +1474,31 @@ class OpenACE:
             result["usb_serial"] = None
         return result
 
-    def _refresh_candidates(self):
+    def _candidate_cache(self):
+        """REL-04 F4: the shared result of the last full sysfs walk (see `CandidateCache`)."""
+        cache = self.__dict__.get("_candidate_cache_obj")
+        if cache is None:
+            cache = self._candidate_cache_obj = self.runtime.CandidateCache(self.cost_report.counters)
+        return cache
+
+    def _walk_candidates(self):
+        """Walk sysfs for every framing (no port is opened) and refresh the shared cache with the
+        fingerprint taken just before. Operator commands always walk."""
+        fingerprint = self.runtime.inventory_fingerprint()
+        found = list(self.runtime.discover(list(self.runtime.FRAMINGS.values())))
+        self._candidate_cache().record(fingerprint, found)
+        return found
+
+    def _refresh_candidates(self, walk=True):
         """List the supported USB devices attached right now (no port is opened) and record them for
-        the screen. Returns (candidates, claimed, changed)."""
-        self.cost_report.counters.add("candidate_walks")
-        candidates = self.runtime.discover(list(self.runtime.FRAMINGS.values()))
+        the screen. Returns (candidates, claimed, changed).
+
+        `walk=False` (REL-04 F4) rebuilds the rows from the shared cache without touching sysfs: the
+        rows still change when a unit is bound or removed (`claimed_by`), which reads no sysfs."""
+        if walk or self._candidate_cache().candidates is None:
+            candidates = self._walk_candidates()
+        else:
+            candidates = list(self._candidate_cache().candidates)
         claimed = {rt.candidate.device: uid for uid, rt in self.units.items() if rt.candidate is not None}
         rows = [{"device": item.device, "generation": item.generation,
                  "usb_serial": item.serial_number, "usb_path": item.by_path,
@@ -1475,10 +1509,15 @@ class OpenACE:
 
     def _scan_candidates(self, eventtime=None):
         """Owner, 2026-11-27: a newly plugged-in ACE shows up on its own, with nothing to press. The
-        same listing OPENACE_UNIT_SCAN does, on a timer; published only when it changed."""
+        same listing OPENACE_UNIT_SCAN does, on a timer; published only when it changed.
+
+        REL-04 F4: sysfs is walked only when the USB inventory fingerprint moved since the last walk
+        (and once more after that, for udev's links). The rows are rebuilt from the cached list on
+        every tick, so `claimed_by` follows a unit being bound or removed with no walk."""
         self.cost_report.counters.add("candidate_ticks")
         try:
-            if self._refresh_candidates()[2]:
+            walk = self._candidate_cache().needs_walk(self.runtime.inventory_fingerprint())
+            if self._refresh_candidates(walk=walk)[2]:
                 self._publish(verify=False)
         except Exception:
             logging.exception("openace: scanning for newly attached units failed")
@@ -1551,7 +1590,7 @@ class OpenACE:
         """The generation of the attached device this USB key names, or None when it is not attached
         (registering an unplugged unit is supported; it keeps the default)."""
         try:
-            found = list(self.runtime.discover(list(self.runtime.FRAMINGS.values())))
+            found = self._walk_candidates()
         except Exception:
             return None
         for candidate in found:
@@ -2288,10 +2327,14 @@ class OpenACE:
     # How long a (warning, critical) alert must stand before it is said on the console.
     ALERT_SAY_AFTER_S = (20.0, 6.0)
 
+    # How often the alert timer looks (REL-04 F3). One `assist_alerts()` call a second.
+    ALERT_TICK_S = 1.0
+
     def _alerts(self):
         """Top-severity operator alerts (track 1 I9), always a list. Shown whatever print_stats says: a
         native suspension or a failed pause can leave it reading "printing" while the hazard remains
-        (review F9). Each alert is said once, when it appears, not on every status poll."""
+        (review F9). Pure (REL-04 F3): a status read lists them and changes nothing; saying them on the
+        console is `_announce_alerts`'s job, on its own timer."""
         alerts = []
         if self.coordinator is not None:
             try:
@@ -2299,13 +2342,41 @@ class OpenACE:
             except Exception:
                 logging.exception("openace: assist alerts could not be built")
         # A person reads `message`: units and slots by their labels. `unit` and `slot` keep the ids.
-        alerts = [dict(alert, message=self._relabel(alert.get("message"))) for alert in alerts]
+        return [dict(alert, message=self._relabel(alert.get("message"))) for alert in alerts]
+
+    def _arm_alert_timer(self):
+        """At klippy:ready, with or without a coordinator. It keeps running through a shutdown (an
+        unconfirmed assist stop matters most then) and is cancelled only at klippy:disconnect."""
+        if self.__dict__.get("_alert_timer") is None:
+            self._alert_timer = self.reactor.register_timer(
+                self._announce_alerts, self.reactor.monotonic() + self.ALERT_TICK_S)
+
+    def _cancel_alert_timer(self):
+        timer = self.__dict__.get("_alert_timer")
+        if timer is not None:
+            self._alert_timer = None
+            try:
+                self.reactor.unregister_timer(timer)
+            except Exception:
+                logging.exception("openace: the alert timer could not be cancelled")
+
+    def _announce_alerts(self, eventtime):
+        """The alert timer: never raises out of the reactor, always re-arms."""
+        try:
+            self._announce_alerts_once()
+        except Exception:
+            logging.exception("openace: announcing alerts failed")
+        return self.reactor.monotonic() + self.ALERT_TICK_S
+
+    def _announce_alerts_once(self):
+        """Say each alert once, when it has stood for its grace period; one that clears and comes back
+        is said again. Every stop openACE sends is "unconfirmed" for the second or two until a status
+        sample confirms it, so an alert is SAID only once it has stood for a while (owner, 2026-11-27:
+        the console was flooded with "could not confirm ... stopped" during ordinary loads, and "unplug
+        it now" was printed for stops that confirmed moments later). It is still listed at once."""
+        alerts = self._alerts()
         keys = {(a["kind"], a["unit"], a["slot"]) for a in alerts}
         known = self.__dict__.get("_alerts_known", set()) & keys
-        # Every stop openACE sends is "unconfirmed" for the second or two until a status sample
-        # confirms it, so an alert is SAID only once it has stood for a while (owner, 2026-11-27: the
-        # console was flooded with "could not confirm ... stopped" during ordinary loads, and "unplug
-        # it now" was printed for stops that confirmed moments later). It is still listed at once.
         now = self.reactor.monotonic()
         first = self.__dict__.setdefault("_alerts_first_seen", {})
         for key in list(first):
@@ -2326,7 +2397,6 @@ class OpenACE:
                 except Exception:
                     pass
         self._alerts_known = known
-        return alerts
 
     def _json_safe(self, value, path="openace"):
         """The last boundary before Klipper's JSON encoder, where an unencodable value is a SHUTDOWN
@@ -7624,32 +7694,20 @@ class OpenACE:
             logging.exception("openace: could not watch unit events for publication")
 
     def _publication_presence(self):
-        presence = {}
-        for unit_id, rt in self.units.items():
-            unit = getattr(rt, "view", None)
-            if unit is None:
-                continue
-            try:
-                snap = unit.snapshot()
-            except Exception:
-                continue
-            for slot in snap.slots:
-                presence["%s:%d" % (unit_id, slot.index)] = slot.present if snap.connected else None
-        return presence
+        """{"<unit>:<slot>": present, or None while the unit is not connected}. REL-04 F1: the same
+        dict until a unit snapshot changes; callers read it and never change it."""
+        return self._unit_views().presence(self.units)
 
     def identity_view(self):
-        identities = dict(self.store.identities)
-        for unit_id, runtime in self.units.items():
-            unit = getattr(runtime, "view", None)
-            if unit is None:
-                continue
-            try:
-                for slot in unit.snapshot().slots:
-                    if slot.identity is not None:
-                        identities.setdefault("%s:%d" % (unit_id, slot.index), slot.identity)
-            except Exception:
-                continue
-        return identities
+        """Configured identities, plus each slot's own where none is configured. REL-04 F1: the same
+        dict until a unit snapshot or an identity changes; callers read it and never change it."""
+        return self._unit_views().identity_view(self.units, self.store.identities)
+
+    def _unit_views(self):
+        views = self.__dict__.get("_unit_views_cache")
+        if views is None:
+            views = self._unit_views_cache = UnitViews()
+        return views
 
     RETIRED_WARNINGS_KEPT = 8
 

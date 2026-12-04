@@ -27,7 +27,7 @@ from openace.model.loaded import LoadedRegistry
 from openace.protocol.v1 import V1Framing
 from openace.protocol.v2 import V2Framing
 from openace.transport.discovery import (AmbiguousBinding, BindingNotFound, DiscoveryError, discover,
-                                         resolve_binding)
+                                         inventory_fingerprint, resolve_binding)
 from openace.transport.serial_port import PortError, open_port
 from openace.transport.session import JOIN_DEADLINE_S, IdAllocator, ReplyStats, SerialSession
 
@@ -191,8 +191,38 @@ class IdentityRecord:
         return "location %s only: identity not distinguishable" % (self.location or "unknown")
 
 
+class CandidateCache:
+    """REL-04 F4: the last full sysfs walk, shared by the hot-plug scan, the unbound-unit retry and
+    every `bind()` that walks.
+
+    Only a walk over ALL framings may be recorded here: the screen rows and the retry are built from
+    every generation's candidates, and a one-generation walk would hide the others. The fingerprint is
+    the one taken immediately before that walk. After any walk that found the inventory changed, one
+    more walk is asked for (`needs_walk`) even if the fingerprint then holds steady: udev may finish
+    its links between two checks."""
+
+    def __init__(self, counters=None):
+        self.candidates = None        # the last full walk's list, or None before the first
+        self.fingerprint = None
+        self.confirm = False          # a confirming walk is due
+        self.counters = counters
+
+    def needs_walk(self, fingerprint):
+        return self.candidates is None or self.confirm or fingerprint != self.fingerprint
+
+    def record(self, fingerprint, candidates):
+        """Store a full walk and the fingerprint taken just before it."""
+        self.confirm = self.candidates is not None and fingerprint != self.fingerprint
+        self.fingerprint, self.candidates = fingerprint, list(candidates)
+        if self.counters is not None:
+            self.counters.add("candidate_walks")
+
+
 class UnitRuntime:
     """One configured `[openace_unit]`: its port binding, transport session and driver."""
+
+    #: The host's shared `CandidateCache`, when it has one (REL-04 F4). A walk in `bind()` refreshes it.
+    candidate_cache = None
 
     def __init__(self, unit, bridge, driver_config=None, sysfs_root="/", record=None):
         self.unit = unit
@@ -221,15 +251,27 @@ class UnitRuntime:
         # arrive late and change status, adopt an identity or hand a driver to the coordinator.
         self.epoch = 0
 
-    def bind(self, claimed=None):
+    def bind(self, claimed=None, candidates=None):
         """Resolve the configured binding to exactly one attached port, or refuse.
 
         `claimed` is the set of endpoints other configured units already resolved to. Two units landing
         on one endpoint means at least one binding is wrong, and BOTH are refused (R9): picking a winner
         would be the guess the whole identity design exists to avoid.
+
+        `candidates` (REL-04 F4) is a list from an earlier walk; only the unbound-unit retry tick
+        passes one. Every other caller -- open, reopen and auto-reconnect, startup, unit add -- walks
+        sysfs here, so a device node back after a hub reset is seen at once, not at the next scan. The
+        walk covers every framing (same cost: one walk), refreshes the shared cache, and is then
+        filtered to this unit's generation.
         """
         framing = FRAMINGS[self.unit.generation]
-        candidates = discover([framing], self.sysfs_root)
+        if candidates is None:
+            cache = self.candidate_cache
+            fingerprint = inventory_fingerprint(self.sysfs_root) if cache is not None else None
+            candidates = discover(list(FRAMINGS.values()), self.sysfs_root)
+            if cache is not None:
+                cache.record(fingerprint, candidates)
+        candidates = [c for c in candidates if getattr(c, "generation", framing.NAME) == framing.NAME]
         # `self.candidate` is assigned BEFORE the check below can raise (M6): `_start_units`'s conflict
         # scan reads `rt.candidate` off every unit that ran `bind()`, refused or not, to find every
         # rival on a contested endpoint. Raising before this assignment would leave a refused unit's

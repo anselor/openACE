@@ -174,16 +174,29 @@ def test_zero_units_compose_printer_services_without_unit_retry_timer(manual_pri
     assert r.unit_calls == [] and r.discovery_calls
 
 
-def test_registered_absent_unit_keeps_manual_services_and_retry(manual_printer):
+def test_registered_absent_unit_keeps_manual_services_and_retry(manual_printer, monkeypatch):
     r = manual_printer(registered=True)
     assert r.obj.units["ace0"].status == "unbound"
     assert r.obj.units["ace0"].driver is None
     assert r.obj.coordinator is not None, "an absent ACE must not disable manual heads"
     assert r.obj.routing is not None and r.obj.coordinator.units == {}
     assert getattr(r.obj, "_hotplug_timer", None) is not None
+    # REL-04 F4: the retry tick binds from the hot-plug scan's cached list, and sysfs is walked again
+    # only when the USB inventory changes.
+    binds, fingerprint = [], [0]
+    real = r.obj.runtime.UnitRuntime.bind
+    monkeypatch.setattr(r.obj.runtime.UnitRuntime, "bind",
+                        lambda rt, claimed=None, candidates=None: (binds.append(candidates is not None),
+                                                                   real(rt, claimed, candidates))[1])
+    monkeypatch.setattr(r.obj.runtime, "inventory_fingerprint", lambda root="/": fingerprint[0])
+    r.printer.get_reactor().advance(25)                         # the scan settles on this inventory
+    assert binds and binds[-1], "registered absent units still need binding retries"
     before = len(r.discovery_calls)
+    r.printer.get_reactor().advance(20)
+    assert len(r.discovery_calls) == before                     # nothing was plugged in: no walk
+    fingerprint[0] += 1
     r.printer.get_reactor().advance(10)
-    assert len(r.discovery_calls) > before, "registered absent units still need binding retries"
+    assert len(r.discovery_calls) > before, "a changed USB inventory is walked"
     r.prepare_heads()
     for index in range(4):
         r.run("T%d" % index)

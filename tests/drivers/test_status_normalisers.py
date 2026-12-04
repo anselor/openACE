@@ -105,7 +105,7 @@ def decoded(state):
 
 def with_slot(rig, entry):
     original = rig['unit'].snapshot
-    rig['unit'].snapshot = lambda: replace(original(), slots=[entry] + original().slots[1:])
+    rig['unit'].snapshot = lambda: replace(original(), slots=[entry] + list(original().slots[1:]))
 
 
 @pytest.mark.parametrize('state,present,rfid,word', CASES)
@@ -220,7 +220,7 @@ def test_already_loaded_head_is_not_declared_empty_from_source_absence(rig):
     assert rig['coord'].select_tool(0).ok
     original = rig['unit'].snapshot
     rig['unit'].snapshot = lambda: replace(original(), slots=[
-        replace(original().slots[0], present=False)] + original().slots[1:])
+        replace(original().slots[0], present=False)] + list(original().slots[1:]))
     rig['unit'].feed = lambda *args: pytest.fail('unnecessary reload')
     assert rig['coord'].select_tool(0).ok
     assert rig['loaded'].get('h0').state == 'loaded'

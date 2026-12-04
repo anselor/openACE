@@ -30,14 +30,22 @@ class IdentityOverlayUnit:
         return getattr(self.driver, name)
 
     def snapshot(self):
+        """The driver's snapshot with identities overlaid. REL-04 F1: reused while the driver hands back
+        the same snapshot object and this unit's configured identities are the same (compared with
+        `==`, so an identity written into the mapping in place is seen as well as a replaced mapping)."""
         snap = self.driver.snapshot()
         identities = self.identities() if callable(self.identities) else self.identities
+        configured = tuple(identities.get("%s:%d" % (self.unit_id, slot.index)) for slot in snap.slots)
+        cached = self.__dict__.get("_cache")
+        if cached is not None and cached[0] is snap and cached[1] == configured:
+            return cached[2]
         slots = []
-        for slot in snap.slots:
-            configured = identities.get("%s:%d" % (self.unit_id, slot.index))
-            identity = configured if configured is not None else identity_from_tag(slot.tag)
+        for slot, mine in zip(snap.slots, configured):
+            identity = mine if mine is not None else identity_from_tag(slot.tag)
             slots.append(replace(slot, identity=identity, has_identity=identity is not None))
-        return replace(snap, slots=slots)
+        result = replace(snap, slots=tuple(slots))
+        self.__dict__["_cache"] = (snap, configured, result)
+        return result
 
 
 def overlay_unit(driver, identities):

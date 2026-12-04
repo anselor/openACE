@@ -35,6 +35,7 @@ class _Window:
     required_mm: float = 0.0
     on_done: object = None
     unchanged: int = 0
+    still_since: float = 0.0     # received_at of the last sample that showed movement (or the pre-close one)
     reason: str = ""
 
 
@@ -85,6 +86,10 @@ class BurstSamplingMixin:
         window.required_mm = float(required_mm)
         window.on_done = on_done
         window.unchanged = 0
+        # REL-04 F5: the counters must have held still for a TIME, not only for two samples. Replies now
+        # arrive as soon as the unit sends them, so two samples come sooner than when each waited out
+        # the read timeout; an early close under-counts the tail of the move.
+        window.still_since = window.samples[-1].received_at if window.samples else self._now()
         window.next_due = self._now()
         self._service_burst_sampling()
         self.activity_callback()
@@ -184,7 +189,8 @@ class BurstSamplingMixin:
                 window.next_due = self._now()
                 self._service_burst_sampling()
                 return
-            if window.closing and (self._now() >= window.settle_deadline or window.unchanged >= 2):
+            still = window.unchanged >= 2 and self._now() - window.still_since >= 2 * window.interval_s
+            if window.closing and (self._now() >= window.settle_deadline or still):
                 self._burst_windows.pop(window.window_id, None)
                 self._call(window.on_done, self._burst_result(window))
 
@@ -275,6 +281,8 @@ class BurstSamplingMixin:
         window.length_lb += dl
         window.decoder_lb += dd
         window.unchanged = window.unchanged + 1 if ds == dl == dd == 0 else 0
+        if window.unchanged == 0:
+            window.still_since = sample.received_at          # it moved (or a reset said it may have)
         window.previous = (steps, length, decoder)
         if reset or ambiguous:
             window.samples[-1] = BurstCounterSample(

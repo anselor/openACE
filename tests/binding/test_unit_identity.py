@@ -39,3 +39,43 @@ def test_tag_only_slot_is_translated_without_inventing_temperatures():
 def test_overlay_factory_is_idempotent_for_an_existing_overlay():
     unit = overlay_unit(Driver(), {})
     assert overlay_unit(unit, {}) is unit
+
+
+# ----------------------------------------------------------------------------- REL-04 F1
+
+class CachingDriver(Driver):
+    """Hands back the same snapshot object until `bump()`, as the real driver does."""
+    def __init__(self, tag=None):
+        super().__init__(tag)
+        self._snap = None
+
+    def snapshot(self):
+        if self._snap is None:
+            self._snap = Driver.snapshot(self)
+        return self._snap
+
+    def bump(self):
+        self._snap = None
+
+
+def test_the_overlay_is_reused_until_the_driver_snapshot_or_an_identity_changes():
+    tag = SpoolTag("42", "Device PLA", "PLA", "#112233")
+    driver = CachingDriver(tag)
+    holder = {"identities": {}}
+    unit = overlay_unit(driver, lambda: holder["identities"])
+    first = unit.snapshot()
+    assert unit.snapshot() is first                                       # nothing changed: reused
+    assert isinstance(first.slots, tuple)
+    driver.bump()
+    second = unit.snapshot()
+    assert second is not first and second == first                       # a new driver snapshot
+    configured = FilamentIdentity("PETG", "#AABBCC", 240, 70)
+    holder["identities"] = {"ace0:0": configured}                         # replaced, as an edit does
+    third = unit.snapshot()
+    assert third is not second and third.slots[0].identity is configured
+    assert unit.snapshot() is third
+    holder["identities"]["ace0:0"] = FilamentIdentity("ASA", "#000000", 250, 100)   # changed in place
+    fourth = unit.snapshot()
+    assert fourth is not third and fourth.slots[0].identity.material == "ASA"
+    holder["identities"]["ace9:0"] = configured                           # another unit's key: no effect
+    assert unit.snapshot() is fourth

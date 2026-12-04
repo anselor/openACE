@@ -178,7 +178,7 @@ class Rig:
                             port_factory=lambda: open_port(link.path, generation),
                             candidate=candidate)
         runtime.UnitRuntime.open = open_with_pty
-        runtime.UnitRuntime.bind = lambda unit_self, claimed=None: self._candidate(unit_self)
+        runtime.UnitRuntime.bind = lambda unit_self, claimed=None, candidates=None: self._candidate(unit_self)
 
     def _candidate(self, unit_self):
         from openace.transport.discovery import PortCandidate
