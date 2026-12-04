@@ -8,6 +8,7 @@ that status for every reader saturated the printer's controller).
 `build_ui` is pure: plain inputs in, a JSON-safe dict out, so the fixtures in the contract directory
 are exactly what this code produces.
 """
+import logging
 import re
 from typing import Dict, Iterable, Optional
 
@@ -15,6 +16,7 @@ from ..model.labels import (assign_unit_letters, relabel_units, slot_label, sour
                             unit_title)
 from ..model.loaded import Evidence, FilamentIdentity, HeadLoad, last_through_status
 from ..model.topology import Destination
+from .section_reuse import reuse_equal_sections
 
 SCHEMA = 1
 
@@ -435,6 +437,12 @@ class UiPublication:
     #: `status_reads.<name>` on every read, `status_builds.<name>` on every build.
     counters = None
     counter_name = None
+    #: A failing build is logged at most this often (seconds).
+    FAILURE_LOG_S = 60.0
+    _failed_logged_at = None
+    #: REL-04 F2a: hand back each unchanged top-level section of a rebuilt content as the object
+    #: already served (`section_reuse`), on the content exactly as `source()` returned it.
+    reuse_sections = False
 
     def _count(self, what):
         if self.counters is not None and self.counter_name:
@@ -460,11 +468,22 @@ class UiPublication:
         try:
             content = self._source()
         except Exception:
-            return self._status                # never let a status read take the host down
+            # Never let a status read take the host down -- but never fail silently either: the
+            # served content is now frozen. Logged at most once a minute.
+            if self._failed_logged_at is None or not 0 <= now - self._failed_logged_at < self.FAILURE_LOG_S:
+                self._failed_logged_at = now
+                logging.exception("openace: %s could not be rebuilt; serving the previous content",
+                                  self.counter_name or "a status object")
+            return self._status
         if content != self._content:
             self._content = content
             self._revision += 1
-            status = dict(content)
+            if self.reuse_sections:
+                status, reused = reuse_equal_sections(content, self._status)
+                if reused and self.counters is not None:
+                    self.counters.add("sections_reused", reused)
+            else:
+                status = dict(content)
             status["revision"] = self._revision
             self._status = status
         return self._status

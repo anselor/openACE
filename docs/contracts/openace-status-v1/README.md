@@ -212,6 +212,12 @@ after 15 minutes); it may need a power cycle."). Fixture: `openace_dryer.plan.js
 Query it (do not subscribe for drawing) on entering an editor, and again when
 `openace_ui.editor_revision` moves; `openace_editor.revision` is that same number.
 
+The revision moves exactly once for each real change of this object's content, and never for a
+rebuild that changed nothing (a no-op edit, a re-scan that found the same devices, a reconnect that
+restored identical data). Since REL-04 it also follows a unit's `connected`, `replacement`,
+`observed_device`, `device` and registration (`usb_serial`, `usb_path`): a unit whose link drops moves
+it once, and moves it once more when the link comes back. Revisions only increase.
+
 | Field | Meaning |
 |---|---|
 | `write_fence`, `tool_maps` | Capability flags, `1` when present: every editing command enforces `EXPECT_SESSION` / `EXPECT_REVISION`; the atomic `tool_maps.apply` exists. Enable saves only when advertised. |

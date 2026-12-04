@@ -74,6 +74,7 @@ from openace.binding.state_store import StateStore                              
 from openace.binding.status import blocked_tools, build_status, hand_loaded_heads                                     # noqa: E402
 from openace.binding.unit_identity import overlay_unit                              # noqa: E402
 from openace.binding.unit_views import UnitViews                                    # noqa: E402
+from openace.binding.section_reuse import reuse_equal_sections                      # noqa: E402
 from openace.drivers.runtime import AceConfig, MOTION_AFTER_STOP_FAULT               # noqa: E402
 from openace.drivers.sensor_log import INTERVAL_S as SENSOR_LOG_INTERVAL_S, MINUTES as SENSOR_LOG_MINUTES  # noqa: E402
 from openace.interfaces.printer import PrinterHead, PrinterHeads, missing_printer_methods  # noqa: E402
@@ -237,7 +238,8 @@ class _ToolMaps:
 
 
 class _EditorLookup:
-    """Klipper object `openace_editor`: rebuilt only when the editor revision moves."""
+    """Klipper object `openace_editor`: rebuilt only when an input moves, and its revision bumped only
+    when the rebuilt content differs (REL-04 F2b)."""
 
     def __init__(self, host):
         self._host, self._cached = host, None
@@ -246,10 +248,7 @@ class _EditorLookup:
         host = self._host
         host.cost_report.counters.add("status_reads.openace_editor")
         try:
-            revision = host._refresh_editor_revision()
-            if self._cached is None or self._cached["revision"] != revision \
-                    or self._cached["session"] != str(host.session_id):
-                self._cached = host._editor_content()
+            self._cached = host._editor_state()
         except Exception:
             logging.exception("openace: editor lookup could not be built")
             return self._cached or {"schema": 1, "revision": 0}
@@ -424,6 +423,8 @@ class OpenACE:
         self.runtime = runtime
         self.units = {}                  # unit id -> UnitRuntime
         self._retiring_units = []       # closed ports whose workers may still be terminating
+        self.unit_candidates = []       # the screen's attached-device rows (replaced only when they change)
+        self.candidates_revision = 0     # moves with every new unit_candidates list (REL-04 F2b)
         self.coordinator = None
         # TIP-01: the shared recipe and the user's tip profiles (saved state only); the coordinator
         # shares this book once it exists.
@@ -503,6 +504,7 @@ class OpenACE:
         self.ui_status = UiPublication(self._ui_content, time.monotonic)
         self.ui_status.interval = self._ui_interval
         self.ui_status.counters, self.ui_status.counter_name = self.cost_report.counters, "openace_ui"
+        self.ui_status.reuse_sections = True
         if self.printer.lookup_object("openace_ui", None) is None:
             self.printer.add_object("openace_ui", self.ui_status)
         self._interrupted_start = None     # {"macro", "raw", "job", "tool", "reason"} until RESUME replays it
@@ -1507,7 +1509,10 @@ class OpenACE:
                  "usb_serial": item.serial_number, "usb_path": item.by_path,
                  "claimed_by": claimed.get(item.device)} for item in candidates]
         changed = rows != list(getattr(self, "unit_candidates", ()))
-        self.unit_candidates = rows
+        if changed:
+            # REL-04 F2b: a new list, and a new candidates_revision, only when the rows changed.
+            self.unit_candidates = rows
+            self.candidates_revision = self.__dict__.get("candidates_revision", 0) + 1
         return candidates, claimed, changed
 
     def _scan_candidates(self, eventtime=None):
@@ -2013,7 +2018,12 @@ class OpenACE:
         status["alerts"] = self._alerts()
         status["tip_shaping"] = self._tip_status()
         status["printer_target"] = self._printer_target_status()
-        return self._json_safe(status)
+        # REL-04 F2a: on the fully assembled, cleaned output only. Always a new top-level dict.
+        served, reused = reuse_equal_sections(self._json_safe(status), self.__dict__.get("_status_served"))
+        self._status_served = served
+        if reused:
+            self.cost_report.counters.add("sections_reused", reused)
+        return served
 
     def _printer_target_status(self):
         """`printer_target`: the printer target's own facts (e.g. the ZR-Ultra purge position it last
@@ -2146,26 +2156,78 @@ class OpenACE:
             head, "unloaded" if (operation or {}).get("kind") == "unload" else "loaded"))
 
     def _refresh_editor_revision(self, identities=None):
-        """Moves when anything an editor shows changes; `openace_ui.editor_revision` is the signal and
-        `openace_editor.revision` is the same number."""
+        """`openace_editor.revision`, brought up to date; `openace_ui.editor_revision` is the same number.
+        (`identities` is accepted for the old callers and not needed.)"""
+        return self._editor_state()["revision"]
+
+    def _editor_key(self):
+        """REL-04 F2b: everything the editor content shows, as VALUES compared with `==` (never snapshot
+        objects: a new snapshot arrives with every status sample). It only decides when to rebuild; the
+        rebuilt content decides the revision, so an extra input costs a rebuild, never a spurious move."""
         self.cost_report.counters.add("editor_signatures")
-        identities = self.identity_view() if identities is None else identities
-        try:
-            empty = sorted(k for k, there in self._publication_presence().items() if there is False)
-        except Exception:
-            empty = []
-        signature = repr((self.store.config_revision, sorted((k, repr(v)) for k, v in identities.items()),
-                          sorted(self.store.unit_names.items()),
-                          sorted(self.store.unit_letters.items()),
-                          repr(list(getattr(self, "unit_candidates", ()))), empty))
-        if signature != self.__dict__.get("_editor_signature"):
-            self._editor_signature = signature
+        store = self.store
+        # One pass over the unit snapshots serves the identities, the presence and `connected`.
+        snaps, identities, presence = self._unit_views().views(self.units, store.identities)
+        snaps = dict(snaps)
+        registrations = self._effective_registrations()
+        units = []
+        for unit_id in sorted(store.topology.units):
+            runtime = self.units.get(unit_id)
+            snap = snaps.get(unit_id)
+            connected = bool(snap.connected) if snap is not None else False
+            record = getattr(runtime, "record", None)
+            try:
+                observed = record.describe() if record is not None else None
+            except Exception:
+                observed = None
+            units.append((unit_id, connected, bool(getattr(runtime, "replaced_reason", "")), observed,
+                          (store.unit_identities.get(unit_id) or {}).get("device"),
+                          tuple(sorted((registrations.get(unit_id) or {}).items()))))
+        return (str(self.session_id), store, store.config_revision,
+                tuple(sorted(identities.items())),
+                tuple(sorted(k for k, there in presence.items() if there is False)),
+                tuple(sorted(store.unit_names.items())), tuple(sorted(store.unit_letters.items())),
+                tuple(units), self.__dict__.get("candidates_revision", 0))
+
+    def _effective_registrations(self):
+        """`store.effective_registrations()`, derived once per registrations document. An edit replaces
+        `store.registrations` (a deep copy, then a swap; never changed in place), and the config
+        overrides are fixed for the life of the store, so those objects key it."""
+        store = self.store
+        key = (store, store.registrations, store.registration_overrides)
+        cached = self.__dict__.get("_effective_registrations_cache")
+        if cached is None or any(a is not b for a, b in zip(cached[0], key)):
+            cached = (key, store.effective_registrations())
+            self._effective_registrations_cache = cached
+        return cached[1]
+
+    def _editor_state(self):
+        """The served `openace_editor` content. Rebuilt when the key moves; the revision moves only when
+        the rebuilt content (its `revision` aside) differs from the previous one -- two screen paths
+        refuse a write when the revision moved, so a no-op edit, a re-scan with the same rows or a
+        reconnect that restores identical data must not move it. Revisions only increase."""
+        key = self._editor_key()
+        cached = self.__dict__.get("_editor_cache")
+        if cached is not None and cached[0] == key:
+            return cached[2]
+        body = self._editor_body()
+        if cached is not None and cached[1] == body:
+            served = cached[2]
+        else:
             self._editor_revision = self.__dict__.get("_editor_revision", 0) + 1
-        return self._editor_revision
+            served = dict(body, revision=self._editor_revision)
+        self._editor_cache = (key, body, served)
+        return served
 
     def _editor_content(self):
+        """A fresh build of the editor content with the current revision (never cached)."""
+        body = self._editor_body()
+        return dict(body, revision=self._refresh_editor_revision())
+
+    def _editor_body(self):
         """The on-demand lookup an editor screen reads (contract v1): what can be edited and what a
-        change would affect. Not for live drawing; `openace_ui` is."""
+        change would affect. Not for live drawing; `openace_ui` is. `revision` is a 0 placeholder,
+        filled in by `_editor_state`."""
         self.cost_report.counters.add("status_builds.openace_editor")
         identities = self.identity_view()
         topo = self.store.topology
@@ -2230,7 +2292,7 @@ class OpenACE:
                 "write_fence": 1, "tool_maps": 1, "slot_assign": 1,
                 "max_virtual_tools": int(self.store.default_map.max_tools),
                 "config_revision": int(self.store.config_revision),
-                "revision": self._refresh_editor_revision(identities),
+                "revision": 0,
                 "units": units, "heads": heads,
                 # An unclaimed candidate carries the letter it WOULD get if adopted now (the lowest
                 # free one); a claimed one carries its unit's letter. `slots`: how many slots the
@@ -2265,7 +2327,16 @@ class OpenACE:
         except Exception:
             alerts = []
         identities = self.identity_view()
-        self._refresh_editor_revision(identities)
+        try:
+            self._refresh_editor_revision()
+            self._editor_refresh_failed = False
+        except Exception:
+            # The screen status must keep updating: it shows the previous editor revision until the
+            # editor content can be built again. Logged once per failure episode, not on every build.
+            if not self.__dict__.get("_editor_refresh_failed"):
+                self._editor_refresh_failed = True
+                logging.exception("openace: the editor content could not be built; openace_ui keeps "
+                                  "editor_revision %s", self.__dict__.get("_editor_revision", 0))
         job_map = self._job_map if self.job_active else None
         try:
             job_tools = dict(job_map.assigned()) if job_map is not None else None
@@ -2279,7 +2350,7 @@ class OpenACE:
         content = build_ui(self.session_id, self.store.config_revision, self.store, self.operation,
                         bool(self.job_active), paused, connected, self._publication_presence(),
                         self._head_sensor_readings(), identities, dryers, alerts,
-                        job_tools=job_tools, editor_revision=self._editor_revision, spent=spent,
+                        job_tools=job_tools, editor_revision=self.__dict__.get("_editor_revision", 0), spent=spent,
                         resuming=getattr(self.resume_transaction, "stage", None),
                         tip_slots=dict(self.tip_book.slots), tip_heads=dict(self.tip_book.heads))
         notice = self._config_notice()

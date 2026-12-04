@@ -39,8 +39,19 @@ class UnitViews:
         self._identity = None      # (snapshots, identity items, view)
         self._presence = None      # (snapshots, view)
 
-    def identity_view(self, units: Mapping[str, Any], identities: Mapping[str, Any]) -> Dict[str, Any]:
+    def views(self, units: Mapping[str, Any], identities: Mapping[str, Any]):
+        """(snapshots, identity view, presence) from ONE pass over the units' snapshots, for a caller
+        that needs more than one of them (the editor key)."""
         snaps = unit_snapshots(units)
+        return snaps, self._identity_for(snaps, identities), self._presence_for(snaps)
+
+    def identity_view(self, units: Mapping[str, Any], identities: Mapping[str, Any]) -> Dict[str, Any]:
+        return self._identity_for(unit_snapshots(units), identities)
+
+    def presence(self, units: Mapping[str, Any]) -> Dict[str, Optional[bool]]:
+        return self._presence_for(unit_snapshots(units))
+
+    def _identity_for(self, snaps, identities):
         items = tuple(identities.items())
         cached = self._identity
         if cached is not None and _same_snapshots(cached[0], snaps) and cached[1] == items:
@@ -55,8 +66,7 @@ class UnitViews:
         self._identity = (snaps, items, view)
         return view
 
-    def presence(self, units: Mapping[str, Any]) -> Dict[str, Optional[bool]]:
-        snaps = unit_snapshots(units)
+    def _presence_for(self, snaps):
         cached = self._presence
         if cached is not None and _same_snapshots(cached[0], snaps):
             return cached[1]
