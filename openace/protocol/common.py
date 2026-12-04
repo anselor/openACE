@@ -24,6 +24,9 @@ class Response:
     # byte); ACE V1's JSON replies do not, so it stays None there. The transport uses it to reject a
     # reply that correlates by id but answers a different command -- see openace/transport/session.py.
     command: Optional[int] = None
+    # The frame's raw payload bytes, for diagnostics that need the wire types (DRY-02 sensor capture).
+    # ACE 2 sets it; ACE V1's JSON replies leave it None. Nothing on the normal path reads it.
+    payload: Optional[bytes] = None
 
     @property
     def ok(self) -> bool:
@@ -46,3 +49,8 @@ class Framing:
 
     def handshake(self) -> List[Request]:
         return [Request("get_info")]
+
+    def wire_fields(self, payload: Optional[bytes], skip=()) -> Optional[Dict[str, Any]]:
+        """Every field of a reply payload with its wire type (DRY-02), or None when this framing has
+        no field-level wire format (ACE V1 speaks JSON)."""
+        return None

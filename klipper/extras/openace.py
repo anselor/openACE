@@ -7,6 +7,7 @@ import copy
 import functools
 import importlib
 import importlib.util
+import json
 import logging
 import math
 import time
@@ -73,6 +74,7 @@ from openace.binding.state_store import StateStore                              
 from openace.binding.status import blocked_tools, build_status, hand_loaded_heads                                     # noqa: E402
 from openace.binding.unit_identity import overlay_unit                              # noqa: E402
 from openace.drivers.runtime import AceConfig, MOTION_AFTER_STOP_FAULT               # noqa: E402
+from openace.drivers.sensor_log import INTERVAL_S as SENSOR_LOG_INTERVAL_S, MINUTES as SENSOR_LOG_MINUTES  # noqa: E402
 from openace.interfaces.printer import PrinterHead, PrinterHeads, missing_printer_methods  # noqa: E402
 from openace.model.loaded import Evidence, FilamentIdentity, HeadLoad                  # noqa: E402
 from openace.model import drying                                                    # noqa: E402
@@ -241,6 +243,7 @@ class _EditorLookup:
 
     def get_status(self, eventtime=None):
         host = self._host
+        host.cost_report.counters.add("status_reads.openace_editor")
         try:
             revision = host._refresh_editor_revision()
             if self._cached is None or self._cached["revision"] != revision \
@@ -430,6 +433,8 @@ class OpenACE:
         self.lifecycle = _load_sibling("openace_lifecycle").Lifecycle(self)
         self.heater = _load_sibling("openace_heater").HeaterRouting(self, self._refuse)
         self.publication = _load_sibling("openace_publication").Publication(self)
+        # REL-04 F6: what openACE costs the printer (status builds, lane_data requests, scans, replies).
+        self.cost_report = _load_sibling("openace_cost").CostReport(self)
         # Kept so OPENACE_RESET_STATE can rebuild exactly what the config file declares.
         self._head_cfgs, self._unit_cfgs = head_cfgs, unit_cfgs
         try:
@@ -470,6 +475,7 @@ class OpenACE:
         # The compact status a screen subscribes to (docs/contracts/openace-status-v1). Registered as
         # its own Klipper object so a subscriber to it never pays for the full `openace` status.
         self.progress = Progress()
+        self.progress.observer = self.cost_report.on_progress
         self.progress_status = UiPublication(self.progress.content, time.monotonic)
         self.progress_status.MIN_INTERVAL_S = 0.0     # cheap to build, and phase changes should not lag
         if self.printer.lookup_object("openace_progress", None) is None:
@@ -481,6 +487,7 @@ class OpenACE:
         self._dryer_cap_seen = {}                       # unit -> (cap inputs, the feeding cap computed for them)
         # DRY-01 humidity drying: one plan per unit, a settle tracker per dryer unit, one timer.
         self._drying_plans = {}                         # unit id -> drying_plan.Plan
+        self._dry_captures = {}                         # unit id -> capture file name (DRY-02)
         self._settle_trackers = {}                      # unit id -> drying_plan.SettleTracker
         self._plan_cutting = set()                      # units whose in-flight flag a plan's cut-short holds
         self._drying_timer = None
@@ -494,6 +501,7 @@ class OpenACE:
             self.printer.add_object("openace_editor", self.editor_status)
         self.ui_status = UiPublication(self._ui_content, time.monotonic)
         self.ui_status.interval = self._ui_interval
+        self.ui_status.counters, self.ui_status.counter_name = self.cost_report.counters, "openace_ui"
         if self.printer.lookup_object("openace_ui", None) is None:
             self.printer.add_object("openace_ui", self.ui_status)
         self._interrupted_start = None     # {"macro", "raw", "job", "tool", "reason"} until RESUME replays it
@@ -887,6 +895,9 @@ class OpenACE:
         timer = getattr(self, "_hotplug_timer", None)
         if timer is not None:
             self.reactor.update_timer(timer, self.reactor.NEVER)   # a deliberate close is not reopened
+        # DRY-02: after the emergency stops are submitted, every sensor log ends, so `_stop_units`
+        # finds it ended and adds nothing.
+        self._end_dry_captures("Klipper stopped")
         self._stop_units(reason)
 
     def head_nozzle(self, head_id):
@@ -1452,6 +1463,7 @@ class OpenACE:
     def _refresh_candidates(self):
         """List the supported USB devices attached right now (no port is opened) and record them for
         the screen. Returns (candidates, claimed, changed)."""
+        self.cost_report.counters.add("candidate_walks")
         candidates = self.runtime.discover(list(self.runtime.FRAMINGS.values()))
         claimed = {rt.candidate.device: uid for uid, rt in self.units.items() if rt.candidate is not None}
         rows = [{"device": item.device, "generation": item.generation,
@@ -1464,6 +1476,7 @@ class OpenACE:
     def _scan_candidates(self, eventtime=None):
         """Owner, 2026-11-27: a newly plugged-in ACE shows up on its own, with nothing to press. The
         same listing OPENACE_UNIT_SCAN does, on a timer; published only when it changed."""
+        self.cost_report.counters.add("candidate_ticks")
         try:
             if self._refresh_candidates()[2]:
                 self._publish(verify=False)
@@ -1920,6 +1933,7 @@ class OpenACE:
     STATUS_CACHE_S = 0.5
 
     def get_status(self, eventtime):
+        self.cost_report.counters.add("status_reads.openace")
         ttl = self.__dict__.get("_status_cache_s", 0.0)
         if ttl:
             cached = self.__dict__.get("_status_cache")
@@ -1932,6 +1946,7 @@ class OpenACE:
         return self._get_status_now()
 
     def _get_status_now(self):
+        self.cost_report.counters.add("status_builds.openace")
         status = self._build_status()
         status["devices"] = self._device_status()
         status["recovery"] = self.resume_transaction.status()
@@ -2087,6 +2102,7 @@ class OpenACE:
     def _refresh_editor_revision(self, identities=None):
         """Moves when anything an editor shows changes; `openace_ui.editor_revision` is the signal and
         `openace_editor.revision` is the same number."""
+        self.cost_report.counters.add("editor_signatures")
         identities = self.identity_view() if identities is None else identities
         try:
             empty = sorted(k for k, there in self._publication_presence().items() if there is False)
@@ -2104,6 +2120,7 @@ class OpenACE:
     def _editor_content(self):
         """The on-demand lookup an editor screen reads (contract v1): what can be edited and what a
         change would affect. Not for live drawing; `openace_ui` is."""
+        self.cost_report.counters.add("status_builds.openace_editor")
         identities = self.identity_view()
         topo = self.store.topology
         tools = dict(self.store.default_map.assigned())
@@ -2458,6 +2475,10 @@ class OpenACE:
                        "Prepare a directly-fed head for a filament you push in by hand (DONE=1 to confirm)")
         self._register("OPENACE_DRY", self.cmd_DRY, "Start a unit's dryer: UNIT= TEMP= MINUTES=")
         self._register("OPENACE_DRY_STOP", self.cmd_DRY_STOP, "Stop a unit's dryer: UNIT=")
+        self._register("OPENACE_DRY_CAPTURE", self.cmd_DRY_CAPTURE,
+                       "Record a unit's dryer sensors to a log file: UNIT= [MINUTES=110] [INTERVAL=20]")
+        self._register("OPENACE_DRY_CAPTURE_STOP", self.cmd_DRY_CAPTURE_STOP,
+                       "Stop recording a unit's dryer sensors: UNIT=")
         self._register("OPENACE_DRY_PROFILE_SET", self.cmd_DRY_PROFILE_SET,
                        "Save a drying profile: MATERIAL= [TEMP=] [HUMIDITY=] [MIN_HOURS=] [MAX_HOURS=]")
         self._register("OPENACE_DRY_PROFILE_RESET", self.cmd_DRY_PROFILE_RESET,
@@ -2472,6 +2493,8 @@ class OpenACE:
         self._register("OPENACE_CHECKPOINT", self.cmd_CHECKPOINT,
                        "Act on a filament fault latched since the last checkpoint (for vendor macros)")
         self._register("OPENACE_STATUS", self.cmd_STATUS, "Print openACE topology, maps, and loaded state")
+        self._register("OPENACE_COUNTERS", self.cmd_COUNTERS,
+                       "Read-only: openACE's own cost counters since boot or the last RESET=1")
         self._register("OPENACE_FEED_INFO", self.cmd_FEED_INFO,
                        "Read-only: report the ACE's per-slot feed counters now")
         self._register("OPENACE_SELECT", self.cmd_SELECT, "Select a virtual tool")
@@ -3077,6 +3100,115 @@ class OpenACE:
         unit_id = self._dryer_command(gcmd, "OPENACE_DRY_STOP", 0, 0)
         gcmd.respond_info(self._relabel("openace: %s dryer stopped" % unit_id))
 
+    # ----------------------------------------------------------------- dryer sensor capture (DRY-02)
+
+    def _dry_capture_dir(self):
+        """Klipper's log folder (Moonraker's logs, downloadable from the web UI), or None."""
+        try:
+            log_file = self.printer.get_start_args().get("log_file")
+        except Exception:
+            log_file = None
+        if not log_file:
+            return None
+        return os.path.dirname(os.path.abspath(log_file))
+
+    @staticmethod
+    def _open_dry_capture(folder, letter, wall):
+        """Exclusive create; on a clash `-2`, `-3` ... is added."""
+        stem = "openace-dry-capture-%s-%s" % (letter, time.strftime("%Y%m%d-%H%M", time.localtime(wall)))
+        attempt = 1
+        while True:
+            name = stem + ("" if attempt == 1 else "-%d" % attempt) + ".jsonl"
+            path = os.path.join(folder, name)
+            try:
+                return open(path, "x"), name
+            except FileExistsError:
+                attempt += 1
+                if attempt > 99:
+                    raise
+
+    def cmd_DRY_CAPTURE(self, gcmd):
+        """Record a unit's dryer sensors for hardware run H1 (DRY-02 §1.3). A diagnostic: it moves and
+        heats nothing."""
+        unit_id = gcmd.get("UNIT")
+        minutes = gcmd.get_int("MINUTES", 110, minval=SENSOR_LOG_MINUTES[0], maxval=SENSOR_LOG_MINUTES[1])
+        interval = gcmd.get_int("INTERVAL", drying_plan.TICK_S, minval=SENSOR_LOG_INTERVAL_S[0],
+                                maxval=SENSOR_LOG_INTERVAL_S[1])
+        label = self._named_unit(unit_id)
+        runtime = self.units.get(unit_id)
+        driver = getattr(runtime, "driver", None)
+        if driver is None:
+            raise gcmd.error("openACE: OPENACE_DRY_CAPTURE: %s is not connected" % label)
+        if not (driver.dryer_status() or {}).get("humidity_supported"):
+            raise gcmd.error("openACE: OPENACE_DRY_CAPTURE refused: %s reports no humidity" % label)
+        if driver.sensor_log_running():
+            raise gcmd.error("openACE: OPENACE_DRY_CAPTURE refused: %s is already recording its sensors"
+                             % label)
+        folder = self._dry_capture_dir()
+        if folder is None:
+            raise gcmd.error("openACE: OPENACE_DRY_CAPTURE refused: Klipper is not writing a log file, so "
+                             "there is no logs folder to record into")
+        wall = time.time()
+        try:
+            handle, name = self._open_dry_capture(folder, label.split()[-1], wall)
+        except OSError as exc:
+            raise gcmd.error("openACE: OPENACE_DRY_CAPTURE refused: cannot create the log file in %s: %s"
+                             % (folder, exc.strerror or exc))
+        captures = self._dry_captures
+
+        def sink(record):
+            handle.write(json.dumps(record, allow_nan=False, separators=(",", ":")) + "\n")
+            handle.flush()
+
+        def ended(reason, samples):
+            captures.pop(unit_id, None)
+            try:
+                handle.close()
+            except Exception:
+                logging.exception("openace: closing %s failed", name)
+            text = ("openACE: stopped recording %s; %d samples" % (label, samples) if reason == "stopped"
+                    else "openACE: stopped recording %s (%s); %d samples" % (label, reason, samples))
+            logging.info("openace: %s (%s)", text, name)
+            try:
+                self.gcode.respond_info(self._relabel(text))
+            except Exception:
+                logging.exception("openace: reporting the end of %s failed", name)
+
+        captures[unit_id] = name
+        started = driver.start_sensor_log(label, interval, minutes, sink, ended, time.time)
+        if not started.ok:
+            captures.pop(unit_id, None)
+            try:
+                handle.close()
+                os.remove(os.path.join(folder, name))
+            except OSError:
+                pass
+            raise gcmd.error("openACE: OPENACE_DRY_CAPTURE refused: %s" % started.reason)
+        if unit_id not in captures:
+            return                      # the start record could not be written; `ended` said so
+        text = ("openACE: recording %s's dryer sensors every %d s for %d minutes to %s"
+                % (label, interval, minutes, name))
+        if driver.has_active_operation():
+            text += ". %s is busy, so samples hold the status reading only until it is idle." % label
+        gcmd.respond_info(text)
+
+    def cmd_DRY_CAPTURE_STOP(self, gcmd):
+        unit_id = gcmd.get("UNIT")
+        label = self._named_unit(unit_id)
+        driver = getattr(self.units.get(unit_id), "driver", None)
+        if driver is None or not driver.stop_sensor_log():
+            raise gcmd.error("openACE: OPENACE_DRY_CAPTURE_STOP: %s is not recording its sensors" % label)
+        # The end reply ("stopped recording ACE B; 47 samples") comes from the log's own end report.
+
+    def _end_dry_captures(self, reason):
+        for unit_id in sorted(getattr(self, "_dry_captures", {})):    # also before __init__ finished
+            driver = getattr(self.units.get(unit_id), "driver", None)
+            try:
+                if driver is not None:
+                    driver.stop_sensor_log(reason)
+            except Exception:
+                logging.exception("openace: ending the sensor log of %s failed", unit_id)
+
     # ----------------------------------------------------------------- humidity drying (DRY-01)
     @staticmethod
     def _boottime():
@@ -3118,7 +3250,8 @@ class OpenACE:
         reading = row.get("humidity_reading")
         if not isinstance(reading, dict):
             return None
-        return HumidityReading(reading["source"], float(reading["resolution_rh"]), int(reading["min_samples"]))
+        return HumidityReading(reading["source"], float(reading["resolution_rh"]), int(reading["min_samples"]),
+                               float(reading.get("resolution_c", 1.0)))
 
     def _unit_fault(self, unit_id):
         """The unit's own fault text while it is connected (`UnitSnapshot.fault`), or None."""
@@ -3692,6 +3825,11 @@ class OpenACE:
         A target puts this immediately before anything physical it cannot otherwise prove is covered.
         It is a no-op when nothing is latched."""
         self._checkpoint(gcmd)
+
+    def cmd_COUNTERS(self, gcmd):
+        """OPENACE_COUNTERS [RESET=1] (REL-04 F6): status reads and builds per object, lane_data requests,
+        hot-plug scans and each unit's replies, since boot or the last RESET=1. Read-only."""
+        return self.cost_report.cmd_COUNTERS(gcmd)
 
     def cmd_FEED_INFO(self, gcmd):
         """OPENACE_FEED_INFO [UNIT=<id>]: read-only; report the ACE's per-slot feed counters now.

@@ -4,6 +4,7 @@ import re
 
 import pytest
 
+from openace.drivers.profiles import HumidityReading
 from openace.model import humidity as hum
 from openace.model import drying_plan
 from openace.model.drying_plan import (DAY_S, KEEP_CAP_S, MAX_REFUSALS, Plan, REACH_S, RUN_MIN,
@@ -545,9 +546,15 @@ def test_t26_gate_closed_runs_only_the_coarse_fallback():
 
 
 def test_t26_whole_percent_data_uses_the_ceiling_at_45_c_not_at_65_c():
-    p45 = new_plan(temp=45, reading=WHOLE)
+    # DRY-02 §2: the gate counts one temperature step too. Whole-% RH with a fine temperature keeps
+    # the 45 C ceiling; WHOLE (whole C as well, the default) is one more step of AH and gates it.
+    whole_rh = HumidityReading("status", 1.0, 10, resolution_c=0.1)
+    p45 = new_plan(temp=45, reading=whole_rh)
     p45.room_temp_c = 25.0
     assert p45._ceiling() is not None
+    p45_whole_c = new_plan(temp=45, reading=WHOLE)
+    p45_whole_c.room_temp_c = 25.0
+    assert p45_whole_c._ceiling() is None
     p65 = new_plan(temp=65, reading=WHOLE)
     p65.room_temp_c = 25.0
     assert p65._ceiling() is None
@@ -1165,3 +1172,77 @@ def test_a_confirmed_stop_leaves_nothing_behind():
     r.dryer.connected = False
     r.run(2)
     assert p.orphan_run is not None and p.orphan_run[0] == 55
+
+
+# DRY-02 §2: resolution_c, the combined step and the once-per-plan gate --------------------------------
+def test_the_step_is_one_rh_step_plus_one_temperature_step():
+    p = new_plan(reading=HumidityReading("status", 0.1, 10, resolution_c=0.5))
+    base = hum.ah(40.0, 20.0)
+    expected = (hum.ah(40.0, 20.1) - base) + (hum.ah(40.5, 20.0) - base)
+    assert p._step_ah(40.0, 20.0) == pytest.approx(expected)
+    assert new_plan(reading=None)._step_ah(40.0, 20.0) == pytest.approx(
+        (hum.ah(40.0, 21.0) - base) + (hum.ah(41.0, 20.0) - base))
+
+
+def test_the_vent_rule_and_trend_guard_use_the_combined_step(monkeypatch):
+    p = new_plan(reading=HumidityReading("status", 0.1, 10, resolution_c=1.0))
+    seen = {}
+    real_vent, real_trend = hum.vent, hum.trend
+    monkeypatch.setattr(hum, "vent", lambda samples, step, steps, *a: (seen.setdefault("vent", step),
+                                                                       real_vent(samples, step, steps, *a))[1])
+    monkeypatch.setattr(hum, "trend", lambda samples, n, smax, step=None: (seen.setdefault("trend", step),
+                                                                            real_trend(samples, n, smax, step))[1])
+    r = rig_for(p, Dryer())
+    r.run(30)
+    assert seen, "the plan never judged a reading"
+    # Whole C at the box's temperature is far more than one 0.1 % RH step alone.
+    assert seen["vent"] > 2 * hum.ah(45.0, 0.1) and seen["trend"] == seen["vent"]
+
+
+def test_whole_c_with_fine_rh_gates_a_high_level_at_65_c_and_not_at_45_c():
+    fine_rh = HumidityReading("status", 0.1, 10, resolution_c=1.0)
+    p45 = new_plan(temp=45, level=50, reading=fine_rh)
+    p45.room_temp_c = 20.0
+    p65 = new_plan(temp=65, level=50, reading=fine_rh)
+    p65.room_temp_c = 20.0
+    assert not p45._gated() and p65._gated()
+    assert not new_plan(temp=65, level=50, reading=FINE)._gated()         # fine in both: never gated
+
+
+def test_the_gate_is_computed_once_per_plan_without_a_reading_and_ignores_the_box_ah(monkeypatch):
+    fine_rh = HumidityReading("status", 0.1, 10, resolution_c=1.0)
+    p = new_plan(temp=65, level=50, reading=fine_rh)
+    p.room_temp_c = 20.0
+    assert p._ah_now is None and p._gated()                    # no reading needed
+    calls = []
+    real = p._gate_at_ceiling
+    monkeypatch.setattr(p, "_gate_at_ceiling", lambda: (calls.append(1), real())[1])
+    for ah_now in (2.0, 10.0, 40.0):
+        p._ah_now = ah_now
+        p._samples = [(0, ah_now)]
+        assert p._gated()
+    assert calls == []                                          # cached: the box AH never re-evaluates it
+    p.room_temp_c = 25.0                                        # a new settled room temperature does
+    p._gated()
+    assert calls == [1]
+
+
+def test_a_print_cap_does_not_move_the_gate():
+    fine_rh = HumidityReading("status", 0.1, 10, resolution_c=1.0)
+    p = new_plan(temp=65, level=50, reading=fine_rh)
+    p.room_temp_c = 20.0
+    before = p._gated()
+    p._commanded = 45
+    assert p._gated() == before
+
+
+def test_a_settle_window_is_not_reset_by_the_gate_as_the_box_dries():
+    """The gate is fixed for the plan, so a plan whose gate is open keeps its window as AH moves."""
+    fine_rh = HumidityReading("status", 0.1, 10, resolution_c=1.0)
+    p = new_plan(temp=45, level=50, reading=fine_rh)
+    p.room_temp_c = 20.0
+    results = set()
+    for ah_now in (30.0, 20.0, 10.0, 5.0):
+        p._ah_now = ah_now
+        results.add(p._gated())
+    assert results == {False} and p._ceiling() is not None

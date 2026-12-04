@@ -430,12 +430,21 @@ class UiPublication:
 
     #: Optional callable giving the interval to use right now (seconds); MIN_INTERVAL_S otherwise.
     interval = None
+    #: Optional REL-04 F6 counters (`cost_counters.CostCounters`) and the object name to count under:
+    #: `status_reads.<name>` on every read, `status_builds.<name>` on every build.
+    counters = None
+    counter_name = None
+
+    def _count(self, what):
+        if self.counters is not None and self.counter_name:
+            self.counters.add("%s.%s" % (what, self.counter_name))
 
     def invalidate(self):
         """Something changed: the next read rebuilds, whatever the interval."""
         self._at = None
 
     def get_status(self, eventtime=None):
+        self._count("status_reads")
         now = self._clock()
         wait = self.MIN_INTERVAL_S
         if self.interval is not None:
@@ -446,6 +455,7 @@ class UiPublication:
         if self._at is not None and 0 <= now - self._at < wait:
             return self._status
         self._at = now
+        self._count("status_builds")
         try:
             content = self._source()
         except Exception:

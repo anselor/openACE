@@ -1264,3 +1264,90 @@ def test_a_connection_attempt_superseded_while_opening_reports_back(link_factory
         assert ready[0][0] is False and "superseded" in ready[0][1]
     finally:
         session.close()
+
+
+# ----------------------------------------------------------------------------- REL-04 F6 counters
+
+def test_a_reply_is_counted_with_its_reply_time(link_factory):
+    marshal = Marshal()
+    link = link_factory("ace2")
+    session, _ = make_session(link, "ace2", marshal)
+    connect(session, marshal)
+    try:
+        results = []
+        for _ in range(3):
+            session.send("get_info", {}, 2.0, results.append)
+        assert marshal.wait(lambda: len(results) == 3)
+        stats = session.stats.snapshot()
+        assert stats["reply_count"] == 3 and stats["timeouts"] == 0
+        assert 0 < stats["reply_rtt_ms_sum"] < 3 * 2000
+    finally:
+        session.close()
+
+
+def test_a_timeout_and_a_late_reply_are_counted(link_factory):
+    import os
+
+    from openace.protocol.v2 import Cmd
+    from openace.transport.session import ReplyStats
+    from tests.emulator.ace_frames import encode_v2_response
+
+    marshal = Marshal()
+    link = link_factory("ace2")
+    stats = ReplyStats()
+    session, _ = make_session(link, "ace2", marshal, stats=stats)
+    assert session.stats is stats                                   # the unit's, shared across sessions
+    connect(session, marshal)
+    try:
+        results = []
+        link.faults.drop_next = 1
+        request = session.send("get_status", {}, 0.15, results.append)
+        assert marshal.wait(lambda: results)
+        assert results[0].error == ERR_TIMEOUT
+        os.write(link._master, encode_v2_response(request.request_id, Cmd.GET_STATUS, b""))
+        assert marshal.wait(lambda: session.ids.status()["late_replies"] == 1)
+        assert stats.snapshot()["timeouts"] == 1 and stats.snapshot()["reply_count"] == 0
+    finally:
+        session.close()
+
+
+def test_a_request_that_expires_before_it_is_written_is_not_a_timeout(link_factory):
+    """`timeouts` is what the unit is answerable for: written requests. One that ran out of time in
+    the queue, held behind an unanswered request, is `expired_unsent`."""
+    marshal = Marshal()
+    link = link_factory("ace2")
+    session, _ = make_session(link, "ace2", marshal)
+    connect(session, marshal)
+    try:
+        first, second = [], []
+        link.faults.drop_next = 1                            # the first answer never comes
+        session.send("get_status", {}, 0.4, first.append)
+        session.send("get_info", {}, 0.1, second.append)     # held behind it, and runs out first
+        assert marshal.wait(lambda: first and second)
+        assert first[0].error == ERR_TIMEOUT and second[0].error == ERR_TIMEOUT
+        stats = session.stats.snapshot()
+        assert stats["timeouts"] == 1 and stats["expired_unsent"] == 1
+    finally:
+        session.close()
+
+
+def test_a_reply_after_its_deadline_counts_as_a_timeout_not_a_reply(link_factory):
+    import os
+
+    from openace.protocol.v2 import Cmd
+    from tests.emulator.ace_frames import encode_v2_response
+
+    marshal = Marshal()
+    link = link_factory("ace2")
+    session, _ = make_session(link, "ace2", marshal)
+    connect(session, marshal)
+    try:
+        results = []
+        link.faults.drop_next = 1
+        request = session.send("get_status", {}, 0.15, results.append)
+        time.sleep(0.25)
+        os.write(link._master, encode_v2_response(request.request_id, Cmd.GET_STATUS, b""))
+        assert marshal.wait(lambda: results)
+        assert session.stats.snapshot()["timeouts"] == 1 and session.stats.snapshot()["reply_count"] == 0
+    finally:
+        session.close()

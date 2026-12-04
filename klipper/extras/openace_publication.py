@@ -20,6 +20,7 @@ thread (phase-2 Global Constraint 3, unchanged here).
 import logging
 import threading
 
+from openace.binding.cost_counters import CountingTransport
 from openace.binding.publisher import LaneDataPublisher, UrllibTransport  # noqa: F401
 from openace.model.lane_data import project_lane_data
 
@@ -54,6 +55,11 @@ class Publication:
         if transport is None:
             host.publisher = None
             return
+        cost = getattr(host, "cost_report", None)
+        if cost is not None:
+            # REL-04 F6: every lane_data request counted on the worker thread. Wrapped here rather than
+            # in `make_transport`, so a transport a test or a target supplies is counted as well.
+            transport = CountingTransport(transport, cost.counters)
         host._publisher_generation += 1
         host.publisher = LaneDataPublisher(transport, host._make_runner(), self.on_result,
                                            afc_present=host.printer.lookup_object("AFC", None) is not None,
@@ -149,20 +155,28 @@ class Publication:
             publisher.retry()
         return self.host.reactor.NEVER
 
+    def _count(self, name):
+        cost = getattr(self.host, "cost_report", None)
+        if cost is not None:
+            cost.counters.add(name)
+
     def publish(self, verify=True):
         host = self.host
         if host.publisher is None:
             return
+        self._count("publish_calls")
         loads = host.store.loaded.all() if hasattr(host.store.loaded, "all") else {}
         rows = project_lane_data(host.store.default_map, host.store.topology, host.identity_view(),
                                  unit_names=dict(getattr(host.store, "unit_names", {}) or {}), loads=loads)
         if not verify and self._already_published(rows):
+            self._count("publish_skipped")
             return
         # A monotonic publication sequence, not the config revision: presence and load changes republish
         # without any configuration edit, and an older in-flight result must not mark newer rows current.
         host._publish_seq += 1
         host._requested_revision = seq = host._publish_seq
         self._requested_rows = (seq, rows)
+        self._count("publisher_requests")
         host.publisher.request(rows, seq)
 
     def _already_published(self, rows):

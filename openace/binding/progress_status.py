@@ -67,10 +67,23 @@ def step_words(key, head=None, source=None) -> str:
 
 
 class Progress:
+    #: Optional `observer(event, operation)`, told "begin" and "finish" (REL-04 F6 cost line). It
+    #: receives the live row and must not change it; a raising observer changes nothing here.
+    observer = None
+
     def __init__(self):
         self.session = "0"
         self.operation = None
         self._serial = 0
+
+    def _tell(self, event):
+        observer = self.observer
+        if observer is None:
+            return
+        try:
+            observer(event, self.operation)
+        except Exception:
+            pass
 
     def begin(self, kind, head=None, source=None, tool=None, op_id=None, origin=None):
         self._serial += 1
@@ -81,6 +94,7 @@ class Progress:
             # Present only when openACE started this operation itself (contract v1, optional):
             # "runout_auto_load" is the reload after a runout with a replacement already in the slot.
             self.operation["origin"] = str(origin)
+        self._tell("begin")
         return self.operation["id"]
 
     def running(self):
@@ -165,6 +179,7 @@ class Progress:
         self.operation.pop("step", None)
         self.operation["result"] = result
         self.operation["message"] = "" if result == "complete" else str(message or "")[:400]
+        self._tell("finish")
 
     def content(self):
         return {"schema": SCHEMA, "session": self.session, "operation": copy.deepcopy(self.operation)}

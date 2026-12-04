@@ -11,7 +11,7 @@ from openace.model import drying_plan
 from tests.klipper.test_full_extra import rig, Rig  # noqa: F401
 from tests.model.drying_sim import Dryer, settled_tracker
 
-FINE = HumidityReading("status", 0.1, 10)
+FINE = HumidityReading("status", 0.1, 10, resolution_c=0.1)
 
 
 class SimDriver:
@@ -34,7 +34,8 @@ class SimDriver:
                 "humidity_supported": self.humidity,
                 "humidity_reading": None if self.reading is None else {
                     "source": self.reading.source, "resolution_rh": self.reading.resolution_rh,
-                    "min_samples": self.reading.min_samples}}
+                    "min_samples": self.reading.min_samples,
+                    "resolution_c": self.reading.resolution_c}}
 
     def set_dryer(self, temperature, minutes, on_done):
         ok, why = self.dryer.stop() if temperature == 0 else self.dryer.start(temperature, minutes)
@@ -351,3 +352,16 @@ def test_t44_slot_errors_and_other_attention_items_do_not_stop_drying(rig, monke
     r.obj.job_active = True                                # and a print (pause or not) in progress
     tick(r, driver, 10)
     assert r.obj._drying_plans["ace0"].active
+
+
+def test_a_humidity_reading_without_resolution_c_is_read_as_whole_degrees():
+    """DRY-02 §2: an H1 outcome that omits the temperature step is whole C, the conservative reading."""
+    from tests.klipper.loader import load_extra
+    host = load_extra().OpenACE
+    old = host._humidity_reading({"humidity_reading": {"source": "status", "resolution_rh": 0.1,
+                                                       "min_samples": 10}})
+    assert old == HumidityReading("status", 0.1, 10, 1.0)
+    new = host._humidity_reading({"humidity_reading": {"source": "status", "resolution_rh": 0.1,
+                                                       "min_samples": 10, "resolution_c": 0.1}})
+    assert new.resolution_c == 0.1
+    assert host._humidity_reading({"humidity_reading": None}) is None

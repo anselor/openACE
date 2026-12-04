@@ -29,7 +29,7 @@ from openace.protocol.v2 import V2Framing
 from openace.transport.discovery import (AmbiguousBinding, BindingNotFound, DiscoveryError, discover,
                                          resolve_binding)
 from openace.transport.serial_port import PortError, open_port
-from openace.transport.session import JOIN_DEADLINE_S, IdAllocator, SerialSession
+from openace.transport.session import JOIN_DEADLINE_S, IdAllocator, ReplyStats, SerialSession
 
 FRAMINGS = {"ace": V1Framing, "ace2": V2Framing}
 DRIVERS = {"ace": Ace1Driver, "ace2": Ace2Driver}
@@ -209,6 +209,8 @@ class UnitRuntime:
         # Live communication always shares the bridge's monotonic clock.
         self.ids = (IdAllocator(unit.id, now=bridge.reactor.monotonic)
                     if bridge is not None else IdAllocator(unit.id))
+        # REL-04 F6: reply times and failures for this unit, kept across reconnects like the ID pool.
+        self.reply_stats = ReplyStats()
         self.record = record or IdentityRecord()
         self.observed_record = None        # what the refused connection evidenced, kept for ACCEPT
         self.replaced_reason = ""          # set when a replacement is detected; cleared by ACCEPT
@@ -289,7 +291,7 @@ class UnitRuntime:
         clock = ReactorClock(self.bridge.reactor)
         self.session = SerialSession(self.unit.id, framing, factory, marshal or self.bridge.marshal,
                                      schedule=lambda delay, fn: clock.schedule(clock.now() + delay, fn),
-                                     ids=self.ids, now=clock.now)
+                                     ids=self.ids, now=clock.now, stats=self.reply_stats)
         # The generation picks the driver; nothing here hard-codes one (R1).
         # A `usb_path:` binding is an explicit operator decision to bind a LOCATION, so the driver is
         # told about it and stops demanding an identifier the operator has already said does not exist.
@@ -466,6 +468,12 @@ class UnitRuntime:
         self.status, self.error = "reopening", ""
         self.open(on_done, candidate=candidate)
         return True
+
+    def cost_counters(self):
+        """REL-04 F6: this unit's reply counts since boot, with the ID pool's late replies."""
+        row = self.reply_stats.snapshot()
+        row["late_replies"] = int(self.ids.status().get("late_replies", 0))
+        return row
 
     def close(self, reason="klippy:disconnect"):
         self.epoch += 1  # Invalidate pending identify callbacks before close can yield.

@@ -21,11 +21,15 @@ simulated behaviours, and independently captured hardware evidence remain distin
   S3. `feed_assist_count` and `cont_assist_time` increment while assist is on. Real semantics unknown.
   S4. Errors are raised only when a test asks for them; the mapping from a physical jam to a particular
       `*_error` code is unverified.
-  S5. Temperature/humidity are constants.
+  S5. Temperature/humidity are constants by default. A test may make them settable (DRY-02): status
+      fields 3/4 and each GET_TEMP field can be encoded as a varint, fixed32 or fixed64 (or a fixed32
+      carrying an integer) and given a value sequence, one value per read, the last one held. The
+      wire types a real ACE 2 uses are exactly what hardware run H1 is for.
 
 Anything a test asserts about openACE's own behaviour (correlation, deadlines, bounded motion, refusal
 to treat an ack as completion) is real; anything it asserts about the DEVICE is this file's fiction.
 """
+import struct
 import threading
 import time
 
@@ -84,6 +88,11 @@ class Ace2Device:
         self.offline = False             # answer nothing at all, as a wedged unit would
         self.silent_stops = 0            # this many STOPs get no acknowledgement (live ACE2 on an idle slot)
         self.silent_moves = 0            # this many moves are carried out but never acknowledged
+        # S5: {(message, field): [wire, values, next index]}; message is "status" or "temp".
+        self.sensors = {("status", 3): ["varint", [28], 0], ("status", 4): ["varint", [41], 0]}
+        for field, value in ((1, 28), (2, 28), (3, 30), (4, 30), (5, 26), (6, 41)):
+            self.sensors[("temp", field)] = ["varint", [value], 0]
+        self.temp_silent = 0             # this many GET_TEMP requests get no reply (the host times out)
 
     # ---------------------------------------------------------------- test controls
     def insert(self, index, material="PLA", sku="SKU-1", rgb=(255, 102, 0)):
@@ -113,6 +122,31 @@ class Ace2Device:
         with self.lock:
             self.slots[index].assist_counter_samples = list(samples)
 
+    def set_sensor(self, message, field, wire="varint", values=(0,)):
+        """S5: encode `message`'s `field` ("status" 3/4 or "temp" 1..n) as `wire` (varint, fixed32,
+        fixed64, fixed32_int) with `values`, one per read, the last one held. None omits the field."""
+        with self.lock:
+            self.sensors[(message, int(field))] = [wire, list(values), 0]
+
+    def _sensor(self, message, field):
+        entry = self.sensors.get((message, field))
+        if entry is None:
+            return b""
+        wire, values, index = entry
+        value = values[min(index, len(values) - 1)]
+        entry[2] = index + 1
+        if value is None:
+            return b""
+        if wire == "varint":
+            return p2.pb_uint32(field, int(value))
+        if wire == "fixed32":
+            return p2.pb_varint((field << 3) | 5) + struct.pack("<f", float(value))
+        if wire == "fixed32_int":
+            return p2.pb_varint((field << 3) | 5) + struct.pack("<I", int(value))
+        if wire == "fixed64":
+            return p2.pb_varint((field << 3) | 1) + struct.pack("<d", float(value))
+        raise ValueError("unknown wire %r" % wire)
+
     def is_moving(self, index):
         with self.lock:
             return self._state(self.slots[index]) in ("feeding", "rollback")
@@ -130,6 +164,9 @@ class Ace2Device:
                 # The live V1.1.31 behaviour on an already-idle slot (2026-09-26..28): the stop is
                 # carried out -- or needs nothing -- but no acknowledgement ever comes back.
                 self.silent_stops -= 1
+                continue
+            if cmd == p2.Cmd.GET_TEMP and self.temp_silent > 0:
+                self.temp_silent -= 1
                 continue
             if cmd == p2.Cmd.FEED_OR_ROLLBACK and self.silent_moves > 0:
                 # The command was written and runs, but its acknowledgement is lost: the host can only
@@ -163,8 +200,8 @@ class Ace2Device:
             if cmd == p2.Cmd.STOP_FEED_OR_ROLLBACK:
                 return self._stop(int(p2._fval(fields, 1, 0)))
             if cmd == p2.Cmd.GET_TEMP:
-                return (p2.pb_uint32(1, 28) + p2.pb_uint32(2, 28) + p2.pb_uint32(3, 30)
-                        + p2.pb_uint32(4, 30) + p2.pb_uint32(5, 26) + p2.pb_uint32(6, 41))
+                return b"".join(self._sensor("temp", field)
+                                for field in sorted(f for m, f in self.sensors if m == "temp"))
             return b""                      # ack with no payload: every other supported command
 
     def _start_move(self, fields):
@@ -246,7 +283,7 @@ class Ace2Device:
                                 + (p2.pb_uint32(2, filament) if filament is not None else b""))
         payload += pb_bytes(2, p2.pb_uint32(1, 0) + p2.pb_uint32(2, 0)
                             + p2.pb_uint32(3, 0) + p2.pb_uint32(4, 0))
-        payload += p2.pb_uint32(3, 28) + p2.pb_uint32(4, 41) + p2.pb_uint32(5, 1)
+        payload += self._sensor("status", 3) + self._sensor("status", 4) + p2.pb_uint32(5, 1)
         payload += p2.pb_uint32(7, self.assist_count) + p2.pb_uint32(8, 0)
         return payload
 

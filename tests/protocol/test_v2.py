@@ -140,3 +140,79 @@ def test_valid_reported_slot_defaults_omitted_filament_to_zero(sub):
     assert entry['filament_defaulted'] is True and entry['padded'] is False
     assert normalize_v2(result).slot(0).present is False
     assert all(s.present is None for s in normalize_v2(result).slots[1:])
+
+
+# ---------------------------------------------------------------- DRY-02: payload and wire_fields
+import json  # noqa: E402
+import struct  # noqa: E402
+
+from openace.protocol.v2 import pb_varint, wire_fields  # noqa: E402
+
+
+def _fixed32(field, value):
+    return pb_varint((field << 3) | 5) + struct.pack('<f', value)
+
+
+def _fixed64(field, value):
+    return pb_varint((field << 3) | 1) + struct.pack('<d', value)
+
+
+def _bytes(field, data):
+    return pb_varint((field << 3) | 2) + pb_varint(len(data)) + data
+
+
+def test_v2_responses_carry_their_payload_and_v1_leaves_it_none():
+    from openace.protocol.v1 import V1Framing
+    payload = pb_uint32(3, 24) + pb_uint32(4, 41)
+    response = V2Framing().decode(bytearray(response_frame(7, Cmd.GET_STATUS, payload)))[0]
+    assert response.payload == payload
+    assert response.result['temp'] == 24          # the normal path decodes exactly as before
+    from openace.protocol.v1 import FRAME_END, FRAME_START, calc_crc
+    reply = json.dumps({"id": 5, "code": 0, "msg": "success", "result": {"status": "ready"}}).encode()
+    frame = (FRAME_START + struct.pack("<H", len(reply)) + reply + struct.pack("<H", calc_crc(reply))
+             + bytes([FRAME_END]))
+    v1 = V1Framing()
+    decoded = v1.decode(bytearray(frame))
+    assert decoded and decoded[0].result == {"status": "ready"} and decoded[0].payload is None
+    assert v1.wire_fields(b"\x08\x01") is None and V2Framing().wire_fields(b"\x08\x01") == {"1": [[0, 1]]}
+
+
+def test_wire_fields_keeps_each_wire_type_with_its_raw_bytes():
+    payload = pb_uint32(3, 24) + _fixed32(4, 41.5) + _fixed64(5, 27.25)
+    fields = wire_fields(payload)
+    assert fields["3"] == [[0, 24]]                                  # varint: no raw
+    assert fields["4"] == [[5, 41.5, struct.pack('<f', 41.5).hex()]]
+    assert fields["5"] == [[1, 27.25, struct.pack('<d', 27.25).hex()]]
+    assert "1" not in fields                                         # an absent field is absent
+
+
+def test_wire_fields_keeps_every_repeat_and_skips_what_it_is_told():
+    payload = pb_uint32(1, 1) + pb_uint32(1, 2) + _bytes(9, b"\x08\x00") + _bytes(9, b"\x08\x01")
+    assert wire_fields(payload)["1"] == [[0, 1], [0, 2]]
+    assert wire_fields(payload)["9"] == [[2, "0800", "0800"], [2, "0801", "0801"]]
+    assert "9" not in wire_fields(payload, skip=(9,))
+
+
+def test_wire_fields_decodes_the_nested_dryer_block_the_same_way():
+    dryer = pb_uint32(1, 1) + pb_uint32(2, 45) + _fixed32(4, 28.0)
+    payload = _bytes(2, dryer) + pb_uint32(3, 24)
+    outer = wire_fields(payload)
+    assert outer["2"] == [[2, dryer.hex(), dryer.hex()]]
+    inner = wire_fields(bytes.fromhex(outer["2"][0][2]))
+    assert inner == {"1": [[0, 1]], "2": [[0, 45]], "4": [[5, 28.0, struct.pack('<f', 28.0).hex()]]}
+
+
+@pytest.mark.parametrize("tail", [b"\x25\x00\x00", b"\x20", b"\x20\x80", b"\x12\x05\x01"])
+def test_a_malformed_payload_gives_what_decoded(tail):
+    payload = pb_uint32(3, 24) + tail
+    fields = wire_fields(payload)
+    assert fields.get("3") == [[0, 24]]
+    json.dumps(fields, allow_nan=False)
+
+
+def test_nan_and_infinite_floats_are_strings_so_the_record_is_strict_json():
+    payload = _fixed32(1, float("nan")) + _fixed32(2, float("inf")) + _fixed64(3, float("-inf"))
+    fields = wire_fields(payload)
+    assert [fields[k][0][1] for k in ("1", "2", "3")] == ["nan", "inf", "-inf"]
+    assert fields["1"][0][2] == struct.pack('<f', float("nan")).hex()
+    json.dumps({"fields": fields}, allow_nan=False)

@@ -71,7 +71,7 @@ def test_dryer_status_carries_the_humidity_capability_through_the_unit_contract(
     passed = profiles.ACE2.__class__(**dict(profiles.ACE2.__dict__,
                                             humidity_reading=profiles.HumidityReading("env", 0.1, 12)))
     assert DryerControl(runtime(passed)).status()["humidity_reading"] == {
-        "source": "env", "resolution_rh": 0.1, "min_samples": 12}
+        "source": "env", "resolution_rh": 0.1, "min_samples": 12, "resolution_c": 1.0}
 
 
 def test_a_dryer_status_that_is_not_a_known_state_is_abnormal():

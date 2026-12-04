@@ -44,6 +44,8 @@ from ..interfaces.types import (Event, EventKind, FailureClass, OpResult, SlotSn
 from ..transport.session import ERR_ENCODE, ERR_NO_ID, Result
 from .profiles import OpenReport, UnitIdentity
 from .dryer import DryerControl
+from .sensor_log import (INTERVAL_S as LOG_INTERVAL_S, MINUTES as LOG_MINUTES, SESSION_CHANGED,
+                         STOPPED as LOG_STOPPED, SensorLog)
 from .burst_sampling import BurstSamplingMixin
 from .status import UNKNOWN, UnitStatus
 from .stop_engine import StopEngine
@@ -126,6 +128,7 @@ ASSIST_KINDS = {ASSIST_BUFFER: ASSIST_KIND_BUFFER, ASSIST_DEVICE_BOUNDED: ASSIST
 class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
     profile = None
     unit_id = ""
+    _sensor_log = None
 
     def __init__(self, unit_id: str, session, config: Optional[AceConfig] = None,
                  now: Callable[[], float] = time.monotonic,
@@ -151,6 +154,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         self._status = UnitStatus([])         # nothing observed yet: every slot is unknown
         self._present = [None] * self.config.slots  # no observed level yet: cold presence is not an insertion
         self._dryer = DryerControl(self)
+        self._sensor_log = None       # type: Optional[SensorLog]   # DRY-02, at most one, never saved
         self._reported_presence = [None] * self.config.slots   # tri-state, as the last accepted sample said
         self._normalize = self.profile.normalize
         self._moves = {}              # type: Dict[int, _Move]
@@ -266,12 +270,15 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
 
     def _finish_open(self, on_done, report):
         if not report.ok:
+            self._end_sensor_log("unit closed: identification failed")
             self._connected = False
             self._fault = report.reason
             self.session.close("identification failed")
         on_done(report)
 
     def close(self, reason: str = "closed") -> None:
+        # A renewal closes and reopens the same unit: a new session, not a closed unit.
+        self._end_sensor_log(SESSION_CHANGED if reason == "renewal" else "unit closed: %s" % reason)
         self._cancel_all_burst_windows(reason)
         self._telemetry_session_lost()
         self._connected = False
@@ -565,6 +572,9 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         self._service_burst_sampling()
         self._expire_moves()
         self.service_stops()
+        if self._sensor_log is not None:
+            # Before the early return, so a log ends on time even while a status read is in flight.
+            self._sensor_log.tick(self._now())
         if not self._connected or self._status_in_flight:
             return
         self._poll += 1
@@ -620,6 +630,8 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         Both directions matter (R16): a reconnect clears the fault and lets the driver be polled again,
         and only a fresh identification (through `open`) makes the unit usable.
         """
+        if self._sensor_log is not None:
+            self._sensor_log.on_connection(event)
         if event.connected:
             self._cancel_all_burst_windows("session changed")
             self._telemetry_session_lost()
@@ -800,6 +812,9 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         self._status_in_flight = False
         if not result.ok:
             self._stop_status_failed()
+            stats = getattr(self.session, "stats", None)       # REL-04 F6: counted per unit
+            if stats is not None:
+                stats.status_read_failed()
             self._status_failures = getattr(self, "_status_failures", 0) + 1
             if self._status_failures < self.STATUS_FAILURE_TOLERANCE:
                 self._status_retry_hint = "status read failed: %s (%d/%d, retrying)" % (
@@ -814,10 +829,53 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
                                 "stop_confirmed": False})
             return
         self._status_failures = 0
+        if self._sensor_log is not None:
+            self._sensor_log.on_status(result.response, self._now())
         self._apply_status(result.response.result, poll_id)
 
     def dryer_status(self):
         return self._dryer.status()
+
+    # ------------------------------------------------------------------ sensor log (DRY-02)
+    def start_sensor_log(self, label: str, interval_s: int, minutes: int,
+                         sink: Callable[[Dict[str, Any]], None], on_end: Callable[[str, int], None],
+                         wall: Callable[[], float]) -> OpResult:
+        """Record this unit's dryer sensors every `interval_s` for `minutes` (DRY-02 §1.2). `label` is
+        the unit as a person reads it ("ACE B"); every refusal uses it."""
+        if not getattr(self.profile, "dryer_humidity", False):
+            return OpResult(False, "", "%s reports no humidity" % label)
+        if not (self._connected and self.session.connected):
+            return OpResult(False, "", "%s is not connected" % label)
+        if self._sensor_log is not None:
+            return OpResult(False, "", "%s is already recording its sensors" % label)
+        for name, value, (low, high) in (("INTERVAL", interval_s, LOG_INTERVAL_S),
+                                         ("MINUTES", minutes, LOG_MINUTES)):
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                return OpResult(False, "", "%s must be a whole number from %d to %d" % (name, low, high))
+
+        def ended(reason, samples):
+            if self._sensor_log is log:
+                self._sensor_log = None
+            on_end(reason, samples)
+        log = SensorLog(self, label, interval_s, minutes, sink, ended, wall)
+        self._sensor_log = log
+        log.begin()
+        return OpResult(True, "")
+
+    def stop_sensor_log(self, reason: str = LOG_STOPPED) -> bool:
+        """End the running log (first reason wins). False when none runs."""
+        log = self._sensor_log
+        if log is None:
+            return False
+        log.end(reason)
+        return True
+
+    def sensor_log_running(self) -> bool:
+        return self._sensor_log is not None
+
+    def _end_sensor_log(self, reason: str) -> None:
+        if self._sensor_log is not None:
+            self._sensor_log.end(reason)
 
     def set_dryer(self, temperature_c, duration_minutes, on_done):
         """Start (or, with 0/0, stop) the dryer. Never rotates the spool."""

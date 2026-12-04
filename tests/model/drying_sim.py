@@ -5,7 +5,7 @@ from openace.drivers.profiles import HumidityReading
 from openace.model import humidity as hum
 from openace.model.drying_plan import Observation, Plan, SettleTracker, TICK_S
 
-FINE = HumidityReading("status", 0.1, 10)        # an H1 outcome with fractional readings
+FINE = HumidityReading("status", 0.1, 10, resolution_c=0.1)   # an H1 outcome with fractional readings
 WHOLE = HumidityReading("status", 1.0, 10)       # whole-% readings only
 
 

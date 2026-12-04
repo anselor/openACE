@@ -90,6 +90,14 @@ class UnitDriver(FilamentUnit, Protocol):
     def feed_progress(self, slot: int, on_done: Callable[[Any], None]) -> None: ...
     # Called when the driver admits work that needs prompt polling. Replaces `activity_callback =`.
     def set_activity_listener(self, listener: Optional[Callable[[], None]]) -> None: ...
+    # Diagnostic sensor log for hardware run H1 (DRY-02): one at most, never saved, moves and heats
+    # nothing. Records go to `sink(record)` (JSON-safe dicts); the end is reported once through
+    # `on_end(reason, samples)`. Refused in words (with `label`) for a unit that reports no humidity.
+    def start_sensor_log(self, label: str, interval_s: int, minutes: int,
+                         sink: Callable[[Dict[str, Any]], None], on_end: Callable[[str, int], None],
+                         wall: Callable[[], float]) -> OpResult: ...
+    def stop_sensor_log(self, reason: str = "stopped") -> bool: ...   # False when none runs
+    def sensor_log_running(self) -> bool: ...
 
 
 class ManagedUnit(Protocol):

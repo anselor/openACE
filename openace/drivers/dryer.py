@@ -49,7 +49,8 @@ class DryerControl:
         if reading is None:
             return None
         return dict(source=reading.source, resolution_rh=reading.resolution_rh,
-                    min_samples=reading.min_samples)
+                    min_samples=reading.min_samples,
+                    resolution_c=getattr(reading, 'resolution_c', 1.0))
 
     def observe(self, raw):
         r = self.runtime

@@ -5,6 +5,7 @@ ACE 2 protocol work credited to hakimio. openACE changes: unknown methods raise
 ProtocolError instead of being downgraded to GET_STATUS; API renamed to the
 Framing base class; raw diagnostic methods omitted.
 """
+import math
 import struct
 from typing import Any, Dict, List, Tuple
 
@@ -130,6 +131,59 @@ def pb_decode(data, strict=False):
         fields.setdefault(fnum, []).append((wtype, val))
     return fields
 
+def _json_number(value):
+    """A float as strict JSON allows it: NaN and the infinities become strings."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return "nan" if value != value else ("inf" if value > 0 else "-inf")
+    return value
+
+
+def wire_fields(payload, skip=()) -> Dict[str, List[list]]:
+    """Every top-level field of a protobuf payload WITH its wire type (DRY-02 §1.1), JSON-safe.
+
+    `{"<field>": [[wire_type, value, raw_hex], ...]}`: varints carry no raw; fixed32/fixed64 carry their
+    own little-endian bytes as `raw_hex` (so an analysis can re-read them as an integer); a
+    length-delimited value is its hex, given as both value and raw. Every repeat is kept, in order;
+    fields in `skip` are left out. Decoding is not strict, like `pb_decode(payload, strict=False)`: a
+    malformed payload gives what decoded before the fault (the caller keeps the whole payload hex)."""
+    data = bytes(payload or b"")
+    skip = set(int(f) for f in skip)
+    out = {}  # type: Dict[str, List[list]]
+    pos = 0
+    while pos < len(data):
+        tag, pos = pb_decode_varint(data, pos)
+        if data[pos - 1] & 0x80:
+            break                                         # a truncated tag
+        fnum, wtype = tag >> 3, tag & 7
+        if wtype == 0:
+            start = pos
+            val, pos = pb_decode_varint(data, pos)
+            if pos == start or data[pos - 1] & 0x80:
+                break                                     # a truncated varint carries no value
+            entry = [0, val]
+        elif wtype in (1, 5):
+            width = 8 if wtype == 1 else 4
+            if pos + width > len(data):
+                break
+            raw = data[pos:pos + width]
+            val = struct.unpack('<d' if wtype == 1 else '<f', raw)[0]
+            pos += width
+            entry = [wtype, _json_number(val), raw.hex()]
+        elif wtype == 2:
+            start = pos
+            ln, pos = pb_decode_varint(data, pos)
+            if pos == start or data[pos - 1] & 0x80:
+                break
+            raw = data[pos:pos + ln]
+            pos += ln
+            entry = [2, raw.hex(), raw.hex()]
+        else:
+            break
+        if fnum not in skip:
+            out.setdefault(str(fnum), []).append(entry)
+    return out
+
+
 def _fval(fields, num, default=0):
     return fields.get(num, [(0, default)])[0][1]
 
@@ -205,11 +259,16 @@ class V2Framing(Framing):
             del buffer[:total_len]
             if not (flags & FLAG_RESPONSE):
                 continue
-            results.append(self.response_to_common(cmd, seq, payload))
+            response = self.response_to_common(cmd, seq, payload)
+            response.payload = payload           # the bytes already sliced above: no copy, no decode
+            results.append(response)
         return results
 
     def handshake(self) -> List[Request]:
         return [Request("discover_device"), Request("get_info")]
+
+    def wire_fields(self, payload, skip=()):
+        return wire_fields(payload or b"", skip)
 
     def method_to_cmd(self, method: str, params: Dict[str, Any]) -> Tuple[int, bytes]:
         if method == 'get_info':

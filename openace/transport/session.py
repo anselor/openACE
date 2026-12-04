@@ -137,6 +137,7 @@ class _Pending:
     id_owner: Any = field(default_factory=object)
     completed: bool = False
     writer_ids: List[int] = field(default_factory=list)
+    written_at: Optional[float] = None   # session clock when the bytes went out (REL-04 F6 reply time)
 
 
 @dataclass
@@ -285,6 +286,47 @@ class IdAllocator:
         return self.status()["issued"]
 
 
+class ReplyStats:
+    """REL-04 F6: per-unit reply evidence, kept across every session the unit opens.
+
+    Owned by the unit's runtime and handed to each session, like the ID pool, so a reconnect does not
+    lose the counts. Updated from the transport threads and read from the reactor, so it is locked.
+    `late_replies` is not here: the ID pool already counts those."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._rtt_ms_sum = 0.0
+        self._replies = 0
+        self._timeouts = 0
+        self._expired_unsent = 0
+        self._status_read_failures = 0
+
+    def reply(self, rtt_s: float) -> None:
+        with self._lock:
+            self._replies += 1
+            self._rtt_ms_sum += max(0.0, rtt_s) * 1000.0
+
+    def timeout(self, written: bool = True) -> None:
+        """A request that ran out of time. Only one that was WRITTEN is a timeout the unit is
+        answerable for; one that expired in the queue (or whose ID could not be pinned) before it was
+        written is counted apart, as `expired_unsent`."""
+        with self._lock:
+            if written:
+                self._timeouts += 1
+            else:
+                self._expired_unsent += 1
+
+    def status_read_failed(self) -> None:
+        with self._lock:
+            self._status_read_failures += 1
+
+    def snapshot(self) -> Dict[str, int]:
+        with self._lock:
+            return {"reply_rtt_ms_sum": int(round(self._rtt_ms_sum)), "reply_count": self._replies,
+                    "timeouts": self._timeouts, "expired_unsent": self._expired_unsent,
+                    "status_read_failures": self._status_read_failures}
+
+
 class SerialSession:
     def __init__(self, unit_id: str, framing, open_port: Callable[[], Any],
                  marshal: Callable[[Callable[[], None]], None],
@@ -293,7 +335,8 @@ class SerialSession:
                  now: Callable[[], float] = time.monotonic,
                  schedule: Optional[Callable[[float, Callable[[], None]], Any]] = None,
                  max_outstanding: int = DEFAULT_MAX_OUTSTANDING, read_size: int = DEFAULT_READ_SIZE,
-                 tick_s: float = DEFAULT_TICK_S, ids: Optional["IdAllocator"] = None) -> None:
+                 tick_s: float = DEFAULT_TICK_S, ids: Optional["IdAllocator"] = None,
+                 stats: Optional[ReplyStats] = None) -> None:
         self.unit_id = unit_id
         self.framing = framing
         self._open_port = open_port
@@ -307,6 +350,8 @@ class SerialSession:
         self._schedule = schedule
         # Owned by the UnitRuntime and shared across every session for this unit (R35a).
         self.ids = ids if ids is not None else IdAllocator(unit_id, now=now)
+        # Owned by the UnitRuntime too when it has one (REL-04 F6); a bare session counts for itself.
+        self.stats = stats if stats is not None else ReplyStats()
         self._housekeeping_at = None     # the deadline the timer is currently armed for
         self._read_size = read_size
         self._tick_s = tick_s
@@ -728,6 +773,9 @@ class SerialSession:
                     live = self._worker is worker and self._pending.get(pending.request.id) is pending
                 if not live or worker.stop.is_set():
                     continue
+                # Taken before the write, so a reply the reader decodes before this thread returns from
+                # `write` still has a send time (REL-04 F6 reply time; the write itself is microseconds).
+                pending.written_at = self._now()
                 try:
                     worker.port.write(frame)
                 except Exception as exc:
@@ -892,6 +940,11 @@ class SerialSession:
                     worker.queue.remove(pending)
                 except ValueError:
                     pass
+            completed_at = self._now()
+        if error == ERR_TIMEOUT:
+            self.stats.timeout(written=pending.written)
+        elif response is not None and pending.written_at is not None:
+            self.stats.reply(completed_at - pending.written_at)
         # `handle` carries forward here (round-7 Minor 2): R48 makes it the identifier of record for
         # delivery state, and a completion delivered without it would be a trap for a future caller
         # that reads `result.handle` instead of the acceptance result's.

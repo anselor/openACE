@@ -419,9 +419,17 @@ class Plan:
         return acts
 
     # -- readings ------------------------------------------------------------------------------------
-    def _step_ah(self, temp):
-        res = self.reading.resolution_rh if self.reading is not None else 1.0
-        return hum.ah(temp, res)
+    def _resolutions(self):
+        """(RH step %, temperature step C); whole numbers when H1 has not said otherwise."""
+        if self.reading is None:
+            return 1.0, 1.0
+        return self.reading.resolution_rh, getattr(self.reading, "resolution_c", 1.0)
+
+    def _step_ah(self, temp, rh):
+        """One reading step in AH at (temp, rh): one RH step plus one temperature step (DRY-02 §2)."""
+        q_rh, q_c = self._resolutions()
+        base = hum.ah(temp, rh)
+        return (hum.ah(temp, rh + q_rh) - base) + (hum.ah(temp + q_c, rh) - base)
 
     def _read(self, o):
         rh = o.rh if (o.rh is not None and o.rh > 0) else None
@@ -455,7 +463,7 @@ class Plan:
         if self._first_ah is None:
             self._first_ah = ah
         self._peak = ah if self._peak is None else max(self._peak, ah)
-        step = self._step_ah(float(temp))
+        step = self._step_ah(float(temp), float(rh))
         if hum.vent(self._samples, step, VENT_STEPS):
             self._samples = self._samples[-1:]
             self._window = o.now if self._window is not None else None
@@ -478,15 +486,33 @@ class Plan:
         return max(values) - min(values) <= STEADY_C
 
     def _gated(self):
-        """True when the H1 gate keeps this plan on its time fallback (§1.4): H1 not passed, or whole-%
-        readings too coarse at this temperature (one step more than 3 points of room humidity)."""
+        """True when the H1 gate keeps this plan on its time fallback (§1.4): H1 not passed, or the
+        readings too coarse at the plan's ceiling point (DRY-02 §2).
+
+        Evaluated once per plan, never from a reading: at the set temperature `T`, the RH the ceiling
+        air reads there, `rh_T = rh_at(T, ah(room, level))`; the combined step (one RH step plus one
+        temperature step) there, in room points, gates above WHOLE_STEP_ROOM_MAX. It changes only with
+        the plan's own settings, H1's outcome and `room_temp_c`, so the box's AH never moves it (no
+        settle-window reset); a print cap only lowers the temperature, which makes the step finer, so
+        the answer at the set temperature stays conservative."""
+        key = (self.reading, self.temp_c, self.level_rh, self.room_temp_c)
+        cached = self.__dict__.get("_gate_cache")
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        gated = self._gate_at_ceiling()
+        self._gate_cache = (key, gated)
+        return gated
+
+    def _gate_at_ceiling(self):
         if self.reading is None:
             return True
-        if self.reading.resolution_rh >= 1.0:
-            temp = self._commanded or self.temp_c
-            room = self.room_temp_c if self.room_temp_c is not None else 25.0
-            return hum.room_step(temp, room, self.reading.resolution_rh) > WHOLE_STEP_ROOM_MAX
-        return False
+        q_rh, q_c = self._resolutions()
+        if q_rh < 1.0 and q_c < 1.0:
+            return False
+        temp = float(self.temp_c)
+        room = float(self.room_temp_c) if self.room_temp_c is not None else 25.0
+        rh_t = hum.rh_at(temp, hum.ah(room, self.level_rh))
+        return hum.rh_at(room, self._step_ah(temp, rh_t)) > WHOLE_STEP_ROOM_MAX
 
     def _ceiling(self):
         """The AH ceiling, or None when the rule is off: room temperature unknown (warm start) or the

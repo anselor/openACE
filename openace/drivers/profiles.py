@@ -33,11 +33,13 @@ class UnitIdentity:
 class HumidityReading:
     """What hardware run H1 establishes about a unit's humidity reading (DRY-01 §0, T26): which message
     pairs the box temperature with the AHT20's RH (`status`: GET_STATUS fields 3/4; `env`: GET_TEMP's env
-    pair), the size of one RH step in %, and how many fresh readings a trend needs. A code constant,
-    never a printer.cfg option."""
+    pair), the size of one RH step in %, how many fresh readings a trend needs, and the size of one
+    temperature step in C (DRY-02 §2; appended last, so positional constructors keep working; whole C,
+    the conservative reading, when left out). A code constant, never a printer.cfg option."""
     source: str
     resolution_rh: float
     min_samples: int
+    resolution_c: float = 1.0
 
 
 @dataclass
