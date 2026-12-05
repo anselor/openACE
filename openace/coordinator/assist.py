@@ -6,8 +6,17 @@ from ..interfaces.types import AssistUse, slot_presence_refusal, EventKind
 from ..model.loaded import Evidence, HeadLoad
 from .reservations import unit_keys
 from .unit_caps import assist_required_while_loading, buffer_assist
-from .assist_state import (ASSIST_ENABLED, ASSIST_STARTING, ASSIST_STOPPING,
+from .assist_state import (ASSIST_DROPPED, ASSIST_ENABLED, ASSIST_STARTING, ASSIST_STOPPING,
                            ASSIST_UNCERTAIN, AssistOwners)
+
+
+def assist_words(owner) -> str:
+    """"the feed assist" or "the rollback assist", by the owner's direction (TIP-02 §3.4)."""
+    return "the rollback assist" if getattr(owner, "direction", "feed") == "rollback" else "the feed assist"
+
+
+# TIP-02 §3: the one slot word the tip-shaping clear acts on.
+DROP_WORD = "assist_error"
 from .operations import Commit, HoldForOperator
 
 
@@ -92,7 +101,8 @@ class BufferAssistMixin:
         for owner in self.buffer_owners.values():
             if owner.state != ASSIST_UNCERTAIN:
                 continue
-            if "connection lost" in str(owner.reason):
+            if "connection lost" in str(owner.reason) or (owner.dropped is not None
+                                                           and not self._unit_connected(owner.unit)):
                 # The link to the unit dropped (owner, 2026-11-28, unplug test: the screen was told to
                 # "unplug it now" about a unit that had just been unplugged, and Resume was marked
                 # impossible). A lost link is a notice the person can act on, and Resume recovers it.
@@ -106,11 +116,22 @@ class BufferAssistMixin:
                                            "The ACE is disconnected. Check its USB cable and its power, "
                                            "then press Resume once it is plugged back in.")})
                 continue
+            ended = self._rollback_ended(owner)
+            if ended:
+                # TIP-02 §3.2: a rollback assist whose slot reports an error or idle is not pushing
+                # filament; the "power the unit off" text is for a feed assist that may be (2026-09-19).
+                alerts.append({"severity": "warning", "kind": "rollback_assist_dropped", "resume": True,
+                               "unit": owner.unit, "slot": owner.slot, "head": owner.head,
+                               "message": owner.warning or (
+                                   "openACE could not confirm the rollback assist on %s:%d stopped; the "
+                                   "unit reports %s. Press Resume to try again."
+                                   % (owner.unit, owner.slot, ended))})
+                continue
             alerts.append({"severity": "critical", "kind": "assist_stop_unconfirmed",
                            "unit": owner.unit, "slot": owner.slot, "head": owner.head,
-                           "message": "openACE cannot stop the feed assist on %s:%d (%s): its stop is "
+                           "message": "openACE cannot stop %s on %s:%d (%s): its stop is "
                                       "unconfirmed. Power the unit off or unplug it now, then plug it "
-                                      "back in" % (owner.unit, owner.slot, owner.reason)})
+                                      "back in" % (assist_words(owner), owner.unit, owner.slot, owner.reason)})
         covered = {(a["unit"], a["slot"]) for a in alerts}
         for unit_id, unit in sorted(self.units.items()):
             for slot in unit.stop_obligations():
@@ -122,6 +143,149 @@ class BufferAssistMixin:
                                "message": "openACE could not confirm %s:%d stopped; check it, then try "
                                           "again" % (unit_id, slot)})
         return alerts
+
+    def _unit_connected(self, unit_id) -> bool:
+        try:
+            return bool(self.units[unit_id].snapshot().connected)
+        except Exception:
+            return False
+
+    def _rollback_ended(self, owner) -> str:
+        """For a rollback owner whose slot reports an error or idle, what it reports in plain words
+        ("an error", "it idle"); "" otherwise (TIP-02 §3.2)."""
+        if owner.direction != "rollback" or not owner.tip_shaping:
+            return ""                      # review L4: the assisted reverse keeps today's path
+        try:
+            snap = self.units[owner.unit].snapshot()
+            motion = snap.slots[owner.slot].motion if snap.connected else None
+        except Exception:
+            return ""
+        return {"error": "an error", "idle": "it idle"}.get(motion, "")
+
+    # ------------------------------------------------------------------ TIP-02 §3: a dropped assist
+    def _drop_refusal(self, owner, word) -> str:
+        """Why a tip-shaping rollback assist ended with `word` may NOT be cleared (§3.2), in plain
+        words with no raw device word; "" when every precondition holds. Checked when the error
+        arrives and again before the clear."""
+        unit = self.units[owner.unit]
+        try:
+            snap = unit.snapshot()
+        except Exception:
+            return "the unit cannot be read"
+        if not snap.connected:
+            return "the unit is disconnected"
+        try:
+            entry = snap.slots[owner.slot]
+        except (IndexError, TypeError):
+            return "the slot cannot be read"
+        if word != DROP_WORD or (entry.motion == "error" and entry.motion_word not in (None, DROP_WORD)):
+            return "it is not an error openACE clears by itself"
+        if entry.motion != "error":
+            return "the slot no longer reports the error"
+        if entry.present is not True:
+            return "the slot reads empty" if entry.present is False else "the slot's filament flag cannot be read"
+        present = self._drop_head_reading(owner.head)
+        if present is not True and not self._drop_edge_seen(owner):
+            return ("%s reads clear but no clear edge was seen" % owner.head if present is False
+                    else "%s's sensor cannot be read" % owner.head)
+        if not unit.capabilities().recovers_errors:
+            return "this unit cannot clear its own errors"
+        return ""
+
+    def _drop_head_reading(self, head):
+        try:
+            return self.printer.read_presence(head)
+        except Exception:
+            return None
+
+    def _drop_edge_seen(self, owner) -> bool:
+        """A clear edge recorded during this tip shape (§2.5): the strand is free."""
+        status = getattr(self, "unload_status", None) or {}
+        return bool(owner.edge_stop_issued or status.get("inlet_clear_edge_phase") == "tip_shape")
+
+    def _drop_evidence(self, owner, word) -> dict:
+        """What was seen when the unit ended the assist; plain JSON values (published in status)."""
+        position = getattr(self, "_extruder_position", lambda head: None)(owner.head)
+        return {"word": str(word), "at": round(float(self.clock.now()), 3),
+                "extruder_mm": position, "head_sensor": self._drop_head_reading(owner.head),
+                "owner_state": owner.state, "edge_seen": self._drop_edge_seen(owner)}
+
+    def _drop_warning(self, owner, outcome) -> str:
+        """The warning a person reads when a dropped assist was not cleared (§3.2). The ids inside are
+        relabelled where it is shown (`user_text`)."""
+        present = self._drop_head_reading(owner.head)
+        head = ("%s still reads filament. " % owner.head if present is True else
+                "%s reads clear after its clear edge. " % owner.head
+                if present is False and self._drop_edge_seen(owner) else "")
+        return ("%s:%d stopped helping during tip shaping (the unit reported an error). %s %sPress Resume "
+                "to try again." % (owner.unit, owner.slot, outcome, head))
+
+    def _tip_assist_dropped(self, owner, ev) -> bool:
+        """The event callback's half of §3.1: True when this fault is a tip-shaping rollback assist's
+        `assist_error` that the tip-shaping thread will clear (ASSIST_DROPPED; no fault, no abort, no
+        uncertain head, no hold). False sends it down the fault path, with the warning text set."""
+        if not (owner.tip_shaping and owner.direction == "rollback"):
+            return False
+        word = str(ev.data.get("reason", ""))
+        owner.dropped = self._drop_evidence(owner, word)
+        status = getattr(self, "unload_status", None)
+        if isinstance(status, dict):
+            status["tip_assist_dropped"] = dict(owner.dropped)
+        inside = self._tip_live(owner) and (owner.state == ASSIST_STOPPING or (
+            owner.ready_seen and owner.state in (ASSIST_STARTING, ASSIST_ENABLED)))
+        why = (self._drop_refusal(owner, word) if inside else
+               "the unit reported it before the assist had started" if not owner.ready_seen else
+               "the unit reported it outside the tip-shaping pulls")
+        logging.info("openace: %s (%s:%d) stopped helping during tip shaping: the unit reported %s "
+                     "while the owner was %s; evidence %s%s", self._slot_text(owner.unit, owner.slot),
+                     owner.unit, owner.slot, word, owner.state, owner.dropped,
+                     "; not clearing it: %s" % why if why else "; it is cleared after the run")
+        if why:
+            if self._rollback_ended(owner):
+                # Review L3: only an assist the unit ended (its slot reports an error or idle) gets the
+                # warning; anything else keeps today's fault path and its CRITICAL alert, unchanged.
+                owner.warning = self._drop_warning(owner, "openACE did not try to clear it: %s." % why)
+            return False
+        if owner.state != ASSIST_STOPPING:
+            owner.state = ASSIST_DROPPED          # a stop in flight decides in _complete_buffer_stop
+        return True
+
+    def _tip_live(self, owner) -> bool:
+        """Tip shaping is running on this owner's head: its pulls or its disarm (§3.2 item 1)."""
+        running = getattr(self, "_tip_running", None)
+        return bool(running) and running[1] == owner.head
+
+    def _drop_on_failed_stop(self, owner) -> bool:
+        """§3.3: the disarm's stop did not confirm. A tip-shaping rollback owner whose slot reports
+        `assist_error` (preconditions met, no clear tried yet) becomes ASSIST_DROPPED for the caller
+        to clear. Otherwise False; for a rollback owner whose slot ended, the warning is set."""
+        if not (owner.tip_shaping and owner.direction == "rollback"):
+            return False
+        if not (self._tip_live(owner) and owner.stopped_from == ASSIST_ENABLED):
+            return False                   # only the tip shape's own disarm of a running assist
+        try:
+            entry = self.units[owner.unit].snapshot().slots[owner.slot]
+            word = entry.motion_word if entry.motion == "error" else ""
+        except Exception:
+            word = ""
+        if word and owner.dropped is None:
+            owner.dropped = self._drop_evidence(owner, word)
+            status = getattr(self, "unload_status", None)
+            if isinstance(status, dict):
+                status["tip_assist_dropped"] = dict(owner.dropped)
+        if not word:
+            return False
+        why = ("openACE already tried to clear it once" if owner.clear_tried
+               else self._drop_refusal(owner, word))
+        logging.info("openace: %s (%s:%d): the stop of the tip-shaping rollback assist did not confirm; "
+                     "the slot reports %s%s", self._slot_text(owner.unit, owner.slot), owner.unit,
+                     owner.slot, word, "; not clearing it: %s" % why if why else "; it is cleared next")
+        if why:
+            owner.warning = owner.warning or self._drop_warning(
+                owner, why + "." if owner.clear_tried else "openACE did not try to clear it: %s." % why)
+            return False
+        owner.state = ASSIST_DROPPED
+        return True
 
     def _assist_uncertain(self, head, destination):
         """The assisting slot fed an unknown amount: the head is uncertain, and that slot is the source
@@ -208,14 +372,28 @@ class BufferAssistMixin:
             if ev.source != owner.unit or ev.session < owner.session:
                 continue
             if ev.kind == EventKind.CONNECTION_LOST:
+                if owner.dropped is not None and owner.tip_shaping:
+                    # TIP-02 §3.2 item 2: a dropped tip-shaping assist on a unit that went away.
+                    owner.warning = owner.warning or self._drop_warning(
+                        owner, "openACE did not try to clear it: the unit is disconnected.")
+                    self._buffer_fault(owner, owner.warning, preserve_load=True)
+                    continue
                 self._buffer_fault(owner, "assist connection lost; stop unconfirmed", preserve_load=True)
             elif ev.session == owner.session and ev.kind == EventKind.SLOT_REMOVED \
                     and ev.data.get("slot") == owner.slot:
                 if self._spool_spent(owner):
                     continue
                 self._buffer_fault(owner, "assist slot lost filament; stop unconfirmed")
+            elif ev.session == owner.session and ev.kind == EventKind.ASSIST_READY \
+                    and ev.op_id == owner.owner_id + ":start":
+                owner.ready_seen = True
             elif ev.session == owner.session and ev.kind == EventKind.MOTION_FAULT \
                     and ev.op_id == owner.owner_id + ":start":
+                if self._tip_assist_dropped(owner, ev):
+                    continue
+                if owner.warning:
+                    self._buffer_fault(owner, owner.warning)
+                    continue
                 if getattr(owner, "spent", False):
                     # The assist of an emptied slot ending is expected, not a fault. (The unit refuses a
                     # new assist on a slot it reads as empty -- error code 2, live 2026-11-27 -- so there
@@ -225,7 +403,7 @@ class BufferAssistMixin:
                     continue
                 self._buffer_fault(owner, str(ev.data.get("reason", "assist fault")))
 
-    def _start_buffer(self, d, op, direction="feed"):
+    def _start_buffer(self, d, op, direction="feed", tip_shaping=False):
         if direction not in ("feed", "rollback"):
             return "assist direction must be feed or rollback"
         if direction == "feed" and not self._buffer_required(d) and not self._print_assist(d):
@@ -255,7 +433,8 @@ class BufferAssistMixin:
             owner_id=self._op("buffer"), head=d.head, unit=d.unit, slot=d.slot,
             session=snap.session, state=ASSIST_STARTING, reason="", destination=d,
             abort_scope=op, mode="buffer", direction=direction,
-            regulation="device buffer; no length bound or USB-loss guarantee")
+            regulation="device buffer; no length bound or USB-loss guarantee",
+            tip_shaping=bool(tip_shaping and direction == "rollback"))
         owner_operation = self.operation_manager.ensure(owner.owner_id, None, "assist")
         owner_operation.track_slot(d.unit, d.slot)
         parent_operation = self.operation_manager.handle(op)
@@ -274,15 +453,20 @@ class BufferAssistMixin:
             else:
                 w.cancel()
             if result.ok and w.result == "event" and w.event.kind == EventKind.ASSIST_READY \
+                    and not self._aborting(op) and owner.state == ASSIST_DROPPED:
+                # TIP-02 §3: ended by the unit right after it started; the run goes unassisted and
+                # the tip-shaping thread clears it after the run's barrier.
+                return ""
+            if result.ok and w.result == "event" and w.event.kind == EventKind.ASSIST_READY \
                     and not self._aborting(op) and owner.state != ASSIST_UNCERTAIN:
                 owner.state = ASSIST_ENABLED
                 return ""
         except Exception:
             self._buffer_fault(owner, "assist start raised; acceptance unknown")
             raise
-        self._buffer_fault(owner, "assist start was not acknowledged")
+        self._buffer_fault(owner, owner.warning or "assist start was not acknowledged")
         self._stop_buffer(d.head)
-        return "assist start was not acknowledged; load refused"
+        return owner.warning or "assist start was not acknowledged; load refused"
 
     def _complete_buffer_stop(self, owner, stopped, reason):
         # Confirmation belongs to this exact owner, not whoever now occupies
@@ -294,7 +478,9 @@ class BufferAssistMixin:
             self.operation_manager.resolve(owner.owner_id)
             return True
         if current:
-            self._buffer_fault(owner, reason)
+            if self._drop_on_failed_stop(owner):
+                return False                   # TIP-02 §3.3: the caller clears it
+            self._buffer_fault(owner, owner.warning or reason)
         else:
             # The old unit's unconfirmed stop remains real, without changing a
             # replacement head's load or assist record.
@@ -305,12 +491,13 @@ class BufferAssistMixin:
         owner = self.buffer_owners.get(head)
         if owner is None:
             return True
-        if owner.state == ASSIST_STOPPING:
-            return False
+        if owner.state == ASSIST_STOPPING or owner.clearing:
+            return False                   # another yielding path owns this owner's result
+        owner.stopped_from = owner.state
         owner.state = ASSIST_STOPPING
         unit = self.units[owner.unit]
         edge = getattr(self, "_edge_stops", {}).pop(owner.owner_id, None)
-        reason = ("the unit did not confirm the feed assist stopped; %s" % retry_words(self))
+        reason = ("the unit did not confirm %s stopped; %s" % (assist_words(owner), retry_words(self)))
         try:
             if edge is not None:
                 # Confirm the existing inlet-edge ticket through the executor,
@@ -321,7 +508,8 @@ class BufferAssistMixin:
                 # Never retry queued start motion after abort, including a
                 # start not written yet. Cancel its independent owner's parent.
                 unit.cancel_pending(owner.owner_id)
-                stopped = self._confirmed_stop(unit, owner.slot, self._op("buffer-off"),
+                owner.stop_token = self._op("buffer-off")
+                stopped = self._confirmed_stop(unit, owner.slot, owner.stop_token,
                                                assist=not owner.edge_stop_issued)
         except Exception as exc:
             classify = getattr(getattr(self, "printer", None), "is_safety_exception", lambda error: False)
@@ -368,6 +556,10 @@ class BufferAssistMixin:
             if self.buffer_owners.get(head) is not owner:
                 continue
             if owner_ids is not None and owner.owner_id not in owner_ids:
+                continue
+            if not uncertain and owner.state == ASSIST_DROPPED:
+                # TIP-02 review M2: the tip-shaping thread is clearing it (or recovery will); a stop
+                # sent into the slot's error never confirms, and must not settle the owner it settles.
                 continue
             if not uncertain and owner.state == ASSIST_STOPPING:
                 # Another yielding stop owns this exact owner's result. A lifecycle poll is not

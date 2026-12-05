@@ -53,6 +53,15 @@ class UnitSim:
         self._slot_to_head = {}  # type: Dict[int, str]
         self._burst_counter_samples = {}  # type: Dict[int, list]
         self._burst_windows = {}
+        # TIP-02 test controls for an ACE 2 latched slot error. A latched slot ignores stops and
+        # assist-offs (no confirmation ever arrives) until `recover_error` clears it.
+        self._latched = {}  # type: Dict[int, str]   # slot -> the unit's word for the error
+        self.latch_on_stop = set()       # slots whose next assist-off/stop latches assist_error instead
+        self.ignore_stops = set()        # slots whose stops are accepted but never confirmed
+        self.fail_assist_start = set()   # slots whose next assist start faults (assist_error) at once
+        self.clear_refusals = []         # reasons `recover_error` refuses with, one per call, first
+        self.clear_failures = 0          # how many accepted clears end in MOTION_FAULT
+        self.owed_stops = set()          # slots `stop_obligations` reports as still owed
 
     # --- test controls ---
     def insert(self, slot: int, identity: FilamentIdentity) -> None:
@@ -65,6 +74,34 @@ class UnitSim:
 
     def set_fault(self, slot: int, msg: str) -> None:
         self._faults[slot] = msg
+
+    def latch_assist_error(self, slot: int, word: str = "assist_error") -> None:
+        """The unit ends a running assist by itself and latches `word` (ACE 2, TIP-02 §1.4)."""
+        op_id = self._assist_op.pop(slot, None)
+        self.latch_error(slot, word)
+        if op_id is not None:
+            self._emit(EventKind.MOTION_FAULT, op_id, {"slot": slot, "reason": word, "stop_confirmed": False})
+
+    def fault_assist(self, slot: int, reason: str) -> None:
+        """A fault on the running assist that leaves the slot assisting (no latched error)."""
+        op_id = self._assist_op.get(slot)
+        if op_id is not None:
+            self._emit(EventKind.MOTION_FAULT, op_id, {"slot": slot, "reason": reason, "stop_confirmed": False})
+
+    def latch_error(self, slot: int, word: str) -> None:
+        """A slot latched in an error, with no event (as found after a Klipper restart)."""
+        self._motion[slot] = "error"
+        self._latched[slot] = word
+
+    def _ignored_stop(self, slot: int, op_id: str) -> bool:
+        if slot in self.latch_on_stop:
+            self.latch_on_stop.discard(slot)
+            self._assist_op.pop(slot, None)
+            self.latch_error(slot, "assist_error")
+        if slot in self._latched or slot in self.ignore_stops:
+            self._remember_stop(slot, op_id, STOP_WRITTEN, STOP_CONFIRMATION_UNKNOWN)
+            return True
+        return False
 
     def disconnect(self) -> None:
         self._connected = False
@@ -100,7 +137,8 @@ class UnitSim:
         slots = [SlotSnapshot(i, self._present[i] is not None, self._present[i] is not None,
                                self._motion[i], self._present[i],
                                position=(self._position[i] if self._caps.park.reports_parked
-                                         else POSITION_UNKNOWN))
+                                         else POSITION_UNKNOWN),
+                               motion_word=self._latched.get(i))
                  for i in range(self._caps.slots)]
         return UnitSnapshot(self.unit_id, self._session, self._seq, self._connected, slots, None,
                             DeviceIdentity(self._device_key, model="simulator"))
@@ -124,6 +162,8 @@ class UnitSim:
         if not self._connected:
             self._remember_stop(slot, op_id, STOP_NOT_ADMITTED, STOP_DISCONNECTED)
             return OpResult(False, op_id, "disconnected")
+        if self._ignored_stop(slot, op_id):
+            return OpResult(True, op_id)
         moving = self._active_op.get(slot)
         assisting = self._assist_op.get(slot)
         origin = moving or assisting or op_id
@@ -145,8 +185,17 @@ class UnitSim:
             return OpResult(False, op_id, "disconnected")
         if on and purpose not in (AssistUse.UNLOADED_PROBE, AssistUse.REGULATED_PULL):
             return OpResult(False, op_id, "assist purpose must be unloaded_probe or regulated_pull")
+        if not on and self._ignored_stop(slot, op_id):
+            return OpResult(True, op_id)
+        if on and slot in self.fail_assist_start:
+            self.fail_assist_start.discard(slot)
+            self.latch_error(slot, "assist_error")
+            self._emit(EventKind.MOTION_FAULT, op_id, {"slot": slot, "reason": "assist_error",
+                                                       "stop_confirmed": False})
+            return OpResult(True, op_id)
         self._motion[slot] = "assisting" if on else "idle"
         if on:
+            self._latched.pop(slot, None)
             self._assist_op[slot] = op_id
             self._emit(EventKind.ASSIST_READY, op_id, {"slot": slot})
         else:
@@ -176,7 +225,7 @@ class UnitSim:
 
     def stop_obligations(self) -> List[int]:
         # Stops complete synchronously in this deterministic simulator.
-        return []
+        return sorted(self.owed_stops)
 
     def begin_emergency_stops(self, slots: List[int]) -> Dict[int, str]:
         self._emergency_generation += 1
@@ -189,9 +238,18 @@ class UnitSim:
         return submitted
 
     def recover_error(self, slot: int, op_id: str) -> OpResult:
+        self.calls.append(("recover_error", slot, op_id))
         if not self._caps.recovers_errors:
             return OpResult(False, op_id, UNSUPPORTED)
+        if self.clear_refusals:
+            return OpResult(False, op_id, self.clear_refusals.pop(0))
+        if self.clear_failures > 0:
+            self.clear_failures -= 1
+            self._emit(EventKind.MOTION_FAULT, op_id, {"slot": slot, "reason": "clear did not finish",
+                                                       "stop_confirmed": False})
+            return OpResult(True, op_id)
         self._faults.pop(slot, None)
+        self._latched.pop(slot, None)
         self._motion[slot] = "idle"
         self._emit(EventKind.MOTION_DONE, op_id,
                    {"slot": slot, "observation": self._observation(slot, op_id, None,

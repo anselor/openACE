@@ -294,6 +294,9 @@ class SlotSnapshot:
     filament_word: Optional[str] = None
     position: str = POSITION_UNKNOWN
     tag: Optional[SpoolTag] = None
+    # The unit's own word for the slot's motion state ("assist_error", "motor_error", ...), when it
+    # reports one. Evidence, and how a latched error is told apart (TIP-02 §3.2); None when unknown.
+    motion_word: Optional[str] = None
 
     @property
     def moving(self) -> bool:

@@ -10,6 +10,9 @@ ASSIST_STARTING = "starting"
 ASSIST_ENABLED = "enabled"
 ASSIST_STOPPING = "stopping"
 ASSIST_UNCERTAIN = "uncertain"
+# TIP-02 §3: the ACE 2 ended a tip-shaping rollback assist with `assist_error`; the tip-shaping
+# thread clears it after the run's barrier. Not a fault, not listed as an alert.
+ASSIST_DROPPED = "dropped"
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,19 @@ class AssistOwner(MutableMapping):
     borrowed_by: Optional[str] = None
     # The slot ran out while feeding a loaded head: the print continues to the head sensor.
     spent: bool = False
+    # TIP-02 §3: armed by tip shaping (a rollback assist); its ASSIST_READY seen; the evidence of an
+    # `assist_error` ending (plain JSON values); whether its one clear was tried; and, when it could
+    # not be cleared, the warning a person reads (ids inside; the binding relabels them).
+    tip_shaping: bool = False
+    ready_seen: bool = False
+    dropped: Optional[dict] = None
+    clear_tried: bool = False
+    warning: str = ""
+    # The token of the last assist-off `_stop_buffer` sent, and the state it stopped from (§3.3).
+    stop_token: str = ""
+    stopped_from: str = ""
+    # The tip-shaping thread's clear is in flight: no other path stops or settles this owner (M2).
+    clearing: bool = False
 
     _LEGACY = {
         "id": "owner_id", "edge_stop": "edge_stop_issued", "parent": "abort_scope",

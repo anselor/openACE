@@ -243,6 +243,7 @@ class UnitRuntime:
         self.reply_stats = ReplyStats()
         self.record = record or IdentityRecord()
         self.observed_record = None        # what the refused connection evidenced, kept for ACCEPT
+        self.slot_text = None              # (unit id, slot) -> "ACE A slot 2", for the driver's log lines
         self.replaced_reason = ""          # set when a replacement is detected; cleared by ACCEPT
         self.status = "not started"
         self.error = ""
@@ -342,7 +343,10 @@ class UnitRuntime:
         self.driver = DRIVERS[self.unit.generation](self.unit.id, self.session, self.driver_config,
                                                     usb_serial=candidate.serial_number,
                                                     location_bound=self.unit.binding.startswith("usb_path:"),
-                                                    now=clock.now)
+                                                    now=clock.now, slot_text=(
+                                                        None if self.slot_text is None else
+                                                        lambda slot, uid=self.unit.id, words=self.slot_text:
+                                                        words(uid, slot)))
         self.session._on_connection = self.driver.on_connection
         epoch, session, driver = self.epoch, self.session, self.driver
 
@@ -581,7 +585,7 @@ class UnitRuntime:
 
 def build_coordinator(host, printer_adapter, units, clock, bridge):
     """Assemble the phase-1 coordinator around real drivers and a real printer adapter."""
-    from openace.model.labels import slot_label
+    from openace.model.labels import slot_label, slot_words
     def _flush_multiplier(host, head):
         """Orca's per-extruder flush multiplier for the head that purges (1.0 when unknown)."""
         values = getattr(host, "_flush_multipliers", None) or []
@@ -626,6 +630,7 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
     }, sort_keys=True, default=str)
     config = CoordinatorConfig(read_slot_distances=read_distances, save_slot_distances=save_distances,
                                source_label=lambda d: slot_label(host.store.unit_letters, d.unit, d.slot),
+                               slot_text=lambda unit_id, slot: slot_words(host.store.unit_letters, unit_id, slot),
                                hub_margin_mm=host.config.hub_margin_mm,
                                hub_backoff_step_mm=host.config.hub_backoff_step_mm,
                                shared_stall_band_mm=host.config.shared_stall_band_mm,

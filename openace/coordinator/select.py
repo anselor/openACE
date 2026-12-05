@@ -87,6 +87,7 @@ class CoordinatorConfig:
     hub_margin_mm: int = D.HUB_MARGIN_MM
     shared_stall_band_mm: int = D.SHARED_STALL_BAND_MM   # RB-26: two slots' stalls this close: the shared tube
     source_label: Optional[Callable] = None     # destination -> "A2", for the learned-distance log lines
+    slot_text: Optional[Callable] = None        # (unit id, 0-based slot) -> "ACE A slot 2", for log lines
     hub_backoff_step_mm: int = D.HUB_BACKOFF_STEP_MM
     withdraw_step_mm: int = D.WITHDRAW_STEP_MM
     rest_withdraw_fraction: float = D.REST_WITHDRAW_FRACTION
@@ -107,6 +108,9 @@ class CoordinatorConfig:
     tip_identify_step_mm: int = 5
     action_timeout_s: float = 120.0
     stop_confirm_s: float = 3.0
+    # TIP-02 §3.3: a clear refused because the disarm's stop is not acknowledged yet is tried once more
+    # after this long (the unit's request timeout).
+    assist_clear_retry_s: float = 3.0
     assist_max_s: float = 180.0
     assist_fault: Optional[Callable[..., None]] = None   # (reason, faulting unit or None)
     # Told when a slot feeding a loaded head runs out (head, destination): information, not a fault.
@@ -256,7 +260,8 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFl
                            self.config.stop_confirm_s, self.config.ready_band_c),
             self._observation, self._mark_stop_pending,
             lambda predicate, timeout, token, purpose: self._arm(
-                predicate, timeout, token, purpose=purpose))
+                predicate, timeout, token, purpose=purpose),
+            slot_text=self._slot_text)
         # NOT `scheduler.deliver` directly: motion evidence has to be recorded before the waiter
         # machinery gets a chance to drop the event (see `on_printer_event`).
         printer.subscribe(self.on_printer_event)
@@ -2813,6 +2818,16 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFl
             lambda: self._unit_stop_refusal(d.unit),
             lambda session, part: self._measured_travel(d.unit, session, part))
         return capture_feed(self.motion_executor, operation, unit, d, sub, plan, ports)
+
+    def _slot_text(self, unit_id: str, slot: int) -> str:
+        """What a person calls a slot in a log line ("ACE A slot 2"); the id form when unlabelled."""
+        label = getattr(self.config, "slot_text", None)
+        if label is not None:
+            try:
+                return str(label(unit_id, slot))
+            except Exception:
+                pass
+        return "%s slot %d" % (unit_id, int(slot) + 1)
 
     def _arm(self, predicate: Callable[[Event], bool], timeout_s: float, op: str,
              operation_id: Optional[str] = None,

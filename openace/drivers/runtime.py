@@ -132,8 +132,11 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
 
     def __init__(self, unit_id: str, session, config: Optional[AceConfig] = None,
                  now: Callable[[], float] = time.monotonic,
-                 usb_serial: Optional[str] = None, location_bound: bool = False) -> None:
+                 usb_serial: Optional[str] = None, location_bound: bool = False,
+                 slot_text: Optional[Callable[[int], str]] = None) -> None:
         self.unit_id = unit_id
+        # 0-based slot -> "ACE A slot 2", for the stop log lines (TIP-02 §6 step 1).
+        self.slot_text = slot_text
         self.session = session
         self.config = config or AceConfig()
         self._now = now
@@ -381,7 +384,8 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
             entry = self._status.slot(index)
             slots.append(SlotSnapshot(index, entry.present, False, entry.motion,
                                       None, entry.firmware_identified,
-                                      entry.filament_state, entry.filament_word, tag=entry.tag))
+                                      entry.filament_state, entry.filament_word, tag=entry.tag,
+                                      motion_word=entry.motion_word))
         return UnitSnapshot(self.unit_id, self.session.session, self._seq,
                             self._connected and self.session.connected, tuple(slots), self._fault,
                             self._device_identity())

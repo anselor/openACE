@@ -4,6 +4,9 @@ The coordinator wrappers remain temporarily while workflows migrate, but submiss
 abort/guard settling and heater waits already have one implementation here.  Stop confirmation is
 deliberately excluded until the step-3 hardware gate approves moving that path intact.
 """
+import logging
+import os
+import sys
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Callable, Mapping, Optional, Tuple
@@ -15,6 +18,30 @@ from .scheduler import Scheduler, WaitPurpose, Waiter
 
 def _frozen(values=None):
     return MappingProxyType(dict(values or {}))
+
+
+# Frames that only forward a stop: the caller named in the log is the first frame outside these.
+_FORWARDERS = {"motion_executor.py"}
+_FORWARDING_FUNCTIONS = {"_confirmed_stop"}
+
+
+def stop_caller(depth: int = 3) -> str:
+    """Who asked for this stop (TIP-02 §6 step 1): the first `depth` calling functions outside the
+    executor, innermost first, for a hardware trace. Logging only."""
+    names = []
+    frame = sys._getframe(1)
+    while frame is not None and len(names) < depth:
+        code = frame.f_code
+        if (os.path.basename(code.co_filename) not in _FORWARDERS
+                and code.co_name not in _FORWARDING_FUNCTIONS):
+            names.append("%s:%d" % (code.co_name, frame.f_lineno))
+        frame = frame.f_back
+    return " <- ".join(names) or "unknown"
+
+
+def default_slot_text(unit_id: str, slot: int) -> str:
+    """A slot as a log line names it when no label provider is configured: 1-based."""
+    return "%s slot %d" % (unit_id, int(slot) + 1)
 
 
 @dataclass(frozen=True)
@@ -102,7 +129,8 @@ class MotionExecutor:
                  operations, timeouts: MotionTimeouts,
                  observation_reader: Callable[[str, int, str], Optional[Observation]],
                  mark_stop_pending: Optional[Callable[[str, str, int], None]] = None,
-                 stop_arm: Optional[Callable[..., Waiter]] = None) -> None:
+                 stop_arm: Optional[Callable[..., Waiter]] = None,
+                 slot_text: Optional[Callable[[str, int], str]] = None) -> None:
         self.scheduler = scheduler
         self.pump = pump
         self.printer = printer
@@ -111,6 +139,8 @@ class MotionExecutor:
         self.observation_reader = observation_reader
         self.mark_stop_pending = mark_stop_pending
         self.stop_arm = stop_arm
+        # (unit id, 0-based slot) -> what a person calls it ("ACE A slot 2"), for the stop log lines.
+        self.slot_text = slot_text or default_slot_text
         # Accepted stop tickets not yet finished or cancelled: token -> (unit_id, slot, session).
         # Only what `owned_stop_slots` needs to tell an operation's own in-flight stop from any
         # other driver obligation (R2). Plain values; never published.
@@ -344,6 +374,7 @@ class MotionExecutor:
     def begin_stop(self, unit, slot: int, token: str, assist: bool = False,
                    timeout_s: Optional[float] = None) -> StopTicket:
         """Arm before issuing a stop; safe for callbacks because it never waits."""
+        self._log_stop(unit, slot, token, assist)
         snap = unit.snapshot()
         timeout = self.timeouts.stop_s if timeout_s is None else timeout_s
         waiter = self.arm_stop(unit, token, snap, timeout)
@@ -362,6 +393,19 @@ class MotionExecutor:
             self._open_stops[token] = (unit.unit_id, slot, snap.session)
         return StopTicket(unit, slot, token, snap.session, waiter, accepted, reason, assist,
                           failure_kind)
+
+    def _log_stop(self, unit, slot: int, token: str, assist: bool) -> None:
+        """TIP-02 §6 step 1: one INFO line per host stop, naming who asked for it. Never raises."""
+        try:
+            try:
+                label = self.slot_text(unit.unit_id, slot)
+            except Exception:
+                label = default_slot_text(unit.unit_id, slot)
+            logging.info("openace: host %s %s on %s (%s:%d), from %s",
+                         "assist-off" if assist else "stop", token, label, unit.unit_id, slot,
+                         stop_caller())
+        except Exception:
+            logging.exception("openace: logging a stop failed")
 
     def owned_stop_slots(self, unit, operation_id: str) -> frozenset:
         """Slots of `unit` whose driver obligation is explained by a stop `operation_id` itself has in

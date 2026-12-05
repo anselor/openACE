@@ -551,8 +551,15 @@ class KlipperPrinterBase:
         if present == self._sensors.get(head):
             return
         self._sensors[head] = present
+        source = self._sensor_mode.get(head, "none")
+        try:
+            # TIP-02 §6 step 1: every head-sensor change, for a hardware trace. Logging only.
+            logging.info("openace: head sensor on %s (%s) now reads %s, source %s", self._head_label(head),
+                         head, {True: "filament", False: "clear"}.get(present, "unknown"), source)
+        except Exception:
+            logging.exception("openace: logging a head sensor change failed")
         self._emit(EventKind.SENSOR_CHANGED, None, {"head": head, "present": present,
-                                                    "source": self._sensor_mode.get(head, "none")})
+                                                    "source": source})
         try:
             self._sensor_edge_feedback(head, present)
         except Exception:
@@ -1672,6 +1679,21 @@ class KlipperPrinterBase:
         helper = getattr(sensor, "runout_helper", sensor)
         present = getattr(helper, "filament_present", None)
         return None if present is None else bool(present)
+
+    def extruder_position(self, head):
+        """The live extruder position (mm) from Klipper's motion report while `head` is the active
+        extruder; None otherwise. For log lines only (TIP-02 §6 step 1)."""
+        try:
+            if self._read_active_head() != head:
+                return None
+            report = self.printer.lookup_object("motion_report", None)
+            if report is None:
+                return None
+            position = report.get_status(self.reactor.monotonic()).get("live_position")
+            value = float(position[3])
+            return value if value == value else None
+        except Exception:
+            return None
 
     def _read_active_head(self):
         toolhead = self.printer.lookup_object("toolhead", None)

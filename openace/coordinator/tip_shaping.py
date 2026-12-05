@@ -118,6 +118,8 @@ class TipShapingMixin:
         self.tip_last = {"head": head, "head_label": head_label, "profile": profile.name,
                          "net_mm": tip["net_mm"], "target_c": temp, "result": "running", "reason": ""}
         self._tip_running = (op, head, profile.name)
+        self._tip_e_start = None
+        self._tip_failure = None
         armed = saved = False
         failure = ""
         try:
@@ -131,6 +133,7 @@ class TipShapingMixin:
                                             "tip shaping could not start: %s" % why)
                 else:
                     saved = True
+                    self._tip_e_start = self._extruder_position(head)   # for the log lines only
             for n, segment in enumerate(tr.segments(profile) if not failure else ()):
                 if self._aborting(op) or self._closed(op):
                     failure = self._tip_stop(op)
@@ -150,7 +153,11 @@ class TipShapingMixin:
         finally:
             shutdown = self._printer_shut_down()
             if armed and not shutdown:
-                why = self.rollback_assist_off()
+                self._tip_failure = failure       # TIP-02 review M1: no clear after a failing tip shape
+                try:
+                    why = self.rollback_assist_off()
+                finally:
+                    self._tip_failure = None
                 if why and not failure:
                     failure = UnloadFailure({C.STOP_UNCONFIRMED}, why)
             if saved and not shutdown:

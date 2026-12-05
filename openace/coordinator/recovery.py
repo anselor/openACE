@@ -10,6 +10,7 @@ from ..model.loaded import Evidence, FilamentIdentity, HeadLoad
 from ..model.topology import Destination
 from .operations import Abort, HoldForOperator, OperationManager
 from .reservations import unit_keys
+from .assist_state import ASSIST_DROPPED
 from .scheduler import WaitPurpose
 from .typed_failure import DEVICE_ERROR_CAUSES, slot_reading
 
@@ -393,7 +394,8 @@ class RecoveryMixin:
         for h, owner in list(self.buffer_owners.items()):
             # A unit whose error could not be cleared keeps its uncertain owner until the power cycle: a
             # stop sent into that error can never confirm (Codex, 2026-09-27).
-            if owner.state == "uncertain" and owner.unit not in uncleared:
+            # TIP-02 §3.3 (T12): an ASSIST_DROPPED owner too; step 0 has just cleared its slot.
+            if owner.state in ("uncertain", ASSIST_DROPPED) and owner.unit not in uncleared:
                 self._stop_buffer(h)
         for uid in self.units:
             if self._buffer_mode(self.units[uid]) and self.units[uid].snapshot().connected \

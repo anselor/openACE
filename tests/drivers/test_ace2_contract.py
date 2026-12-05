@@ -374,3 +374,14 @@ def test_a_retry_stop_inherits_the_motion_the_first_stop_was_ending(rig):
     r.driver._moves.pop(0, None)                  # what the superseded move's late ACK does
     assert r.driver.stop(0, "retry-stop").ok
     assert r.driver._stops[0].origin == "the-feed"
+
+
+def test_the_snapshot_names_a_latched_error_by_the_units_own_word(rig):
+    """TIP-02 §3.2 precondition 2: the core tells `assist_error` from `motor_error` by the slot's
+    status, not only by the fault event (an error landing during a stop raises no fault event)."""
+    r = rig()
+    r.device.insert(0)
+    assert r.open().ok
+    r.device.latch_error(0, "assist_error")
+    assert r.run(lambda: r.driver.snapshot().slots[0].motion == "error")
+    assert r.driver.snapshot().slots[0].motion_word == "assist_error"

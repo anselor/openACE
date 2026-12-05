@@ -266,3 +266,34 @@ def test_an_unacknowledged_immediate_stop_with_motion_faults_at_the_deadline(rig
     r.driver.poll()
     faults = [e for e in r.kinds(EventKind.MOTION_FAULT) if e.op_id == 's']
     assert faults and faults[-1].data['stop_confirmed'] is False
+
+
+def test_every_driver_stop_logs_its_op_slot_label_assist_and_caller(rig, caplog):
+    """TIP-02 §6 step 1: the driver's own stop entry point names the slot as a person does, whether
+    the stop ends an assist, and the calling function."""
+    import logging
+    r = rig(config=Ace2Config(assist_mode=ASSIST_BUFFER))
+    r.device.insert(1)
+    assert r.open().ok
+    r.driver.slot_text = lambda slot: "ACE A slot %d" % (slot + 1)     # what the host passes at construction
+    assert r.driver.assist(1, True, 'trial:start', direction='rollback', purpose="regulated_pull").ok
+    assert r.run(lambda: r.kinds(EventKind.ASSIST_READY), poll_every=.01)
+    caplog.set_level(logging.INFO)
+    assert r.driver.stop(1, 'trial:stop').ok
+    lines = [rec.getMessage() for rec in caplog.records
+             if rec.levelno == logging.INFO and 'trial:stop' in rec.getMessage() and 'driver stop' in rec.getMessage()]
+    assert lines, caplog.text
+    assert 'ACE A slot 2' in lines[0] and 'slot index 1' in lines[0]
+    assert 'ends the assist trial:start' in lines[0]
+    assert 'test_every_driver_stop_logs_its_op_slot_label_assist_and_caller' in lines[0]
+
+
+def test_a_driver_stop_with_no_assist_running_says_so(rig, caplog):
+    import logging
+    r = rig()
+    assert r.open().ok
+    caplog.set_level(logging.INFO)
+    r.driver.stop(0, 's-plain')
+    line = [rec.getMessage() for rec in caplog.records if 's-plain' in rec.getMessage()
+            and 'driver stop' in rec.getMessage()][0]
+    assert 'no assist running' in line and 'slot 1' in line

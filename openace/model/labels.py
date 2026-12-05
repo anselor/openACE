@@ -84,6 +84,13 @@ def slot_label(letters: Optional[Mapping[str, str]], unit_id: str, slot: int) ->
     return "%s slot %d" % (unit_id, int(slot) + 1)
 
 
+def slot_words(letters: Optional[Mapping[str, str]], unit_id: str, slot: int) -> str:
+    """A slot as log lines name it: "ACE A slot 2" (1-based). A unit with no letter keeps its id:
+    "ace1 slot 1"."""
+    letter = (letters or {}).get(unit_id)
+    return "%s slot %d" % ("ACE %s" % letter if letter else unit_id, int(slot) + 1)
+
+
 def source_label(letters: Optional[Mapping[str, str]], source: Optional[str]) -> Optional[str]:
     """The slot label of a source key (`ace0:1` -> "A2"); None for a hand-fed head (`external:h0`),
     for no source, and for a unit that has no letter."""

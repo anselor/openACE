@@ -529,3 +529,34 @@ def test_stopping_the_adapter_unregisters_its_poll_timer(rig):
     assert unregistered == [timer], "the timer was parked, not unregistered"
     assert parked == []
     assert adapter._poll_timer is None               # so a restart registers one, not a second
+
+
+def test_every_head_sensor_change_is_logged_with_the_head_reading_and_source(rig, caplog):
+    """TIP-02 §6 step 1: one INFO line per head-sensor change, the head as a person names it."""
+    import logging
+    caplog.set_level(logging.INFO)
+    sensor = rig["printer"].lookup_object("filament_switch_sensor filament1")
+    sensor.set(True)
+    sensor.set(True)                                  # no change: no line
+    sensor.set(False)
+    lines = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.INFO and "head sensor" in r.getMessage()]
+    assert len(lines) == 2, lines
+    assert "Head 2 (h1)" in lines[0] and "filament" in lines[0] and "source event" in lines[0]
+    assert "Head 2 (h1)" in lines[1] and "clear" in lines[1]
+
+
+def test_the_extruder_position_comes_from_motion_report_for_the_active_head_only(rig):
+    """TIP-02 §6 step 1: the inlet-edge stop log reads the live extruder position; None when the head
+    is not the active one or Klipper has no motion report."""
+    adapter = rig["adapter"]
+    assert adapter.extruder_position("h0") is None           # no motion_report object
+
+    class Report:
+        def get_status(self, eventtime):
+            return {"live_position": [1.0, 2.0, 3.0, -41.5]}
+    rig["printer"].add_object("motion_report", Report())
+    active = adapter.snapshot().active_head
+    other = "h1" if active == "h0" else "h0"
+    assert adapter.extruder_position(active) == -41.5
+    assert adapter.extruder_position(other) is None

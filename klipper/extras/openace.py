@@ -81,7 +81,7 @@ from openace.model.loaded import Evidence, FilamentIdentity, HeadLoad           
 from openace.model import drying                                                    # noqa: E402
 from openace.model import drying_plan                                               # noqa: E402
 from openace.drivers.profiles import HumidityReading                                # noqa: E402
-from openace.model.labels import assign_unit_letters                               # noqa: E402
+from openace.model.labels import assign_unit_letters, slot_words                             # noqa: E402
 from openace.model.maps import JobMap, resolve                                               # noqa: E402
 from openace.model.topology import DEFAULT_UNIT_SLOTS, Destination                                       # noqa: E402
 from openace.coordinator.tip_shaping import default_tip_book                       # noqa: E402
@@ -964,6 +964,7 @@ class OpenACE:
                                                record=self.runtime.IdentityRecord.from_document(
                                                    self.store.unit_identity(unit_id)))
             runtime.candidate_cache = self._candidate_cache()
+            runtime.slot_text = self._slot_words
             self.units[unit_id] = runtime
             try:
                 candidate = runtime.bind(claimed=claimed)
@@ -1381,6 +1382,7 @@ class OpenACE:
             if old is not None and old.unit.generation == unit.generation:
                 runtime.ids = old.ids
             runtime.candidate_cache = self._candidate_cache()
+            runtime.slot_text = self._slot_words
             self.units[uid] = runtime
             claimed = {rt.candidate.device: other for other, rt in self.units.items()
                        if other != uid and rt.candidate is not None}
@@ -4694,6 +4696,10 @@ class OpenACE:
             self.gcode.respond_info(self._say(text))
         except Exception:
             logging.exception("openace: a console line could not be shown")
+
+    def _slot_words(self, unit_id, slot):
+        """"ACE A slot 2" for a log line (TIP-02 §6 step 1); the id form for an unlettered unit."""
+        return slot_words(getattr(self.store, "unit_letters", None), unit_id, slot)
 
     def _say(self, text):
         """Console text a person reads: slot labels and head NUMBERS, not internal ids (owner,

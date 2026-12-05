@@ -5,6 +5,8 @@ separated by a quiet interval. ACE2 additionally needs a second stop after the r
 completion plus its hardware-observed setup guard. Unknown delivery timing cannot confirm a stop.
 """
 import logging
+import os
+import sys
 from dataclasses import dataclass
 from typing import Optional
 
@@ -144,11 +146,44 @@ class DelayedDuplicateStops:
                 detail["waiting_for"] = "setup guard deadline"
 
 
+def _driver_caller(depth=3):
+    """The first `depth` calling functions outside this file, innermost first (TIP-02 §6 step 1)."""
+    names = []
+    frame = sys._getframe(1)
+    here = os.path.basename(__file__)
+    while frame is not None and len(names) < depth:
+        if os.path.basename(frame.f_code.co_filename) != here:
+            names.append("%s:%d" % (frame.f_code.co_name, frame.f_lineno))
+        frame = frame.f_back
+    return " <- ".join(names) or "unknown"
+
+
 class StopEngine:
     """Every stop transition, for both generations; the per-generation part is `stop_strategy`.
 
     The runtime supplies two hooks (`_stop_runtime_prepare`, `_new_stop_record`) and the shared
     `_complete_motion`/`_emit`; ordinary moves and telemetry stay in the runtime."""
+
+    # 0-based slot -> what a person calls it ("ACE A slot 2"), set by the host for the log lines.
+    slot_text = None
+
+    def _log_driver_stop(self, slot, op_id):
+        """One INFO line per stop this driver is asked to send. Logging only; never raises."""
+        try:
+            label = None
+            if self.slot_text is not None:
+                try:
+                    label = self.slot_text(slot)
+                except Exception:
+                    label = None
+            move = getattr(self, "_moves", {}).get(slot)
+            assisting = move is not None and getattr(move, "kind", None) == "assisting"
+            logging.info("openace: %s: driver stop %s on %s (slot index %d), %s, from %s", self.unit_id,
+                         op_id, label or "%s slot %d" % (self.unit_id, slot + 1), slot,
+                         ("ends the assist %s" % move.op_id) if assisting else "no assist running",
+                         _driver_caller())
+        except Exception:
+            logging.exception("openace: logging a driver stop failed")
 
     def _init_stop_engine(self):
         self.activity_callback = lambda: None
@@ -194,6 +229,7 @@ class StopEngine:
         completion barrier (R4) -- never from the ack, and never from a sample that was already in
         flight when the stop was sent. A stop uses the transport's reserved admission slot, so a
         saturated queue can never be the reason it was not sent (R7)."""
+        self._log_driver_stop(slot, op_id)
         if not self._usable(slot):
             return OpResult(False, op_id, self._unusable_reason(slot))
         live_origin = self._stop_runtime_prepare(slot)

@@ -87,3 +87,10 @@ def test_label_forms_become_the_internal_parameters():
     assert "SLOT=A2" in problem and "ACE A" in problem and "UNIT=ace1" in problem
     probe = {"PROBE_SLOT": "B1"}
     assert apply_label_params(probe, L) is None and probe == {"PROBE_UNIT": "ace1", "PROBE_SLOT": "0"}
+
+
+def test_slot_words_name_a_slot_as_log_lines_and_alerts_do():
+    """TIP-02 §6 step 1: "ACE A slot 2"; an unlettered unit keeps its id, still 1-based."""
+    from openace.model.labels import slot_words
+    assert slot_words({"ace0": "A"}, "ace0", 1) == "ACE A slot 2"
+    assert slot_words({}, "ace1", 0) == "ace1 slot 1"

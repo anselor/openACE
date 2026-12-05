@@ -1,5 +1,6 @@
 """Qualified automatic reverse recipe. Commanded distances never establish slot arrival."""
 import math
+import logging
 from .wording import retry_words
 from .edge_feed import MotionProgress, UNREADABLE_SETTLE_S
 from ..interfaces.types import EventKind, FailureClass
@@ -7,6 +8,8 @@ from .typed_failure import (OutcomeClass, TypedFailure, telemetry_values, slot_r
                             SLOT_UNREADABLE_CAUSES, TELEMETRY_CAUSES)
 from ..model.lane_data import identity_key
 from .unit_caps import holds_filament_when_idle, measures_travel
+from .assist_state import ASSIST_DROPPED, ASSIST_UNCERTAIN
+from .assist import DROP_WORD
 
 
 # Stage 2's unload types are the shared typed outcomes (typed_failure.py), used on the load side too.
@@ -474,6 +477,7 @@ class AutoUnloadMixin:
                     unit, old.slot, stop_op, timeout_s=(
                         self.config.stop_confirm_s + self.config.action_timeout_s))
                 self._edge_stops[owner.owner_id] = ticket
+                self._log_edge_stop(old, stop_op, ticket)
                 if not ticket.accepted:
                     edge_stop["error"] = ("inlet-edge rollback stop raised"
                                           if ticket.failure_kind == "raised"
@@ -723,6 +727,33 @@ class AutoUnloadMixin:
                                            "fresh inlet clear plus qualified commanded recipe; slot arrival not established")
         return ""
 
+    def _extruder_position(self, head):
+        """The extruder's live position (mm), when the printer target reports one; else None. For
+        log lines only (TIP-02 §6 step 1)."""
+        read = getattr(self.printer, "extruder_position", None)
+        if read is None:
+            return None
+        try:
+            value = read(head)
+        except Exception:
+            return None
+        return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else None
+
+    def _log_edge_stop(self, old, stop_op, ticket):
+        """TIP-02 §6 step 1: the inlet-edge stop is sent from the sensor callback; say so, with the
+        unload phase and how far the extruder has moved since the tip shape began. Never raises."""
+        try:
+            start = getattr(self, "_tip_e_start", None)
+            now = self._extruder_position(old.head)
+            travel = ("%.1f mm" % (now - start) if start is not None and now is not None
+                      else "unknown")
+            logging.info("openace: inlet-edge stop %s on %s (%s:%d) for %s, phase %s, extruder travel "
+                         "since tip shaping began %s%s", stop_op, self._slot_text(old.unit, old.slot),
+                         old.unit, old.slot, old.head, self.unload_status.get("phase"), travel,
+                         "" if ticket.accepted else " (not accepted: %s)" % ticket.reason)
+        except Exception:
+            logging.exception("openace: logging the inlet-edge stop failed")
+
     def rollback_assist_on(self):
         """Called by openACE's own tip shaping (TIP-01) after the barrier before its first pull: the ACE
         switches to assisted unload so it pays filament out while the extruder pulls, instead of the
@@ -742,12 +773,35 @@ class AutoUnloadMixin:
             # Refusing here failed every ACE 1 unload (review 2026-11-28; owner: make the hook inert).
             self.unload_status["tip_rollback_assist_armed"] = False
             return ""
-        why = self._start_buffer(old, op, direction="rollback")
+        why = self._arm_tip_assist(old, op)
         if why:
-            return "rollback assist could not be armed: %s" % why
+            return why
+        owner = self.buffer_owners.get(old.head)
+        if owner is not None and owner.state == ASSIST_DROPPED:
+            # TIP-02 review M3: the unit ended it after ASSIST_READY and before the first pull, with
+            # the extruder still. Clear it now and arm again, rather than pulling the run unassisted.
+            why = self._clear_dropped_assist(owner, op)
+            if why:
+                return why
+            why = self._arm_tip_assist(old, op)
+            if why:
+                return why
+            again = self.buffer_owners.get(old.head)
+            if again is not None and again.state == ASSIST_DROPPED:
+                return self._drop_failed(again, "openACE cleared it and armed it again; it stopped again at "
+                                                "once.")
         self.unload_status["rollback_assist_from_macro"] = True
         self.unload_status["tip_rollback_assist_armed"] = True
         return ""
+
+    def _arm_tip_assist(self, old, op):
+        why = self._start_buffer(old, op, direction="rollback", tip_shaping=True)
+        if not why:
+            return ""
+        owner = self.buffer_owners.get(old.head)
+        if owner is not None and owner.warning:
+            return owner.warning
+        return "rollback assist could not be armed: %s" % why
 
     def rollback_assist_off(self):
         """Called by openACE's own tip shaping after its last segment, on every exit (TIP-01).
@@ -760,19 +814,127 @@ class AutoUnloadMixin:
         pending = getattr(self, "_unload_in_progress", None)
         if not pending or not self.unload_status.get("rollback_assist_from_macro"):
             return ""
-        old, _op = pending
+        old, op = pending
         owner = self.buffer_owners.get(old.head)
         if owner is None:
             return ""
+        if owner.state == ASSIST_DROPPED:
+            return self._clear_dropped_assist(owner, op)
+        if owner.state == ASSIST_UNCERTAIN and owner.warning:
+            # TIP-02 §3.2: the unit ended it and it could not be cleared; a stop sent into the slot's
+            # error never confirms. Recovery (Resume) clears the slot, then confirms the stop.
+            return owner.warning
         if owner.edge_stop_issued:
             # The inlet cleared during the pulls and its callback has already sent a stop. A second one
             # now would replace that stop's record before it is acknowledged (Codex, 2026-09-26); the
             # normal flow confirms the first, as it did before this hook existed.
             return ""
         if not self._stop_buffer(old.head):
-            return "rollback assist did not confirm off after the tip-shape pulls; the unload will stop"
+            if self.buffer_owners.get(old.head) is owner and owner.state == ASSIST_DROPPED:
+                return self._clear_dropped_assist(owner, op)     # §3.3: the error landed while stopping
+            return owner.warning or ("rollback assist did not confirm off after the tip-shape pulls; the "
+                                     "unload will stop")
         self.unload_status["rollback_assist_off_from_macro"] = True
         return ""
+
+    def _clear_dropped_assist(self, owner, op):
+        """TIP-02 §3.1: the tip-shaping thread's half. Runs after the run's barrier, the extruder
+        still: re-check the preconditions, one 1 mm clear (`recover_error`), then a fresh confirmed stop
+        on the now-ready slot. "" when the owner is resolved; else the warning, the owner faulted.
+        While it runs no other path stops or settles this owner (review M2)."""
+        owner.clearing = True
+        try:
+            return self._clear_dropped_assist_once(owner, op)
+        finally:
+            owner.clearing = False
+
+    def _clear_dropped_assist_once(self, owner, op):
+        unit = self.units[owner.unit]
+        word = (owner.dropped or {}).get("word", DROP_WORD)
+        if self._aborting(op) or self._closed(op):
+            return self._drop_failed(owner, "openACE did not try to clear it: the filament change was stopped.")
+        if self.operation_manager.motion_holds(op) or getattr(self, "_tip_failure", None):
+            # Review M1: the tip shape is failing, or a move ended with no barrier proof; the extruder
+            # may still move, so no unwind. Recovery clears the slot on Resume.
+            return self._drop_failed(owner, "openACE did not try to clear it: the tip shaping had already "
+                                            "failed.")
+        if owner.clear_tried:
+            return self._drop_failed(owner, "openACE already tried to clear it once.")
+        why = self._drop_refusal(owner, word)
+        if why:
+            return self._drop_failed(owner, "openACE did not try to clear it: %s." % why)
+        owner.clear_tried = True
+        motion = self._clear_slot(unit, owner, owner.owner_id + ":clear")
+        if not motion.ok and not motion.issued:
+            # Refused before anything was sent: the disarm's stop is not acknowledged yet (§3.3).
+            # Once more, after the unit's request timeout.
+            logging.info("openace: the clear of %s was refused (%s); trying once more",
+                         self._slot_text(owner.unit, owner.slot), motion.reason)
+            self._settle(self._arm(lambda _e: False, self.config.assist_clear_retry_s, op + ":clear_wait"))
+            if self._aborting(op) or self._closed(op):
+                return self._drop_failed(owner, "openACE did not try to clear it: the filament change "
+                                                "was stopped.")
+            motion = self._clear_slot(unit, owner, owner.owner_id + ":clear:retry")
+        if not motion.ok:
+            logging.warning("openace: the clear of %s failed: %s", self._slot_text(owner.unit, owner.slot),
+                            motion.reason)
+            return self._drop_failed(owner, "openACE tried to clear it; the clearing move did not finish.")
+        if not self._confirmed_stop(unit, owner.slot, self._op("buffer-off"), assist=False):
+            return self._drop_failed(owner, "openACE tried to clear it; its stop after the clear was not "
+                                            "confirmed.")
+        if owner.state != ASSIST_DROPPED or self.buffer_owners.get(owner.head) is not owner:
+            # Settled elsewhere while the clear ran (a shutdown faults every owner): theirs to report.
+            return owner.warning or owner.reason or "the rollback assist was settled during its clear"
+        try:
+            owed = owner.slot in unit.stop_obligations()
+        except Exception:
+            owed = True
+        if owed:
+            # Review L1: never report it cleared while the unit still owes a stop on the slot.
+            return self._drop_failed(owner, "openACE cleared it, but the unit still owes a stop on the "
+                                            "slot.")
+        if self.buffer_owners.get(owner.head) is owner:
+            self._drop_buffer_owner(owner.head)
+        self.operation_manager.resolve(owner.owner_id)
+        self._resolve_disarm_stops(unit, owner)
+        self.unload_status["tip_assist_cleared"] = True
+        self.unload_status["rollback_assist_off_from_macro"] = True
+        logging.info("openace: %s (%s:%d) stopped helping during tip shaping; openACE cleared it and "
+                     "confirmed it stopped; evidence %s", self._slot_text(owner.unit, owner.slot),
+                     owner.unit, owner.slot, owner.dropped)
+        # §6 step 2, lead default (2026-12-05): a §3-only build never clears silently.
+        console = getattr(self.config, "console", None)
+        if console is not None:
+            try:
+                console("openACE warning: %s:%d stopped helping during tip shaping; openACE cleared it"
+                        % (owner.unit, owner.slot))
+            except Exception:
+                logging.exception("openace: the clear notice could not be shown")
+        return ""
+
+    def _resolve_disarm_stops(self, unit, owner):
+        """§3.3: the disarm's unconfirmed stop (and its retry) stayed an obligation until a fresh stop
+        confirmed after the clear. That has happened; release exactly those, and only once the driver
+        no longer reports a stop owed on this slot (checked by the caller)."""
+        token = owner.stop_token
+        if not token:
+            return
+        for op_id in self.operation_manager.operations_pending_unit(owner.unit):
+            if op_id == token or op_id.startswith(token + ":"):
+                if self.operation_manager.resolve_unit_stop(op_id, owner.unit):
+                    self.operation_manager.resolve(op_id)
+
+    def _clear_slot(self, unit, owner, sub):
+        return self._motion(unit, owner.slot, sub, lambda s: unit.recover_error(owner.slot, s),
+                            self.config.stop_confirm_s + 10)
+
+    def _drop_failed(self, owner, outcome):
+        """§3.2: the existing fault path, with the rollback warning (never the CRITICAL alert)."""
+        owner.warning = self._drop_warning(owner, outcome)
+        logging.warning("openace: %s (%s:%d): %s", self._slot_text(owner.unit, owner.slot), owner.unit,
+                        owner.slot, owner.warning)
+        self._buffer_fault(owner, owner.warning)
+        return owner.warning
 
     def _auto_assisted_reverse(self, recipe, op, target, bound, caps):
         """Assist only spans monotonic reverse moves, never mixed vendor tip shaping."""
