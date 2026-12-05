@@ -199,30 +199,6 @@ def test_persisted_load_corroborated_by_the_inlet_is_verified_and_unloaded(rig):
     assert rig["loaded"].get("h0").destination.slot == 1
 
 
-def test_purge_uses_per_head_provenance_not_last_active_tool(rig):
-    """Item 2: the purge from-tool must be the tool whose filament is actually in the destination
-    head, not self.current_tool (the previously ACTIVE tool, which may be on a different head)."""
-    rig["coord"].expectations.set_purge_volumes([
-        [0, 100, 0],
-        [0, 0, 0],
-        [0, 900, 0],
-    ])
-    assert rig["coord"].select_tool(0).ok    # T0 -> h0 (A)
-    assert rig["coord"].select_tool(2).ok    # T2 -> h1 (C); current_tool becomes 2, but h0 still holds T0
-    out = rig["coord"].select_tool(1)        # T1 -> h0 (B): from-tool must be T0 (h0's provenance), not T2
-    assert out.ok, out.reason
-    assert rig["printer"].last_purge_mm3 == 100.0
-
-    # Logical tool ids are job-scoped: a new job must never let a stale T0 index its purge matrix.
-    new_exps = ExpectationSet()
-    new_exps.set_purge_volumes([[0, 100, 0], [0, 0, 0], [0, 900, 0]])
-    rig["coord"].set_job(None, new_exps)
-    out2 = rig["coord"].select_tool(0)       # same-head swap h0: B -> A, but provenance was cleared
-    assert out2.ok, out2.reason
-    assert rig["printer"].last_purge_mm3 == 0.0
-    assert out2.reason == "purge unknown: no provenance"
-
-
 def test_heater_ready_fails_when_waiter_cancelled_mid_poll(rig):
     """Item 3a: a waiter cancelled while _heater_ready is polling (e.g. scheduler.cancel_all fired by
     an abort elsewhere) must never be treated as readiness, even if the temperature happens to already

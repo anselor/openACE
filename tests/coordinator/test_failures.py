@@ -324,7 +324,7 @@ def test_recover_keeps_stop_pending_after_failed_confirmation(rig, monkeypatch):
 def test_abort_invalidates_assist_tokens(rig, monkeypatch):
     """A failure after feed-assist is on must clear the op's assist token so the old timer is inert."""
     unit, coord, printer = rig["unit"], rig["coord"], rig["printer"]
-    def boom(head, purge_mm3, op_id):
+    def boom(head, purge_mm3, op_id, **kwargs):
         raise RuntimeError("printer exploded during finish_load")
     monkeypatch.setattr(printer, "finish_load", boom)
     with pytest.raises(RuntimeError):

@@ -78,3 +78,19 @@ def test_the_screen_is_told_running_messages_are_step_text():
 def test_a_hub_check_names_the_slot_it_probes_or_else_the_head():
     assert step_words("hub_check", "h3", "ace1:1") == "Checking ace1:1"
     assert step_words("hub_check", "h3", None) == "Checking the slots of h3"
+
+
+def test_push_step_names_the_slot_and_head_and_is_not_purging():
+    """PURGE-02 §E: the push to the nozzle has its own step; "Purging" is never shown for it."""
+    assert "push" in STEPS
+    assert step_words("push", "h1", "ace0:1") == "Pushing ace0:1 to the nozzle of h1"
+    assert step_words("push", "h1", None) == "Pushing the filament to the nozzle of h1"
+    p = running()
+    p.phase("purge")
+    p.step("push", "Pushing B1 to the nozzle of Head 4")
+    assert p.content()["operation"]["step"] == "push"
+
+
+def test_the_purge_phase_starts_on_the_push_step():
+    from openace.binding.progress_status import PHASE_STEPS
+    assert PHASE_STEPS["purge"] == "push"

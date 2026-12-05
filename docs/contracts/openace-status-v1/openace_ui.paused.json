@@ -28,6 +28,14 @@
       "color": "#CD001A",
       "feed": "direct",
       "id": "h0",
+      "last_through": {
+        "additional_colors": null,
+        "appearance": null,
+        "color": null,
+        "known": false,
+        "material": null,
+        "nozzle_temp": null
+      },
       "material": "PLA",
       "name": "IC3D PLA Red",
       "sensor": true,
@@ -46,6 +54,14 @@
       "color": "#00CCCC",
       "feed": "unit",
       "id": "h1",
+      "last_through": {
+        "additional_colors": [],
+        "appearance": null,
+        "color": "#008060",
+        "known": true,
+        "material": "PLA",
+        "nozzle_temp": 220
+      },
       "material": "PLA",
       "name": "ELEGOO PLA Teal",
       "sensor": false,

@@ -66,6 +66,7 @@ class HeadIdentifyMixin:
                 operation.finish(Abort(text))
                 return False, text
             ident = self.identities.get("%s:%d" % (occupant.unit, occupant.slot))
+            self.loaded.forget_last_through(head)      # PURGE-02: openACE did not load it
             if self.loaded.mark_in_transit(head, occupant, ident) is False:
                 operation.finish(Abort("persist"))
                 return False, ("could not record the filament in head %s on disk; fix persistence "

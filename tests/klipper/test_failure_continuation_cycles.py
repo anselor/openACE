@@ -27,7 +27,7 @@ def test_load_failure_corrected_then_real_reload_and_next_file_command(rig, tmp_
     actions = r.obj.printer_actions
     real_finish = actions.finish_load
     real_extrude = actions.extrude
-    def finish(head, purge, op):
+    def finish(head, purge, op, **kwargs):
         if failure.startswith('purge_'):
             rejected.append(op)
             if failure == 'purge_rejection':
@@ -36,7 +36,7 @@ def test_load_failure_corrected_then_real_reload_and_next_file_command(rig, tmp_
                           {'op': 'finish_load', 'head': head,
                            'reason': 'injected partial purge failure', 'motion': 'stopped'})
             return OpResult(True, op)
-        return real_finish(head, purge, op)
+        return real_finish(head, purge, op, **kwargs)
     def extrude(head, mm, op):
         if failure == 'extruder_rejection' and op.endswith(':capture:1:ext'):
             rejected.append(op)

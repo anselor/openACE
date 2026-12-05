@@ -112,20 +112,10 @@ def parse_orca_flush_header(text: str):
     """Orca/Bambu Studio write the purge matrix into the gcode's settings block:
     `; flush_volumes_matrix = v0,v1,...` (N*N values, [from][to], mm^3) and
     `; flush_multiplier = m0,m1,...` (one per physical extruder). Returns (matrix, multipliers) with
-    matrix as [from][to] lists and a zero diagonal, or (None, None) when the header carries no matrix.
+    matrix as [from][to] lists and a zero diagonal (None when the header carries no readable matrix) and
+    the multipliers (None when absent or unreadable).
     """
     import re
-    m = re.search(r"^;\s*flush_volumes_matrix\s*=\s*([0-9eE+.,\s-]+)$", text, re.M)
-    if not m:
-        return None, None
-    try:
-        values = [float(x) for x in m.group(1).replace(" ", "").split(",") if x != ""]
-    except ValueError:
-        return None, None
-    n = int(round(math.sqrt(len(values))))
-    if n < 1 or n * n != len(values) or any(not math.isfinite(v) or v < 0 for v in values):
-        return None, None
-    matrix = [[values[r * n + c] if r != c else 0.0 for c in range(n)] for r in range(n)]
     multipliers = None
     mm = re.search(r"^;\s*flush_multiplier\s*=\s*([0-9eE+.,\s-]+)$", text, re.M)
     if mm:
@@ -135,4 +125,32 @@ def parse_orca_flush_header(text: str):
                 multipliers = None
         except ValueError:
             multipliers = None
+    m = re.search(r"^;\s*flush_volumes_matrix\s*=\s*([0-9eE+.,\s-]+)$", text, re.M)
+    if not m:
+        return None, multipliers
+    try:
+        values = [float(x) for x in m.group(1).replace(" ", "").split(",") if x != ""]
+    except ValueError:
+        return None, multipliers
+    n = int(round(math.sqrt(len(values))))
+    if n < 1 or n * n != len(values) or any(not math.isfinite(v) or v < 0 for v in values):
+        return None, multipliers
+    matrix = [[values[r * n + c] if r != c else 0.0 for c in range(n)] for r in range(n)]
     return matrix, multipliers
+
+
+def parse_orca_filaments(text: str):
+    """PURGE-02: the print's filaments in tool order from Orca's settings block (`; filament_type =
+    PLA;PETG` and `; filament_colour = #RRGGBB;...`), each {"material", "color"} with the colour
+    normalised (None when unreadable). None when either line is missing or they disagree in length."""
+    import re
+    from ..domain.purge_rule import normalise_colour
+    types = re.search(r"^;\s*filament_type\s*=\s*(.*)$", text, re.M)
+    colours = re.search(r"^;\s*filament_colour\s*=\s*(.*)$", text, re.M)
+    if not types or not colours:
+        return None
+    materials = [t.strip() for t in types.group(1).split(";")]
+    values = [c.strip() for c in colours.group(1).split(";")]
+    if len(materials) != len(values):
+        return None
+    return [{"material": m or None, "color": normalise_colour(c)} for m, c in zip(materials, values)]

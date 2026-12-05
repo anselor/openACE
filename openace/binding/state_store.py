@@ -344,6 +344,7 @@ class StateStore:
         self.loaded.restore_parked(parked)
         self.tip_profiles = dict(st.tip_profiles)
         self.loaded.restore_strands(st.strands)
+        self.loaded.restore_last_through(st.last_through)
         self.dryer_derated = {u: dict(v) for u, v in st.dryer_derated.items() if u in self.topology.units}
         plans = {}
         for unit_id, record in sorted((st.drying.get("plans") or {}).items()):
@@ -374,7 +375,7 @@ class StateStore:
                             dict(self.unit_letters), copy.deepcopy(self.slot_distances),
                             self.loaded.parked_records(), copy.deepcopy(self.tip_profiles),
                             self.loaded.strand_records(), copy.deepcopy(self.dryer_derated),
-                            copy.deepcopy(self.drying))
+                            copy.deepcopy(self.drying), self.loaded.last_through_records())
 
     # ----- learned slot distances (RB-25; persist first, then cache-only apply) -----
     @staticmethod
@@ -467,7 +468,7 @@ class StateStore:
                                              assign_unit_letters(self.unit_letters, topology.units),
                                              distances, parked, copy.deepcopy(self.tip_profiles),
                                              self.loaded.strand_records(), copy.deepcopy(self.dryer_derated),
-                            copy.deepcopy(self.drying))))
+                            copy.deepcopy(self.drying), self.loaded.last_through_records())))
 
     def apply(self, topology, default_map, identities, unit_names, layout, revision: int) -> None:
         topology.rebuild_routes(default_map.assigned().values())

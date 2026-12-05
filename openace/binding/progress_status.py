@@ -18,9 +18,10 @@ DETAILS = ("pull_back", "repush", "reposition", "return", "hub_check")
 
 # UX-11: what the running operation is doing now (`operation.step`, with `message` its sentence).
 STEPS = ("homing", "pick_up", "park", "heat", "unload", "tip_shape", "pull_back", "feed", "repush",
-         "reposition", "return", "hub_check", "capture", "purge")
+         "reposition", "return", "hub_check", "capture", "push", "purge")
 # The step a phase starts with, when the phase name alone says it (`position` is said by its steps).
-PHASE_STEPS = {"heat": "heat", "unload": "unload", "feed": "feed", "capture": "capture", "purge": "purge"}
+# PURGE-02: the purge phase opens with the push to the nozzle; "Purging" is said only for the purge.
+PHASE_STEPS = {"heat": "heat", "unload": "unload", "feed": "feed", "capture": "capture", "purge": "push"}
 
 # (with slot and head, with head only, with neither). Internal ids: the binding relabels them
 # ("ace1:0" -> "B1", "ace1" -> "ACE B", "h3" -> "Head 4").
@@ -41,6 +42,8 @@ _WORDS = {
                "Moving the head back to the purge position"),
     "hub_check": ("Checking {slot}", "Checking the slots of {head}", "Checking the other slots"),
     "capture": ("Loading {slot} into {head}", "Loading {head}", "Loading the filament"),
+    "push": ("Pushing {slot} to the nozzle of {head}", "Pushing the filament to the nozzle of {head}",
+             "Pushing the filament to the nozzle"),
     "purge": ("Purging", "Purging", "Purging"),
 }
 

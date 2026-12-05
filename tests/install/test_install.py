@@ -550,7 +550,7 @@ def test_overrides_survive_and_are_listed(tmp_path):
     read = klipper_read(cfgdir(root) / "printer.cfg")
     assert read.get("gcode_macro _OPENACE_ZRU_PURGE", "variable_load_mm") == "95"
     assert read.get("openace_head h0", "capture_mm") == "42"
-    assert "G1 E{load_mm} F400" in read.get("gcode_macro _OPENACE_ZRU_PURGE", "gcode")   # shipped body stays
+    assert "G1 E{push} F400" in read.get("gcode_macro _OPENACE_ZRU_PURGE", "gcode")   # shipped body stays
 
 
 SHADOW = "\n[gcode_macro _OPENACE_ZRU_PARK]\nvariable_park_x: -13\ngcode:\n    G0 X1\n"

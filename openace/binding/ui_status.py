@@ -13,7 +13,7 @@ from typing import Dict, Iterable, Optional
 
 from ..model.labels import (assign_unit_letters, relabel_units, slot_label, source_label,
                             unit_title)
-from ..model.loaded import Evidence, FilamentIdentity, HeadLoad
+from ..model.loaded import Evidence, FilamentIdentity, HeadLoad, last_through_status
 from ..model.topology import Destination
 
 SCHEMA = 1
@@ -222,6 +222,7 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
         # "A2" for a head fed from a unit slot; null for a hand-fed head or one with no source.
         row["source_label"] = source_label(letters, row["source"])
         row["tip_profile"] = (tip_heads or {}).get(row["id"])
+        row["last_through"] = last_through_status(store.loaded.last_through(row["id"]))   # PURGE-02 §D
 
     tool_rows = {}
     for tool, d in sorted(tools.items()):

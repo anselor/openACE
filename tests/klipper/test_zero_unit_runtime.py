@@ -480,6 +480,7 @@ def test_loaded_direct_records_a_hand_load_without_moving_or_heating(manual_prin
     r.run("OPENACE_LOADED_DIRECT HEAD=h2")
     load = r.obj.store.loaded.get("h2")
     assert load.state == "loaded" and load.destination.is_direct
+    assert r.obj.store.loaded.last_through("h2") is not None          # PURGE-02 §D
     assert (heater.target_temp if hasattr(heater, "target_temp") else None) == before
     assert not any(row.state == "active" for row in r.obj.coordinator.operation_manager.statuses())
 

@@ -140,8 +140,8 @@ SHIPPED_MACROS = {
                           ("openace_rev",)),
     "_OPENACE_ZRU_PARK": (1, "9712493bebe779b4425f54d1a2fd6bfeb0a22829db6064813b1f557d156cd841",
                           ("openace_rev", "park_x", "park_y", "lane_y")),
-    "_OPENACE_ZRU_PURGE": (1, "9fe4691ff8f6c312eb2cb83fb027b451a26415df684dab140cc8fc89f7b02560",
-                           ("openace_rev", "load_mm", "openace_extruded_mm")),
+    "_OPENACE_ZRU_PURGE": (2, "c99a65f61f68def0df843c7e018307467e609e6ab5100a9fffdc9a5641d0cd42",
+                           ("openace_rev", "load_mm", "openace_push_mm", "openace_extruded_mm")),
     "_OPENACE_ZRU_RETRACT": (1, "c33b43712b6c06b1ce2c854c0df5a1a48976dde5ee28646669b67752f862732c",
                              ("openace_rev",)),
 }
@@ -184,6 +184,10 @@ class ZrUltraPrinter(KlipperPrinterBase):
     INSTALL_HINT = "install config/openace-zr_ultra.cfg"
     HEAT_WHILE_PARKED = True          # the ZR-Ultra heats a docked tool without complaint (live since 2026-09-18)
     DIRECT_PRIME_MM = 80              # grip to nozzle for a hand load, with a little over (live 2026-09-27)
+    # PURGE-02: the ACE load's length from the head sensor to first plastic: WM+ 55 mm default + 25
+    # (openACE DIRECT_PRIME_MM) = 80, confirmed by the 2026-12-05 Head 4 measurement (~78 mm sensor to
+    # first plastic).
+    SENSOR_TO_NOZZLE_MM = DIRECT_PRIME_MM
     # The vendor's toolhead LED colours (macros _RGB_LOAD / _RGB_UNLOAD): blue with filament, red without.
     LED_OBJECT = "neopixel T%d_RGB"
     LED_PRESENT = (0.0, 0.0, 1.0, 0.0)

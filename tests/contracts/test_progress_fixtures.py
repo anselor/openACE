@@ -63,3 +63,14 @@ def test_a_finished_row_ignores_late_reports_until_the_next_begin():
     p.finish("failed", "x")
     p.phase("purge"); p.finish("complete")
     assert p.content()["operation"]["result"] == "failed"
+
+
+def test_push_step_fixture():
+    """PURGE-02 §E: the purge phase opens on the push to the nozzle, then "Purging"."""
+    p = Progress()
+    swap(p)
+    for key in ("heat", "unload", "feed", "capture", "purge"):
+        p.phase(key)
+    p.step("push", "Pushing A2 to the nozzle of Head 2")
+    doc = check("openace_progress.push.json", p.content())
+    assert doc["operation"]["step"] == "push" and doc["operation"]["message"] != "Purging"

@@ -36,13 +36,16 @@ SCHEMA_VERSION = 1
 # 10 (2026-12-02): RB-26: a load record's optional `cause` ("failed_load": an in-transit record left by a
 # load that used all its attempts) and a parked record's optional `from_hi_mm` (the upper start of a
 # withdrawal home). Optional and additive: an older build drops them (its warning names them).
-FEATURE_LEVEL = 10
+# 11 (2026-12-05): PURGE-02 `last_through` (per head, the filament last through its nozzle: material,
+# colour, nozzle temperature). Optional and additive.
+FEATURE_LEVEL = 11
 
 _ROOT_KEYS = {"schema", "features", "layout", "wiring", "default_map", "identities", "loads",
               "units", "unit_identities", "registrations", "source_settings",
               "unit_letters", "slot_distances", "parked", "tip_profiles", "strands",
-              "dryer_derated", "drying"}
+              "dryer_derated", "drying", "last_through"}
 _STRAND_KEYS = {"unit", "slot"}
+_LAST_THROUGH_KEYS = {"material", "color", "additional_colors", "appearance", "nozzle_temp"}
 _DRYER_DERATED_KEYS = {"nominal", "cap"}
 _DEST_KEYS = {"head", "unit", "slot"}
 _IDENTITY_KEYS = {"material", "color", "nozzle_temp", "bed_temp", "name", "spool_id", "weight", "source",
@@ -94,6 +97,8 @@ class RuntimeState:
     dryer_derated: Dict[str, Dict[str, int]] = field(default_factory=dict)
     # DRY-01: {"profiles": {family: {...}}, "plans": {unit: plan record}} (model/drying_plan.py).
     drying: Dict[str, Any] = field(default_factory=dict)
+    # PURGE-02: per head, the filament last through its nozzle (model/loaded.py `last_through_record`).
+    last_through: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
 def tip_profiles_from(records):
@@ -297,7 +302,8 @@ def unrecognized_document_paths(doc):
         for key, value in identities.items():
             unknown(value, _UNIT_IDENTITY_KEYS, "unit_identities.%s." % key)
     for section, keys in (("slot_distances", _SLOT_DISTANCE_KEYS), ("parked", _PARKED_KEYS),
-                          ("strands", _STRAND_KEYS), ("dryer_derated", _DRYER_DERATED_KEYS)):
+                          ("strands", _STRAND_KEYS), ("dryer_derated", _DRYER_DERATED_KEYS),
+                          ("last_through", _LAST_THROUGH_KEYS)):
         records = doc.get(section)
         if isinstance(records, dict):
             for key, value in records.items():
@@ -386,7 +392,33 @@ def to_document(state: RuntimeState) -> Dict[str, Any]:
         "strands": strands_from(state.strands),
         "dryer_derated": dryer_derated_from(state.dryer_derated),
         "drying": drying_state_from(state.drying),
+        "last_through": last_through_from(state.last_through),
     }
+
+
+def last_through_from(records):
+    """Canonical last-through records. A malformed field reads as unknown; a non-mapping entry is
+    dropped (the head's last filament is then unknown, which purges the most)."""
+    from ..domain.purge_rule import normalise_colour
+    result = {}
+    if isinstance(records, dict):
+        for head, entry in sorted(records.items(), key=lambda item: str(item[0])):
+            if not isinstance(head, str) or not isinstance(entry, dict):
+                continue
+            material, temp = entry.get("material"), entry.get("nozzle_temp")
+            extra = entry.get("additional_colors")
+            extra = [normalise_colour(c) for c in extra] if isinstance(extra, list) else []
+            colour = normalise_colour(entry.get("color"))
+            if None in extra:                      # any bad colour makes the colour unknown (§D)
+                colour, extra = None, []
+            result[head] = {
+                "material": material if isinstance(material, str) and material else None,
+                "color": colour,
+                "additional_colors": extra,
+                "appearance": entry.get("appearance") if isinstance(entry.get("appearance"), str) else None,
+                "nozzle_temp": temp if isinstance(temp, (int, float)) and not isinstance(temp, bool)
+                and math.isfinite(temp) and temp > 0 else None}
+    return result
 
 
 def strands_from(records):
@@ -474,7 +506,8 @@ def from_document(doc: Dict[str, Any]) -> RuntimeState:
                             tip_profiles_from(doc.get("tip_profiles")),
                             strands_from(doc.get("strands")),
                             dryer_derated_from(doc.get("dryer_derated")),
-                            drying_state_from(doc.get("drying")))
+                            drying_state_from(doc.get("drying")),
+                            last_through_from(doc.get("last_through")))
     except PersistenceError:
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as e:

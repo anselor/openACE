@@ -110,7 +110,10 @@ class ZrUltraAdapter:
                     "home": "_OPENACE_ZRU_HOME",
                     "wipe": "WIPE_NOZZLE"},
             mount_hall="custom_hall", mount_hall_band=(3450.0, 6000.0),
-            dock_sensor=self.dock_sensor_default)
+            dock_sensor=self.dock_sensor_default,
+            # PURGE-02 (lead defaults, 2026-12-05): every load purges at least 15 mm^3; no cutter, so
+            # Orca's min_flush_vol is 0 (the measured push fills the nozzle).
+            purge_minimum_mm3=15.0, min_flush_vol_mm3=0.0)
 
     def make_printer(self, host, **kwargs):
         """The motion half lives in openace_printer_zr_ultra.py; this keeps `printer_adapter: zr_ultra`

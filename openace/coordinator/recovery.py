@@ -614,6 +614,7 @@ class RecoveryMixin:
             if not snap.connected or slot_presence_refusal(d.unit, d.slot, snap.slots):
                 return False
         ident = self.identities.get(identity_key(d), FilamentIdentity())
+        self.loaded.forget_last_through(head)          # PURGE-02: openACE did not load it
         self.loaded.set(head, HeadLoad.loaded(d, ident, Evidence.TOOLHEAD_SENSOR))
         return True
 

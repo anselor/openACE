@@ -1,0 +1,42 @@
+{
+  "operation": {
+    "attempt": 1,
+    "head": "h1",
+    "id": "fil-1795-7",
+    "kind": "select",
+    "message": "Pushing A2 to the nozzle of Head 2",
+    "of": 1,
+    "phases": [
+      {
+        "key": "position",
+        "state": "done"
+      },
+      {
+        "key": "heat",
+        "state": "done"
+      },
+      {
+        "key": "unload",
+        "state": "done"
+      },
+      {
+        "key": "feed",
+        "state": "done"
+      },
+      {
+        "key": "capture",
+        "state": "done"
+      },
+      {
+        "key": "purge",
+        "state": "active"
+      }
+    ],
+    "result": null,
+    "source": "ace0:1",
+    "step": "push",
+    "tool": 2
+  },
+  "schema": 1,
+  "session": "268000"
+}

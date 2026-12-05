@@ -26,7 +26,8 @@ proved on the machine):
      save did not succeed -- restores it without MOVE, keeping the original error as the reason.
 
 openACE macro CONVENTIONS the base relies on (documented contracts, not printer facts): the purge macro
-takes `PURGE=<mm^3>` and declares `load_mm`; the park macro declares `park_x`/`park_y`; the extrude,
+takes `PURGE=<mm^3>` and declares `load_mm` (and, declaring `openace_push_mm`, takes `PUSH=<mm>`:
+PURGE-02); the park macro declares `park_x`/`park_y`; the extrude,
 retract and assist-pull helpers take `MM=<whole mm>`. A target supplies compatible macros or overrides
 the method.
 """
@@ -395,6 +396,9 @@ class KlipperPrinterBase:
     # Whether this machine tolerates heating a head that is parked / not mounted: a fact of the
     # printer model, so a target attribute (operator 2026-09-22: not a config token).
     HEAT_WHILE_PARKED = False
+    # PURGE-02: the target's own head-sensor-to-first-plastic length when `[openace_head]
+    # sensor_to_nozzle_mm` is not set; None = the target has none (the purge macro's load_mm is pushed).
+    SENSOR_TO_NOZZLE_MM = None
 
     def __init__(self, host, macros=None, ready_band_c=2.0, fallback_poll_hz=0.0,
                  abort_check=None, capture_mm=None, capture_step_mm=None, heads=None,
@@ -585,7 +589,7 @@ class KlipperPrinterBase:
                 nozzle=self.host.head_nozzle(head_id),
                 sensor_state=state, sensor_name=head.toolhead_sensor or "",
                 capture_mm=int(self.capture_mm.get(head_id, 0) or 0),
-                capture_step_mm=step)
+                capture_step_mm=step, sensor_to_nozzle_mm=self._sensor_to_nozzle(head_id))
         return PrinterCapabilities(heads)
 
     def preflight(self, actions=ACTIONS):
@@ -744,9 +748,12 @@ class KlipperPrinterBase:
         original = critical if critical is not None else unknown if unknown is not None else boundary
         return critical, original
 
-    def _report_script_failure(self, outcome, op_id, action, head, extra=None):
+    def _report_script_failure(self, outcome, op_id, action, head, extra=None, quiet=None):
         # Exceptions stay local. Published action data never contains an exception object.
         critical, original = self._script_failure_errors(outcome)
+        if quiet is not None and original is None and outcome.motion == "stopped":
+            quiet.append(outcome.reason)       # the caller reports it (PURGE-02 step-down)
+            return
         try:
             self._fail(op_id, action, head, outcome.reason, motion=outcome.motion, extra=extra)
         except Exception as reporting_error:
@@ -758,7 +765,7 @@ class KlipperPrinterBase:
         if original is not None:
             raise original
 
-    def _run_bracketed(self, line, action, head, op_id, failure_data=None):
+    def _run_bracketed(self, line, action, head, op_id, failure_data=None, quiet=None):
         """`_run_script` inside the adapter's OWN gcode-state bracket (rule 7). False = failure emitted.
 
         The openACE macros save and restore modal state (M82/M83, M220, M221, feedrate) around their
@@ -767,9 +774,15 @@ class KlipperPrinterBase:
         shutdown (G-code dispatch is gone), and never unless THIS invocation's save succeeded: a save
         that raised is reported as the failure and nothing is restored. The original error stays in
         front; what happened to the state is appended.
+
+        `quiet` (a list): a failure with the machine stopped and no exception to carry is appended to it
+        instead of being reported, for a caller whose action does not fail on it.
         """
         aborting = self.abort_check()
         if aborting:
+            if quiet is not None:
+                quiet.append("aborted before %s was issued: %s" % (action, aborting))
+                return False
             self._fail(op_id, action, head, "aborted before %s was issued: %s" % (action, aborting))
             return False
         try:
@@ -777,7 +790,7 @@ class KlipperPrinterBase:
         except Exception as exc:
             self._report_script_failure(ScriptFailure(
                 "could not save gcode state before %s: %s" % (action, exc),
-                "stopped", cause=exc), op_id, action, head)
+                "stopped", cause=exc), op_id, action, head, quiet=quiet)
             return False                            # no save succeeded: nothing may be restored
         outcome = self._run_script_outcome(line, action, head, op_id)
         if outcome is None:
@@ -795,7 +808,7 @@ class KlipperPrinterBase:
         extra = failure_data(motion) if failure_data is not None else None
         self._report_script_failure(ScriptFailure(reason, motion, outcome.cause,
             outcome.barrier_error, restore_error, outcome.submitted, outcome.completed),
-            op_id, action, head, extra)
+            op_id, action, head, extra, quiet=quiet)
         return False
 
     def _run_script_outcome(self, line, action, head, op_id):
@@ -1036,9 +1049,18 @@ class KlipperPrinterBase:
         self._emit(EventKind.ACTION_DONE, op_id, {"op": "feed_position", "head": head})
         return OpResult(True, op_id)
 
-    def finish_load(self, head, purge_mm3, op_id):
-        """Purge then wipe. Both must be qualified: a load that silently skips its purge is worse than
-        a refusal, and a purge whose units were never checked is worse still."""
+    def finish_load(self, head, purge_mm3, op_id, push_mm=None, step_down_c=None, prime_mm3=None,
+                    on_step=None):
+        """Push, purge, then wipe (PURGE-02 §E). Both must be qualified: a load that silently skips its
+        purge is worse than a refusal, and a purge whose units were never checked is worse still.
+
+        openACE's own purge macro (it declares `openace_push_mm`) is called twice: `PUSH=<push_mm>
+        PURGE=0`, then `PUSH=0 PURGE=<purge_mm3>`; with `step_down_c`, the heater is then set to it and
+        waited for, and `PUSH=0 PURGE=<prime_mm3>` primes at that temperature. `push_mm` None pushes
+        the macro's `load_mm`. Any other macro gets one call as before (`PURGE=` only: it pushes its own
+        `load_mm`), at the current temperature, with no step-down. `on_step(key)` says "push" and
+        "purge" as each starts. The reported extrusion is the sum of the calls; `pushed_mm` is the push
+        once it completed, else 0."""
         problems = self.preflight(("purge", "wipe"))
         if problems:
             return OpResult(False, op_id, "; ".join(problems))
@@ -1048,45 +1070,144 @@ class KlipperPrinterBase:
         self.calls.append(("finish_load", head, op_id))
         purge_name = self.macros.get("purge") or ""
         purge_object = self.printer.lookup_object("gcode_macro %s" % purge_name, None)
-        report_supported = False
-        if purge_object is not None:
-            try:
-                report_supported = "openace_extruded_mm" in purge_object.get_status(self.reactor.monotonic())
-            except Exception:
-                report_supported = "openace_extruded_mm" in (getattr(purge_object, "variables", {}) or {})
-        if report_supported:
+        variables = self._macro_variables(purge_object)
+        report_supported = "openace_extruded_mm" in variables
+        staged = "openace_push_mm" in variables
+        done = {"extruded": 0.0, "pushed": 0.0, "running": False}
+
+        def reset_report():
+            if not report_supported:
+                return False
             try:
                 self.gcode.run_script_from_command(
                     "SET_GCODE_VARIABLE MACRO=%s VARIABLE=openace_extruded_mm VALUE=-1" % purge_name)
             except Exception:
                 # Evidence is optional during the transition. A stale or older installed macro must
                 # degrade verification to unsupported, never turn a valid load into an action error.
-                report_supported = False
-        def report(complete, motion="stopped"):
-            macro = purge_object
-            values = None
-            if report_supported and macro is not None:
-                try:
-                    values = macro.get_status(self.reactor.monotonic())
-                except Exception:
-                    values = getattr(macro, "variables", None)
-            value = values.get("openace_extruded_mm") if isinstance(values, dict) else None
+                return False
+            return True
+
+        def current(motion="stopped"):
+            value = self._macro_variables(purge_object).get("openace_extruded_mm") if report_supported else None
             # An older installed macro has no reporting variable. Loading remains supported and the
             # later verifier sees `unsupported`; an uncertain barrier cannot prove queued extrusion.
-            if not _finite(value) or value < 0 or motion != "stopped":
-                value = None
-            return {"extrusion": {"extruded_mm": float(value) if value is not None else None,
-                                  "complete": bool(complete),
-                                  "source": ("purge_macro" if value is not None else "unsupported")}}
-        if not self._run_bracketed("%s PURGE=%.1f" % (self.macros["purge"], purge_mm3), "finish_load",
-                                   head, op_id, failure_data=lambda motion: report(False, motion)):
-            return OpResult(True, op_id)
+            return float(value) if _finite(value) and value >= 0 and motion == "stopped" else None
+
+        def report(complete, motion="stopped"):
+            value = (current(motion) if done["running"] else 0.0) if supported[0] else None
+            total = done["extruded"] + value if value is not None else None
+            extrusion = {"extruded_mm": total, "complete": bool(complete),
+                         "source": ("purge_macro" if total is not None else "unsupported")}
+            if staged:
+                extrusion["pushed_mm"] = done["pushed"]      # 0 or the whole push (one G1)
+            return {"extrusion": extrusion}
+
+        def call(line, step):
+            if on_step is not None:
+                on_step(step)
+            supported[0] = reset_report() if supported[0] else False
+            done["running"] = True
+            if not self._run_bracketed(line, "finish_load", head, op_id,
+                                       failure_data=lambda motion: report(False, motion)):
+                return False
+            done["running"] = False
+            value = current()
+            if value is None:
+                supported[0] = False
+            else:
+                done["extruded"] += value
+            return True
+
+        supported = [report_supported]
+        step_note = None
+        name = self.macros["purge"]
+        if staged:
+            push = push_mm
+            if push is None:
+                load_mm, _problem = self._load_mm(head)
+                push = load_mm or 0.0
+                self._say_once("unmeasured:%s" % head, "openace: %s: load length not measured; using %g mm"
+                               % (self._head_label(head), push))
+            if not call("%s PUSH=%.2f PURGE=0" % (name, float(push)), "push"):
+                return OpResult(True, op_id)
+            done["pushed"] = float(push)
+            if not call("%s PUSH=0 PURGE=%.1f" % (name, purge_mm3), "purge"):
+                return OpResult(True, op_id)
+            if step_down_c and prime_mm3:
+                # The load is done: push and purge ran. A step-down that does not finish is a note on
+                # the completed load, never a load failure (a retry would pull fresh filament back).
+                why = self._step_down(head, float(step_down_c))
+                if not why:
+                    failed = []
+                    if on_step is not None:
+                        on_step("purge")
+                    supported[0] = reset_report() if supported[0] else False
+                    done["running"] = True
+                    if self._run_bracketed("%s PUSH=0 PURGE=%.1f" % (name, float(prime_mm3)), "finish_load",
+                                           head, op_id, quiet=failed):
+                        value = current()
+                        if value is None:
+                            supported[0] = False
+                        else:
+                            done["extruded"] += value
+                    else:
+                        why = failed[0] if failed else "the prime at %.0f did not finish" % float(step_down_c)
+                        supported[0] = False         # a partial prime's extrusion is not known
+                    done["running"] = False
+                if why:
+                    step_note = {"done": False, "target": float(step_down_c), "reason": str(why)}
+                    if self.abort_check():
+                        # A stop or pause stops here: nothing more moves, and the load is not failed.
+                        result = report(True)
+                        if not supported[0]:
+                            result["extrusion"].update(extruded_mm=None, source="unsupported")
+                        self._emit(EventKind.ACTION_DONE, op_id, dict(
+                            {"op": "finish_load", "head": head, "step_down": step_note}, **result))
+                        return OpResult(True, op_id)
+        else:
+            self._say_once("legacy:%s" % name, "openace: purge macro %s takes no PUSH; the push and the purge "
+                           "run as one call with its load_mm, with no step-down to the new temperature" % name)
+            if not call("%s PURGE=%.1f" % (name, purge_mm3), "purge"):
+                return OpResult(True, op_id)
         if not self._run_bracketed(self.macros["wipe"], "finish_load", head, op_id,
                                    failure_data=lambda motion: report(False, motion)):
             return OpResult(True, op_id)
-        self._emit(EventKind.ACTION_DONE, op_id,
-                   dict({"op": "finish_load", "head": head}, **report(True)))
+        result = report(True)
+        if not supported[0]:
+            result["extrusion"].update(extruded_mm=None, source="unsupported")
+        if step_note is not None:
+            result["step_down"] = step_note
+        self._emit(EventKind.ACTION_DONE, op_id, dict({"op": "finish_load", "head": head}, **result))
         return OpResult(True, op_id)
+
+    def _sensor_to_nozzle(self, head):
+        configured = getattr(self.heads.get(head), "sensor_to_nozzle_mm", None)
+        return configured if configured is not None else self.SENSOR_TO_NOZZLE_MM
+
+    def _macro_variables(self, macro):
+        if macro is None:
+            return {}
+        try:
+            values = macro.get_status(self.reactor.monotonic())
+        except Exception:
+            values = getattr(macro, "variables", None)
+        return values if isinstance(values, dict) else {}
+
+    def _say_once(self, key, text):
+        said = self.__dict__.setdefault("_said_once", set())
+        if key not in said:
+            said.add(key)
+            logging.info("%s", text)
+
+    def _step_down(self, head, target):
+        """PURGE-02 §C: set the new filament's temperature and wait for it before the last prime."""
+        primitive = self.host.heater_primitive
+        if primitive is None:
+            return "no verified physical heater primitive: %s" % self.host.heater_routing_reason
+        primitive.heat_physical(self._index(head), target, False)
+        if not self.wait_for_physical_heater(self._extruder_name(head), lambda: bool(self.abort_check())):
+            return "stopped while %s cooled to %.0f" % (self._head_label(head), target)
+        return ""
 
     # ------------------------------------------------------------------ tip shaping (TIP-01)
     def is_shutdown(self):
@@ -1398,6 +1519,10 @@ class KlipperPrinterBase:
                                 % (action, macro, action,
                                    " (%s)" % self.INSTALL_HINT if macro in self.OPENACE_MACROS else ""))
         problems += list(self._load_entry_point_problems(head))
+        measured = self._sensor_to_nozzle(head)
+        if measured is not None and measured > settings["max_extrude_only_distance"]:
+            problems.append("[openace_head %s] sensor_to_nozzle_mm %g exceeds [%s] max_extrude_only_distance %g"
+                            % (head, measured, section, settings["max_extrude_only_distance"]))
         load_mm, problem = self._load_mm(head)
         if problem:
             problems.append(problem)

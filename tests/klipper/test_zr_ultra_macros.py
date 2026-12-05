@@ -122,8 +122,9 @@ def test_purge_commands_load_mm_then_the_purge_volume_in_mm_inside_the_bracket(h
     harness.run("_OPENACE_ZRU_PURGE PURGE=48.1")                     # 48.1 mm^3 / 2.405 = 20.00 mm
     assert harness.lines == ["_OPENACE_ZRU_PURGE PURGE=48.1",
         "SET_GCODE_VARIABLE MACRO=_OPENACE_ZRU_PURGE VARIABLE=openace_extruded_mm VALUE=0"] + \
-        bracket("purge", "G1 E100 F400",
-                "SET_GCODE_VARIABLE MACRO=_OPENACE_ZRU_PURGE VARIABLE=openace_extruded_mm VALUE=100",
+        bracket("purge", "G1 E100.0 F400",
+                "SET_GCODE_VARIABLE MACRO=_OPENACE_ZRU_PURGE VARIABLE=openace_push_mm VALUE=100.0",
+                "SET_GCODE_VARIABLE MACRO=_OPENACE_ZRU_PURGE VARIABLE=openace_extruded_mm VALUE=100.0",
                 "G1 E20.00 F300",
                 "SET_GCODE_VARIABLE MACRO=_OPENACE_ZRU_PURGE VARIABLE=openace_extruded_mm VALUE=120.0000")
     assert harness.e_moves() == [100.0, 20.0]
@@ -152,6 +153,34 @@ def test_purge_refuses_a_cold_hotend_and_a_missing_purge(harness):
     refuses(harness, "_OPENACE_ZRU_PURGE", "not a finite, non-negative volume")
     harness.printer["extruder"]["temperature"] = 100.0
     refuses(harness, "_OPENACE_ZRU_PURGE PURGE=0", "below min_extrude_temp 175")
+
+
+def test_purge_declares_push_support_rev_2():
+    """PURGE-02 §A: openACE calls PUSH/PURGE separately only on a macro that declares this."""
+    variables = MACROS["_OPENACE_ZRU_PURGE"]["variables"]
+    assert "openace_push_mm" in variables and variables["openace_rev"] == 2
+
+
+def test_push_alone_moves_only_the_push(harness):
+    harness.run("_OPENACE_ZRU_PURGE PUSH=37.00 PURGE=0")
+    assert harness.e_moves() == [37.0]
+    assert harness.macros["_OPENACE_ZRU_PURGE"]["variables"]["openace_extruded_mm"] == 37.0
+
+
+def test_purge_with_push_0_moves_only_the_purge(harness):
+    harness.run("_OPENACE_ZRU_PURGE PUSH=0 PURGE=48.1")
+    assert harness.e_moves() == [20.0]
+    assert harness.macros["_OPENACE_ZRU_PURGE"]["variables"]["openace_extruded_mm"] == 20.0
+
+
+@pytest.mark.parametrize("push", ["-1", "x", "nan"])
+def test_a_bad_push_is_refused_before_any_move(harness, push):
+    refuses(harness, "_OPENACE_ZRU_PURGE PUSH=%s PURGE=0" % push, "is not a finite, non-negative length")
+
+
+def test_the_envelope_is_push_plus_purge(harness):
+    harness.run("_OPENACE_ZRU_PURGE PUSH=0 PURGE=2404")                # 999.6 mm: within the limit
+    refuses(harness, "_OPENACE_ZRU_PURGE PUSH=1 PURGE=2404", "PUSH 1.0 + purge 999.6 mm exceeds")
 
 
 # ================================================================== _OPENACE_ZRU_PARK

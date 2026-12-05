@@ -185,3 +185,16 @@ def test_a_loose_strand_marker_is_saved_and_restored():
     fresh = make_store()
     fresh.load_document(doc)
     assert fresh.loaded.strand(head) == Destination(head, "ace0", 1)
+
+
+def test_last_through_is_saved_with_the_store_and_restored():
+    """PURGE-02 §D: persisted, and restored after a restart."""
+    s = make_store()
+    s.loaded.commit_load("h0", HeadLoad.loaded(Destination("h0", "ace0", 0),
+                                               FilamentIdentity("PLA", "#ff0000", 210), Evidence.BOTH))
+    doc = ast.literal_eval(s.to_literal())
+    assert doc["last_through"]["h0"]["color"] == "FF0000"
+    fresh = make_store()
+    assert fresh.load_document(doc) == []
+    assert fresh.loaded.last_through("h0")["material"] == "PLA"
+    assert fresh.loaded.last_through("h1") is None

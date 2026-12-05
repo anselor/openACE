@@ -20,6 +20,8 @@ class PrinterHead:
     extruder: str
     physical_index: int
     toolhead_sensor: Optional[str] = None
+    # PURGE-02: `[openace_head] sensor_to_nozzle_mm` (head sensor trigger to first plastic); None = not measured.
+    sensor_to_nozzle_mm: Optional[int] = None
 
 
 class PrinterHeads:
@@ -236,8 +238,13 @@ class Printer(Protocol):
         """Restore the state `save_tip_state` saved (no move), on every exit; not after a shutdown."""
         ...
 
-    def finish_load(self, head: str, purge_mm3: float, op_id: str) -> OpResult:
-        """Purge `purge_mm3` and wipe after a load. Without it no load completes."""
+    def finish_load(self, head: str, purge_mm3: float, op_id: str, push_mm: Optional[float] = None,
+                    step_down_c: Optional[float] = None, prime_mm3: Optional[float] = None,
+                    on_step=None) -> OpResult:
+        """Push `push_mm` to the nozzle (None: the target's own load length), purge `purge_mm3`, and
+        wipe after a load; with `step_down_c`, then set and wait for that temperature and purge
+        `prime_mm3` there (PURGE-02). `on_step(key)` says "push" and "purge" as each starts. Without
+        it no load completes."""
         ...
 
     def auto_unload_recipe(self, head: str, profile):

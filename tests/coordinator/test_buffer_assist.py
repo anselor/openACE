@@ -22,9 +22,9 @@ def load(r):
 def test_ack_precedes_finish_and_owner_survives_time_and_selection(buffer):
     r = buffer
     original = r['printer'].finish_load
-    def finish(*args):
+    def finish(*args, **kwargs):
         assert r['coord'].buffer_owners['h0']['state'] == 'enabled'
-        return original(*args)
+        return original(*args, **kwargs)
     r['printer'].finish_load = finish
     load(r)
     owner = dict(r['coord'].buffer_owners['h0'])
@@ -48,7 +48,7 @@ def test_no_finish_or_loaded_without_assist_ack(buffer, kind):
             raise RuntimeError('after submission')
         return OpResult(kind != 'reject', op, 'NAK')
     r['unit'].assist = assist
-    r['printer'].finish_load = lambda *a: pytest.fail('finish before ACK')
+    r['printer'].finish_load = lambda *a, **k: pytest.fail('finish before ACK')
     if kind == 'exception':
         with pytest.raises(RuntimeError): r['coord'].select_tool(0)
     else:
@@ -128,9 +128,9 @@ def test_a_disconnected_unit_or_empty_slot_refuses_before_any_printer_motion(buf
 def test_fault_during_finish_never_records_a_loaded_head(buffer):
     r = buffer; c = r['coord']
     original = r['printer'].finish_load
-    def finish(*args):
+    def finish(*args, **kwargs):
         r['clock'].schedule(r['clock'].now() + .1, r['unit'].disconnect)
-        return original(*args)
+        return original(*args, **kwargs)
     r['printer'].finish_load = finish
     assert not c.select_tool(0).ok
     assert r['loaded'].get('h0').state == 'unknown'
@@ -172,9 +172,9 @@ def test_recovery_finishes_owner_after_first_assist_off_rejected(buffer):
 def test_assist_fault_does_not_leave_an_abort_flag_after_terminal_failure(buffer):
     r = buffer; c = r['coord']
     original = r['printer'].finish_load
-    def finish(*args):
+    def finish(*args, **kwargs):
         r['clock'].schedule(r['clock'].now() + .1, r['unit'].disconnect)
-        return original(*args)
+        return original(*args, **kwargs)
     r['printer'].finish_load = finish
     assert not c.select_tool(0).ok
     assert not c.has_aborting_operations() and not c.operation_manager.abort_reason()

@@ -29,6 +29,7 @@ from .unload_only import UnloadOnlyMixin
 from .tip_shaping import TipShapingMixin, default_tip_book
 from .adaptive import AdaptiveSwapMixin
 from .adaptive_flow import AdaptiveFlowMixin
+from .purge import PurgeMixin
 from .slot_distances import SlotDistanceMixin
 from .hub_check import HubCheckMixin, tip_walk
 from .assist import BufferAssistMixin
@@ -70,7 +71,13 @@ class CoordinatorConfig:
     adaptive_auto_retract: bool = True       # over-distance without arrival: pull the fed length back before stopping
     fast_load_speed: int = D.FAST_LOAD_SPEED               # mm/s for the first leg of a load over a remembered route (0 = off)
     fast_load_fraction: float = D.FAST_LOAD_FRACTION         # that leg covers this fraction of the source's remembered arrival distance   # 'assist' = the ACE's auto-advance (holds on resistance); 'feed' = 50 mm checked chunks
-    purge_multiplier: Optional[Callable[[str], float]] = None   # slicer flush multiplier for the head's extruder
+    # PURGE-02: the printer target's minimum prime (every load, unscaled) and Orca's min_flush_vol.
+    purge_minimum_mm3: float = 15.0
+    min_flush_vol_mm3: float = 0.0
+    # PURGE-02 (owner, 2026-12-05): openACE's own multiplier for the purge it computes (outside a print,
+    # or a print change the slicer's table does not cover), per head; None = 1. Never applied to the
+    # slicer's own table purge.
+    purge_multiplier: Optional[Callable[[str], float]] = None
     temp_tolerance: int = D.TEMP_TOLERANCE
     max_temp: float = 300.0
     feed_to_sensor_mm: int = D.FEED_TO_SENSOR_MM
@@ -198,7 +205,7 @@ FAST_LEG_MARGIN_MM = 150
 FAST_LEG_MIN_REMAINING_MM = 300
 
 
-class Coordinator(ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, TipShapingMixin, HeadIdentifyMixin, AutoUnloadMixin, UnloadOnlyMixin, BufferAssistMixin, RecoveryMixin):
+class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, TipShapingMixin, HeadIdentifyMixin, AutoUnloadMixin, UnloadOnlyMixin, BufferAssistMixin, RecoveryMixin):
     @property
     def paused(self):
         return self._pause_port.get_pause() if self._pause_port is not None else self._local_pause
@@ -241,6 +248,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFl
         self.expectations = ExpectationSet()
         self.current_tool = None  # type: Optional[int]
         self._head_tool = {}  # type: Dict[str, Optional[int]]  # per-head: logical tool whose filament is in that head
+        self._purge_plan = None   # PURGE-02: this selection's resolved purge (`resolve_purge`)
         self.last_note = ""   # type: str  # non-failure diagnostic surfaced on the next successful Outcome.reason
         # Always present so the Klipper status object has a stable live field before, during and
         # after a swap.  A completed/failed run remains here until the next selection replaces it.
@@ -491,7 +499,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFl
                 self.loaded.mark_uncertain(head, d, moved=True, identity=identity)
                 operation.finish(Abort(self._no_sensor_text(head, caps)))
                 return ManualLoadResult(False, primed, self._no_sensor_text(head, caps), False)
-            self.loaded.set(head, HeadLoad.loaded(d, identity, Evidence.TOOLHEAD_SENSOR))
+            self.loaded.commit_load(head, HeadLoad.loaded(d, identity, Evidence.TOOLHEAD_SENSOR))
             operation.finish(Abort(reason) if reason else Commit())
             return ManualLoadResult(not bool(reason), primed, reason, True)
         except Exception as original:
@@ -892,11 +900,13 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFl
         why = why or self._buffer_preflight(d)
         if why:
             return Outcome(False, "preflight", why, op)
+        # PURGE-02 §B: resolved once per selection; the preflight and the load use the same plan.
+        self._purge_plan = self.resolve_purge(d.head, ident, self._slicer_change(), tool,
+                                              selection_temperature(ident, self.expectations.get(tool)))
         if self.buffer_owners or self._buffer_required(d):
             exp = self.expectations.get(tool)
             temp = selection_temperature(ident, exp)
-            problems = self._preflight(d, caps, needs_change, old is not None, temp,
-                                       self._purge_for(d.head, tool) or 0.0)
+            problems = self._preflight(d, caps, needs_change, old is not None, temp, self._purge_plan.mm3)
             if problems:
                 return Outcome(False, "preflight", "; ".join(problems), op)
             self._preparing_select = op
@@ -921,7 +931,7 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFl
         # (R-preflight): the capture distance and step, the gate, the purge volume and, through the
         # adapter, the target temperature and the extrude-only distance.
         problems = self._preflight(d, caps, needs_change=needs_change, unloading=old is not None,
-                                   load_temp=load_temp, purge_mm3=self._purge_for(d.head, tool) or 0.0)
+                                   load_temp=load_temp, purge_mm3=self._purge_plan.mm3)
         if problems:
             operation.finish(Abort("; ".join(problems)),
                              after_release=lambda: self._lease_buffer(d.head))
@@ -943,7 +953,9 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFl
                     if not r.ok:
                         return self._fail("heat", "set_temp rejected: %s" % r.reason, op, d.head)
             elif load_temp:
-                r = self.printer.set_temp(d.head, load_temp, op + ":heat")
+                # PURGE-02 §C: a load heats to T_high (the hotter of the old and new filaments).
+                heat = self._purge_plan.t_high if needs_change else load_temp
+                r = self.printer.set_temp(d.head, heat, op + ":heat")
                 if not r.ok:
                     return self._fail("heat", "set_temp rejected: %s" % r.reason, op, d.head)
             snap = self.printer.snapshot()
@@ -972,7 +984,8 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFl
             if self._closed(op):        # I4 (F1): head selection and mount yield to the reactor
                 return self._fail("select", self._closed(op), op, d.head)
             if needs_change:
-                out = self._change_filament(tool, d, ident, load, old, load_temp, op)
+                self._purge_log(d.head, self._purge_plan)
+                out = self._change_filament(tool, d, ident, load, old, self._purge_plan.t_high or load_temp, op)
                 if not out.ok:
                     return out
             elif d.is_direct:
@@ -1375,14 +1388,6 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFl
             problems += [str(p) for p in preflight_load(head, load_temp, purge_mm3,
                                                         capture_mm=caps.capture_mm)]
         return problems
-
-    def _purge_for(self, head: str, tool: int):
-        """The purge volume this load needs, from the head's own provenance (item 2), or None when
-        there is none to consult."""
-        from_tool = self._head_tool.get(head)
-        if from_tool is None:
-            return None
-        return self.expectations.purge_volume(from_tool, tool)
 
     def _quiet_sensor(self, head: str, op: str) -> str:
         """Quiet the destination head's runout sensor for the filament manipulation that follows
@@ -2230,25 +2235,17 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFl
                 token = (d.unit, d.slot, op)
                 self.operation_manager.set_assist_token(d.unit, d.slot, op)
                 self.clock.schedule(self.clock.now() + self.config.assist_max_s, lambda: self._assist_expire(token))
-        from_tool = self._head_tool.get(d.head)   # read BEFORE anything below could clear it for d.head
-        if from_tool is not None:
-            purge = self.expectations.purge_volume(from_tool, tool)
-            scale = self.config.purge_multiplier
-            if purge is not None and scale is not None:
-                try:
-                    factor = float(scale(d.head))
-                    if math.isfinite(factor) and factor >= 0:
-                        purge = purge * factor
-                except Exception:
-                    pass
-        else:
-            purge = None
-            self.last_note = "purge unknown: no provenance"
+        plan = self._purge_plan
+        push = self._push_mm(d.head, caps)
+        step_down = plan.t_new if plan.t_new and plan.t_high > plan.t_new else None
         verify_context = self._begin_load_verification(unit, d, op)
         try:
             finish_load = self._action(
                 "finish_load", d.head, op,
-                lambda sub: self.printer.finish_load(d.head, purge or 0.0, sub))
+                lambda sub: self.printer.finish_load(
+                    d.head, plan.mm3, sub, push_mm=push, step_down_c=step_down,
+                    prime_mm3=self.config.purge_minimum_mm3,
+                    on_step=lambda key: self._progress("step", (key, None))))
         except Exception:
             if verify_context.get("window") is not None:
                 unit.cancel_assist_window(verify_context["window"], "finish_load raised")
@@ -2289,7 +2286,15 @@ class Coordinator(ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFl
         snag = path_check(d.head) if path_check is not None else ""
         if snag:
             return _LoadFailure("finish_load", snag, pause="tangle")
-        self.loaded.set(d.head, HeadLoad.loaded(d, ident or FilamentIdentity(), evidence))
+        self.loaded.commit_load(d.head, HeadLoad.loaded(d, ident or FilamentIdentity(), evidence))
+        step = (getattr(finish_load, "data", None) or {}).get("step_down")
+        if isinstance(step, dict) and step.get("done") is False:
+            # PURGE-02: pushed and purged, so the load stands; only the cool-down prime did not finish.
+            text = ("openace: head %s is loaded and purged, but cooling to %.0f C for the last prime did not "
+                    "finish (%s); the next heat-up sets its temperature" % (
+                        d.head, float(step.get("target") or 0.0), step.get("reason") or "no reason given"))
+            logging.warning("%s", text)
+            self._say_console(text)
         self.loaded.clear_strand(d.head)          # RB-28 P3: filament reached the sensor; the tube is clear
         if self._rb25(d):
             self._distances_save_success(d)

@@ -194,12 +194,24 @@ class PrinterSim:
         self.tip_log.append(("segment", head, op_id, tuple(tuple(m) for m in moves)))
         return self._action("tip_segment", head, op_id, None, 0.1 + sum(abs(m[0]) / m[1] * 60.0 for m in moves))
 
-    def finish_load(self, head: str, purge_mm3: float, op_id: str) -> OpResult:
+    def finish_load(self, head: str, purge_mm3: float, op_id: str, push_mm=None, step_down_c=None,
+                    prime_mm3=None, on_step=None) -> OpResult:
         self.last_purge_mm3 = purge_mm3
+        # PURGE-02: the push, the purge, and the optional step-down prime, as the coordinator asked.
+        self.last_finish = {"head": head, "purge_mm3": purge_mm3, "push_mm": push_mm,
+                            "step_down_c": step_down_c, "prime_mm3": prime_mm3,
+                            "temp": self._temps[head][1] if head in self._temps else None}
+        self.finish_loads = getattr(self, "finish_loads", []) + [self.last_finish]
+        if on_step is not None:
+            on_step("push")
+            on_step("purge")
         extra = None
         report = getattr(self, "finish_load_report", None)
         if report is not None:
             extra = {"extrusion": dict(report)}
+        note = getattr(self, "finish_load_step_down", None)      # PURGE-02: a step-down that did not finish
+        if note is not None:
+            extra = dict(extra or {}, step_down=dict(note))
         return self._action("finish_load", head, op_id, data=extra)
 
     def subscribe(self, callback: Callable[[Event], None]) -> None:

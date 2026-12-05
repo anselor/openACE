@@ -379,9 +379,12 @@ def test_an_adapter_without_extrude_refuses_loads_on_a_head_with_capture_mm(rig,
 def test_a_purge_volume_that_is_not_a_finite_non_negative_number_is_refused(rig, monkeypatch):
     coord = rig["coord"]
     assert coord.select_tool(0).ok
+    coord.config.print_active = lambda: True                             # PURGE-02: the print's table
+    coord.expectations.set_print_filaments([{"material": "PLA", "color": "000000"},
+                                            {"material": "PLA", "color": "280000"}])
     monkeypatch.setattr(coord.expectations, "purge_volume", lambda a, b: float("nan"))
     rig["printer"].calls.clear(); rig["unit"].calls.clear()
-    out = coord.select_tool(1)                                           # same-head swap with provenance
+    out = coord.select_tool(1)                                           # same-head swap, table by filament
     assert_refused_before_selection(rig, out, "purge volume nan for head h0")
 
 
@@ -424,7 +427,7 @@ def test_the_sensor_is_quieted_after_park_and_restored_after_finish_load(rig):
     real_quiet, real_restore = printer.quiet_sensor, printer.restore_sensor
     real_feed = unit.feed
     printer.park = lambda head, op: (order.append("park"), real_park(head, op))[1]
-    printer.finish_load = lambda head, purge, op: (order.append("finish_load"), real_finish(head, purge, op))[1]
+    printer.finish_load = lambda head, purge, op, **k: (order.append("finish_load"), real_finish(head, purge, op, **k))[1]
     printer.quiet_sensor = lambda head: (order.append("quiet"), real_quiet(head))[1]
     printer.restore_sensor = lambda head: (order.append("restore"), real_restore(head))[1]
     unit.feed = lambda slot, mm, t, op: (order.append("feed"), real_feed(slot, mm, t, op))[1]
@@ -473,7 +476,7 @@ def test_restore_runs_on_every_failure_path(rig, monkeypatch, break_it):
 def test_restore_runs_when_the_flow_raises(rig, monkeypatch):
     coord, printer = rig["coord"], rig["printer"]
 
-    def boom(head, purge_mm3, op_id):
+    def boom(head, purge_mm3, op_id, **kwargs):
         raise RuntimeError("printer exploded during finish_load")
     monkeypatch.setattr(printer, "finish_load", boom)
     with pytest.raises(RuntimeError):

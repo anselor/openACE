@@ -586,17 +586,6 @@ class UnitRuntime:
 def build_coordinator(host, printer_adapter, units, clock, bridge):
     """Assemble the phase-1 coordinator around real drivers and a real printer adapter."""
     from openace.model.labels import slot_label, slot_words
-    def _flush_multiplier(host, head):
-        """Orca's per-extruder flush multiplier for the head that purges (1.0 when unknown)."""
-        values = getattr(host, "_flush_multipliers", None) or []
-        try:
-            index = host.store.topology.heads[head].extruder_index
-        except Exception:
-            index = 0
-        if not values:
-            return 1.0
-        return float(values[index] if index < len(values) else values[0])
-
     def read_distances(destination, fingerprint):
         return host.store.read_slot_distances(destination, fingerprint)
 
@@ -620,8 +609,10 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
     # were always part of the fingerprint.
     def _geometry(cfg, drop=("feed_speed", "retract_speed", "name")):
         items = cfg.__dict__ if hasattr(cfg, "__dict__") else (dict(cfg) if isinstance(cfg, dict) else {"v": cfg})
+        # PURGE-02: `sensor_to_nozzle_mm` and `purge_multiplier` are not route geometry: never in it.
         return sorted((k, str(v)) for k, v in items.items()
-                      if k not in drop and not (k == "extruder_index" and v is None))
+                      if k not in drop and k not in ("sensor_to_nozzle_mm", "purge_multiplier")
+                      and not (k == "extruder_index" and v is None))
     fingerprint = json.dumps({
         "heads": [_geometry(c) for c in (getattr(host, "_head_cfgs", ()) or ())],
         "units": [_geometry(c) for c in (getattr(host, "_unit_cfgs", ()) or ())],
@@ -640,7 +631,11 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
                                    host.lifecycle._print_state() == "printing" or getattr(host, "_resuming", False)),
                                job_active=lambda: bool(getattr(host, "job_active", False)),
                                progress=getattr(host, "_progress_event", None),
-                               purge_multiplier=lambda head: _flush_multiplier(host, head),
+                               purge_minimum_mm3=host.target.purge_minimum_mm3,
+                               purge_multiplier=lambda head: next(
+                                   (c.purge_multiplier for c in (getattr(host, "_head_cfgs", ()) or ())
+                                    if c.id == head), 1.0),
+                               min_flush_vol_mm3=host.target.min_flush_vol_mm3,
                                adaptive_config_fingerprint=fingerprint,
                                adaptive_timeout_s=host.config.adaptive_timeout_s,
                                adaptive_probe_s=host.config.adaptive_probe_s,

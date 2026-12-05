@@ -46,6 +46,7 @@ the labels ("ACE A is disconnected", "Slot A2 is not feeding").
 | `units[]` | list | `id`, `label` (the unit's display letter, `"A"`), `name`, `connected`, `dryer` (has one), `slots[]`. |
 | `units[].slots[]` | list | `index`, `label` (`"A2"`: the unit's letter and the 1-based slot number), `present` (true / false / null = unknown or unit disconnected), `head` (the physical head this slot's tube goes to, or null; independent of any tool), `position` (feature `slot_position`, see below), `tip_profile` (feature `tip_profiles`: the tip profile chosen for this slot, or null), and the filament summary `material`, `color`, `name`, `vendor`, `temp`. |
 | `heads[]` | list | `id`, `feed` (`unit` when a filament unit slot is assigned to the head, `direct` when it is fed by hand; was `ace` before 2026-11-28), `state`, `source`, `source_label` (`"A2"` when `source` is a unit slot; null for a hand-fed head or no source), `sensor` (head filament sensor: true / false / null), `can`, and the filament summary of what it holds. |
+| `heads[].last_through` | object | PURGE-02 (2026-12-05): the filament last through this head's nozzle, which its next load purges from: `{material, color ("#RRGGBB"), additional_colors (list of "#RRGGBB"), appearance, nozzle_temp, known}`. Kept through an unload (the residue is still in the nozzle). Unknown (filament openACE did not load, a record that could not be saved, or none yet): every field null and `known` false. |
 | `heads[].state` | string | `loaded`, `empty`, `in_transit` (a change is under way or was interrupted; `source` names the only filament that can be in the head; a load of a measured (RB-25) slot that failed after pulling its filament back, with the head sensor reading clear and the slot's position known within a narrow range, leaves the head `empty`, 2026-12-02), `unknown`. |
 | `heads[].can` | list | Actions the backend will accept for this head now. `["load", "unload"]` for an ACE-fed `in_transit` head (a Load of the same slot feeds it on; a Load of any other slot of the head first brings the interrupted filament back and withdraws it clear of the hub, then loads; Unload withdraws it); `["unload"]` for a `loaded` one whose sensor does not read clear; else `[]`. An `empty` head accepts a load as before (not listed here). This is the admission fact for a screen: do not also gate on the legacy `openace.loaded[].verified`. A load remembered across a restart is corroborated against the head sensor by openACE when the operation starts. |
 | `tools` | object | The CONFIGURED map: tool number (string) to `{head, source}`, plus `blocked` when the route cannot be selected now. `blocked` is omitted when usable. |
@@ -105,7 +106,8 @@ release; a screen guards its calls on the command being registered.
 - While running (feature `step_message`, 2026-12-02), `message` says what is happening now, in labels:
   "Homing", "Picking up Head 4", "Moving Head 4 to the purge position", "Heating Head 4", "Unloading
   A2 from Head 4", "Shaping the tip", "Pulling B1 back to ACE B", "Feeding B1 to Head 4", "Loading B1
-  into Head 4", "Purging" (and for a `detail`: "Pushing B1 again", "Moving Head 4 to another feed
+  into Head 4", "Pushing B1 to the nozzle of Head 4" (PURGE-02, 2026-12-05: the measured push that opens
+  the `purge` phase), "Purging" (and for a `detail`: "Pushing B1 again", "Moving Head 4 to another feed
   position", "Moving Head 4 back to the purge position", and during a hub check "Checking B2" for each
   slot it probes). `""` while running means openACE has no
   sentence for this moment: show the active phase's name. The text is cleared whenever a phase starts,
@@ -113,7 +115,7 @@ release; a screen guards its calls on the command being registered.
   of your own.
 - `step` (optional string, 2026-12-02) is the key of that sentence, present only while running and
   only with a non-empty `message`: `homing`, `pick_up`, `park`, `heat`, `unload`, `tip_shape`,
-  `pull_back`, `feed`, `repush`, `reposition`, `return`, `hub_check`, `capture`, `purge`. For localizing; ignore
+  `pull_back`, `feed`, `repush`, `reposition`, `return`, `hub_check`, `capture`, `push`, `purge`. For localizing; ignore
   values you do not know and show `message`.
 - `detail` (optional string) says what the active phase is doing when that is more than its name: `"repush"` (a stalled feed backed off 50 mm and is pushing again), `"pull_back"` (a failed attempt's filament is returning to the unit before the next attempt), `"reposition"` (the head is moving to another feed position), `"return"` (the head is coming back to the purge position), `"hub_check"` (a load stopped near the hub of a head several slots feed: the head's other slots are each fed forward and back, one at a time). Absent otherwise; it clears when the phase changes. Ignore values you do not know.
 - `stopping` (optional, `true`) is present only while a requested stop is waiting for the pull-back to finish (see Stop below): say "Stopping after the pull-back". Absent otherwise, and never on a finished row.
@@ -128,7 +130,7 @@ release; a screen guards its calls on the command being registered.
   It ends `complete`, or `paused` with the reason (the attention row then has `heater_not_ready`).
 
 Fixtures: `openace_progress.idle.json`, `.running.json`, `.retry.json` (second attempt after a
-pull-back), `.paused.json`, `.complete.json`.
+pull-back), `.paused.json`, `.complete.json`, `.push.json` (the `push` step of the purge phase).
 
 A slot whose `present` is false carries empty filament fields in `openace_ui`: an empty slot holds
 nothing. The last filament's details stay on record and are offered by `openace_editor` (the slot's

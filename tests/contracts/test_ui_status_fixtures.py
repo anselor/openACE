@@ -39,9 +39,14 @@ def check(name, content, revision):
 def test_openace_ui_fixtures(ui_rig):
     loaded = ui_rig["store"].loaded
     loaded.set("h0", HeadLoad.loaded(Destination("h0"), RED, Evidence.TOOLHEAD_SENSOR))
-    loaded.set("h1", HeadLoad.loaded(G, GREEN, Evidence.BOTH))
+    loaded.commit_load("h1", HeadLoad.loaded(G, GREEN, Evidence.BOTH))
     idle = check("openace_ui.idle.json", scene(ui_rig), 7)
     assert idle["busy"] is None and idle["attention"] is None
+    # PURGE-02 §D: the filament last through each nozzle; unknown is all null and known false.
+    rows = {h["id"]: h for h in idle["heads"]}
+    assert rows["h1"]["last_through"] == {"material": "PLA", "color": "#008060", "additional_colors": [],
+                                          "appearance": None, "nozzle_temp": 220, "known": True}
+    assert rows["h0"]["last_through"]["known"] is False and rows["h0"]["last_through"]["color"] is None
     assert idle["tools"]["1"] == {"head": "h1", "source": "ace0:0"}      # usable: no `blocked` key
 
     loaded.mark_in_transit("h1", T, TEAL)

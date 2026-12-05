@@ -25,14 +25,14 @@ def inlet_during_finish_load(rig, *readings):
     printer, unit = rig["printer"], rig["unit"]
     real = printer.finish_load
 
-    def finish_load(head, purge_mm3, op_id):
+    def finish_load(head, purge_mm3, op_id, **kwargs):
         printer.unit_calls_at_finish_load = len(unit.calls)
         for value in readings:
             if value is None:
                 printer._sensors[head] = None          # the configured sensor stops answering
             else:
                 printer.set_sensor(head, value)
-        return real(head, purge_mm3, op_id)
+        return real(head, purge_mm3, op_id, **kwargs)
     printer.finish_load = finish_load
 
 

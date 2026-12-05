@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, Optional
 
 from ..domain.identity import FilamentIdentity
+from ..domain.purge_rule import normalise_colour, status_colour
 from .topology import Destination
 
 
@@ -34,6 +35,26 @@ def destination_key(d: Destination) -> str:
 
 
 VERIFIED = (Evidence.ACE_ONLY, Evidence.TOOLHEAD_SENSOR, Evidence.BOTH)
+
+
+def last_through_record(identity: Optional[FilamentIdentity]) -> dict:
+    """PURGE-02 §D: what a load leaves in the nozzle, from its identity (colour normalised once)."""
+    identity = identity or FilamentIdentity()
+    temp = identity.nozzle_temp
+    return {"material": identity.material or None, "color": normalise_colour(identity.color),
+            "additional_colors": [], "appearance": None,
+            "nozzle_temp": temp if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp > 0
+            else None}
+
+
+def last_through_status(record: Optional[dict]) -> dict:
+    """`openace_ui.heads[].last_through`: JSON only; all null and `known: false` when unknown."""
+    if record is None:
+        return {"material": None, "color": None, "additional_colors": None, "appearance": None,
+                "nozzle_temp": None, "known": False}
+    return {"material": record.get("material"), "color": status_colour(record.get("color")),
+            "additional_colors": ["#" + c for c in record.get("additional_colors") or []],
+            "appearance": record.get("appearance"), "nozzle_temp": record.get("nozzle_temp"), "known": True}
 
 
 #: Why an in-transit record exists when it is not an interrupted change (see HeadLoad.cause).
@@ -106,6 +127,38 @@ class LoadedRegistry:
         # head's tube ({"unit", "slot"}). While it stands, every incoming load on the head is probed
         # first; only filament reaching the head's sensor clears it.
         self._strands = {}  # type: Dict[str, dict]
+        # PURGE-02: per head, the filament last through its nozzle (`last_through_record`), kept through
+        # unload because its residue is still there; absent = unknown.
+        self._last_through = {}  # type: Dict[str, dict]
+
+    # ----- the filament last through the nozzle (PURGE-02) -----
+    def last_through(self, head: str) -> Optional[dict]:
+        record = self._last_through.get(head)
+        return dict(record) if record is not None else None
+
+    def last_through_records(self) -> Dict[str, dict]:
+        return {h: dict(v) for h, v in self._last_through.items()}
+
+    def restore_last_through(self, records: Dict[str, dict]) -> None:
+        """Loaded from disk: no persistence call."""
+        self._last_through = {h: dict(v) for h, v in (records or {}).items() if h in self._loads}
+
+    def commit_load(self, head: str, load: HeadLoad):
+        """A verified load commit: the record and its `last_through` are saved in one write. A failed
+        save leaves `last_through` unknown, never stale. Returns the owner's answer."""
+        self._last_through[head] = last_through_record(load.identity)
+        result = self._replace(head, load, interrupted=True)
+        if result is False:
+            self._last_through.pop(head, None)
+        return result
+
+    def forget_last_through(self, head: str):
+        """Filament openACE did not load is in the head: what went through before is unknown. Saved at
+        once, by itself: a load record set right after may be unchanged and save nothing. Returns the
+        owner's answer (None when there was nothing to forget)."""
+        if self._last_through.pop(head, None) is None:
+            return None
+        return self._notify_parked(head)
 
     # ----- parked filament (RB-25) -----
     def parked(self, d: Destination) -> Optional[dict]:

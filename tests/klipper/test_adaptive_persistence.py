@@ -64,7 +64,9 @@ def test_the_learned_clearance_fingerprint_is_unchanged_by_the_unset_extruder_in
     r = rig()
     host = r.obj
     def old_geometry(cfg, drop=("feed_speed", "retract_speed", "name")):
-        items = {f.name: getattr(cfg, f.name) for f in fields(cfg) if f.name != "extruder_index"}
+        # PURGE-02: sensor_to_nozzle_mm is not route geometry either; it never enters the fingerprint.
+        items = {f.name: getattr(cfg, f.name) for f in fields(cfg)
+                 if f.name not in ("extruder_index", "sensor_to_nozzle_mm", "purge_multiplier")}
         return sorted((k, str(v)) for k, v in items.items() if k not in drop)
     expected = json.dumps({
         "heads": [old_geometry(c) for c in host._head_cfgs],
@@ -75,6 +77,7 @@ def test_the_learned_clearance_fingerprint_is_unchanged_by_the_unset_extruder_in
     actual = host.coordinator.config.adaptive_config_fingerprint
     assert actual == expected
     assert "extruder_index" not in actual and "dock_sensor" in actual and "usb_path" in actual
+    assert "sensor_to_nozzle_mm" not in actual
 
 
 def test_the_route_fingerprint_hashes_the_historical_head_repr_while_extruder_index_is_unset(rig):
@@ -92,3 +95,10 @@ def test_the_route_fingerprint_hashes_the_historical_head_repr_while_extruder_in
     from openace.model.topology import Destination
     parts = dict(r.obj.coordinator._adaptive_fingerprint_parts(Destination("h0", "ace0", 0)))
     assert "physical_index" not in parts["heads"]
+
+
+def test_purge_multiplier_reaches_the_coordinator_and_stays_out_of_the_fingerprint(rig):
+    """PURGE-02: per head, default 1; not route geometry."""
+    r = rig()
+    assert r.obj.coordinator.config.purge_multiplier("h0") == 1.0
+    assert "purge_multiplier" not in r.obj.coordinator.config.adaptive_config_fingerprint

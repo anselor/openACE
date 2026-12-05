@@ -30,6 +30,14 @@
       "color": "",
       "feed": "direct",
       "id": "h0",
+      "last_through": {
+        "additional_colors": null,
+        "appearance": null,
+        "color": null,
+        "known": false,
+        "material": null,
+        "nozzle_temp": null
+      },
       "material": "",
       "name": "",
       "sensor": true,
@@ -47,6 +55,14 @@
       "color": "#00CCCC",
       "feed": "unit",
       "id": "h1",
+      "last_through": {
+        "additional_colors": null,
+        "appearance": null,
+        "color": null,
+        "known": false,
+        "material": null,
+        "nozzle_temp": null
+      },
       "material": "PLA",
       "name": "ELEGOO PLA Teal",
       "sensor": true,

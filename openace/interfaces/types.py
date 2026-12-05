@@ -365,6 +365,9 @@ class HeadCapabilities:
     #: `[openace_head] capture_step_mm`: the largest COMMANDED relative displacement between the ACE
     #: and the extruder during capture, 1..10.
     capture_step_mm: int = 5
+    #: PURGE-02: `[openace_head] sensor_to_nozzle_mm`, the measured length from the head sensor's
+    #: trigger to first plastic; None = not measured (the purge macro's `load_mm` is pushed instead).
+    sensor_to_nozzle_mm: Optional[int] = None
     #: Track 1 I6 hook (track 5 owns the contract): the target declares that its purge may legitimately
     #: clear the inlet, so a clear reading at the load's commit is an expected transition. Default and
     #: every shipped target: not declared, and a clear inlet after the purge refuses the verified commit.

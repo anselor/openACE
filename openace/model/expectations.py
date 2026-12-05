@@ -36,11 +36,17 @@ class ExpectationSet:
         self.declared = declared
         self._tools = {}  # type: Dict[int, ToolExpectation]
         self._purge = None  # type: Optional[List[List[float]]]
+        # PURGE-02: the slicer's per-extruder flush multipliers and the print's filaments by tool
+        # ({"material", "color" normalised}); both belong to this job only.
+        self.flush_multipliers = []  # type: List[float]
+        self.print_filaments = []  # type: List[dict]
 
     def reset(self, declared: bool) -> None:
         self.declared = declared
         self._tools = {}
         self._purge = None
+        self.flush_multipliers = []
+        self.print_filaments = []
 
     def set(self, exp: ToolExpectation) -> None:
         self._tools[exp.tool] = exp
@@ -48,8 +54,24 @@ class ExpectationSet:
     def get(self, tool: int) -> Optional[ToolExpectation]:
         return self._tools.get(tool)
 
-    def set_purge_volumes(self, matrix: List[List[float]]) -> None:
-        self._purge = [list(row) for row in matrix]
+    def set_purge_volumes(self, matrix: Optional[List[List[float]]], multipliers=None) -> None:
+        if matrix is not None:
+            self._purge = [list(row) for row in matrix]
+        if multipliers is not None:
+            self.flush_multipliers = [float(m) for m in multipliers]
+
+    def set_print_filaments(self, filaments) -> None:
+        """The print's filaments in tool order, each {"material", "color"}; colours normalised once."""
+        from ..domain.purge_rule import normalise_colour
+        self.print_filaments = [{"material": (f or {}).get("material") or None,
+                                 "color": normalise_colour((f or {}).get("color"))} for f in filaments]
+
+    def flush_multiplier(self, index: int) -> float:
+        """The multiplier of physical extruder `index`; its own entry, else the first, else 1."""
+        values = self.flush_multipliers
+        if not values:
+            return 1.0
+        return float(values[index] if 0 <= index < len(values) else values[0])
 
     def purge_volume(self, from_tool: int, to_tool: int) -> Optional[float]:
         if self._purge is None:

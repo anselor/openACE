@@ -251,7 +251,7 @@ def test_t37_a_saved_plan_resumes_after_a_restart(rig, monkeypatch, clock, tmp_p
     r.run("OPENACE_DRY UNIT=ace0 HUMIDITY=20")
     tick(r, driver, 30)
     doc = saved_doc(r)
-    assert doc["features"] == 10 and doc["drying"]["plans"]["ace0"]["phase"] == "drying"
+    assert doc["features"] == 11 and doc["drying"]["plans"]["ace0"]["phase"] == "drying"
     # A fresh host loading that record: the plan resumes on its first tick.
     r.obj._drying_plans.clear()
     r.obj.store.drying = doc["drying"]

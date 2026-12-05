@@ -39,7 +39,7 @@ MAIN_KEYS = ("printer_adapter", "max_virtual_tools", "own_tool_commands", "stock
              "assisted_reverse_step_mm", "fast_load_speed", "fast_load_fraction", "feed_to_sensor_mm",
              "hold_resume_commands")
 HEAD_KEYS = ("extruder", "feed", "toolhead_sensor", "nozzle", "dock_sensor", "capture_mm",
-             "capture_step_mm", "extruder_index")
+             "capture_step_mm", "extruder_index", "sensor_to_nozzle_mm", "purge_multiplier")
 UNIT_KEYS = ("generation", "usb_serial", "usb_path", "slots", "assist_mode",
              "stop_survives_disconnect", "feed_speed", "retract_speed", "max_feed_mm")
 PATH_KEYS = ("path_clear_mm", "unload_mode", "feeder_hold_mm", "feeder_to_inlet_mm")
@@ -136,6 +136,12 @@ class HeadConfig:
     # 0..heads-1: tool-command takeover scans T0..T<heads-1>, and a sparse or duplicate index would
     # inherit that assumption silently.
     extruder_index: Optional[int] = None
+    # PURGE-02: the measured length from the head sensor's trigger to first plastic, 10..150; None =
+    # not measured, and a load pushes the purge macro's `load_mm` instead.
+    sensor_to_nozzle_mm: Optional[int] = None
+    # PURGE-02 (owner, 2026-12-05): scales openACE's own computed purge on this head (outside a print,
+    # or a print change the slicer's table does not cover); never the slicer's table purge. 0.01..10.
+    purge_multiplier: float = 1.0
 
 
 @dataclass
@@ -359,7 +365,12 @@ def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: 
                                               v.get("capture_step_mm", CAPTURE_STEP_DEFAULT_MM),
                                               1, CAPTURE_STEP_MAX_MM),
                                     (None if v.get("extruder_index") is None
-                                     else _whole_mm(section, "extruder_index", v.get("extruder_index"), 0, 15))))
+                                     else _whole_mm(section, "extruder_index", v.get("extruder_index"), 0, 15)),
+                                    (None if v.get("sensor_to_nozzle_mm") is None
+                                     else _whole_mm(section, "sensor_to_nozzle_mm",
+                                                    v.get("sensor_to_nozzle_mm"), 10, 150)),
+                                    _fraction(section, "purge_multiplier", v.get("purge_multiplier", 1.0),
+                                              0.01, 10.0)))
     _check_physical_indices(head_cfgs)
     unit_cfgs = []  # type: List[UnitConfig]
     for uid, v in units.items():

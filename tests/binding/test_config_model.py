@@ -180,3 +180,38 @@ def test_declaring_how_a_head_is_fed_is_refused_by_name():
     with pytest.raises(ConfigError, match="feed no longer exists"):
         parse_config({"printer_adapter": "zr_ultra"},
                      {"h0": {"extruder": "extruder", "feed": "ace"}}, base()[2])
+
+
+def test_the_zr_ultra_target_states_its_purge_minimum_and_min_flush_vol():
+    """PURGE-02 §G: the minimum prime and Orca's min_flush_vol are target numbers, not core ones."""
+    from openace.binding.target import resolve_target
+    from tests.klipper.loader import load_extra
+    target = load_extra("openace_adapter_zr_ultra").ZrUltraAdapter().target_defaults()
+    resolved = resolve_target(parse_config(*base())[0], target)
+    assert (resolved.purge_minimum_mm3, resolved.min_flush_vol_mm3) == (15.0, 0.0)
+
+
+def test_sensor_to_nozzle_is_absent_by_default_and_a_whole_length_in_10_to_150():
+    """PURGE-02 §A: the measured head-sensor-to-first-plastic length, read like capture_mm."""
+    _cfg, heads, _units = parse_config(*base())
+    assert heads[0].sensor_to_nozzle_mm is None
+    main, heads, units = base()
+    heads["h0"] = dict(heads["h0"], sensor_to_nozzle_mm=" 62 ")
+    assert parse_config(main, heads, units)[1][0].sensor_to_nozzle_mm == 62
+    for bad in ("9", "151", "62.5", "x"):
+        heads["h0"] = dict(heads["h0"], sensor_to_nozzle_mm=bad)
+        with pytest.raises(ConfigError, match="sensor_to_nozzle_mm"):
+            parse_config(main, heads, units)
+
+
+def test_purge_multiplier_is_per_head_positive_and_defaults_to_1():
+    """PURGE-02 (owner, 2026-12-05): scales openACE's own computed purge on that head."""
+    _cfg, heads, _units = parse_config(*base())
+    assert heads[0].purge_multiplier == 1.0
+    main, heads, units = base()
+    heads["h0"] = dict(heads["h0"], purge_multiplier=" 1.25 ")
+    assert parse_config(main, heads, units)[1][0].purge_multiplier == 1.25
+    for bad in ("0", "-1", "nan", "inf", "x"):
+        heads["h0"] = dict(heads["h0"], purge_multiplier=bad)
+        with pytest.raises(ConfigError, match="purge_multiplier"):
+            parse_config(main, heads, units)

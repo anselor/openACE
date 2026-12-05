@@ -99,3 +99,12 @@ def test_manual_prime_callback_can_finish_operation_without_a_stale_handle_write
     assert not result.ok and not result.loaded
     assert not any(row.state == 'active' for row in c.operation_manager.statuses())
     assert p.operation_s is None
+
+
+def test_a_completed_hand_load_sets_last_through(rig):
+    """PURGE-02 §D: OPENACE_LOAD_DIRECT DONE=1 is a verified load commit."""
+    c = rig['coord']
+    assert c.prepare_direct('h2', 250).ok
+    assert c.complete_direct('h2', 20, 10).ok
+    assert c.loaded.last_through('h2') == {"material": "ABS", "color": "101010", "additional_colors": [],
+                                           "appearance": None, "nozzle_temp": 250}

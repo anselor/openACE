@@ -920,7 +920,8 @@ class OpenACE:
         clock = self.runtime.ReactorClock(self.reactor)
         self.printer_actions = self.adapter.make_printer(
             self, ready_band_c=self.config.ready_band_c,
-            heads=PrinterHeads(PrinterHead(h.id, h.extruder, h.extruder_index, h.toolhead_sensor)
+            heads=PrinterHeads(PrinterHead(h.id, h.extruder, h.extruder_index, h.toolhead_sensor,
+                                           self._sensor_to_nozzle_mm().get(h.id))
                                for h in self.store.topology.heads.values()),
             dock_sensors=self._dock_sensors(), fallback_poll_hz=self.config.sensor_fallback_hz,
             macros=dict(self.target.macros),
@@ -1673,6 +1674,10 @@ class OpenACE:
             if name:
                 sensors[cfg.id] = name
         return sensors
+
+    def _sensor_to_nozzle_mm(self):
+        """PURGE-02: per-head `[openace_head] sensor_to_nozzle_mm`, the measured push; None = not measured."""
+        return dict((cfg.id, cfg.sensor_to_nozzle_mm) for cfg in self._head_cfgs)
 
     def _capture_mm(self):
         """Per-head `[openace_head] capture_mm` (inlet switch to gear nip, D6): the capture distance
@@ -3696,7 +3701,7 @@ class OpenACE:
                                        "then try again" % head.id))
         d = Destination(head.id)
         identity = self.store.identities.get(head.id) or FilamentIdentity()
-        if self.store.loaded.set(head.id, HeadLoad.loaded(d, identity, Evidence.TOOLHEAD_SENSOR)) is False:
+        if self.store.loaded.commit_load(head.id, HeadLoad.loaded(d, identity, Evidence.TOOLHEAD_SENSOR)) is False:
             raise gcmd.error("openace: head %s holds filament, but the record could not be saved" % head.id)
         gcmd.respond_info("openace: %s recorded loaded by hand (sensor reads filament)" % head.id)
 
