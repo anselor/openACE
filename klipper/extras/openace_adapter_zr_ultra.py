@@ -113,7 +113,10 @@ class ZrUltraAdapter:
             dock_sensor=self.dock_sensor_default,
             # PURGE-02 (lead defaults, 2026-12-05): every load purges at least 15 mm^3; no cutter, so
             # Orca's min_flush_vol is 0 (the measured push fills the nozzle).
-            purge_minimum_mm3=15.0, min_flush_vol_mm3=0.0)
+            # Default purge_multiplier from the owner's FastPurge calibration (2026-12-05, Head 4): black
+            # to clear PLA ran clean after 5-6 lines of 24.4 mm^3 plus the ~30 mm^3 already purged, so
+            # ~176 mm^3; x1.2 margin / 560 (the rule's black-to-white, same material) = 0.38.
+            purge_minimum_mm3=15.0, min_flush_vol_mm3=0.0, purge_multiplier=0.38)
 
     def make_printer(self, host, **kwargs):
         """The motion half lives in openace_printer_zr_ultra.py; this keeps `printer_adapter: zr_ultra`

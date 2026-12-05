@@ -57,7 +57,7 @@ def test_restart_loaded_clear_is_recorded_empty_without_promoting_history(rig):
     assert loaded.get('h0').verified_empty and loaded.get('h0').destination is None
     p.set_sensor('h0', True)
     report = c.recover('h0')
-    assert not report.ok, report
+    assert report.ok, report                              # AUD-05 A12: noted; P1 identifies it later
     assert loaded.get('h0').state == 'unknown' and not loaded.get('h0').verified
 
 

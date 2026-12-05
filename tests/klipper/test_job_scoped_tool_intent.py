@@ -39,6 +39,40 @@ def spy_on_selection(r, monkeypatch):
     return calls
 
 
+def mount_head_two(r):
+    """Head 2 on the carriage: its extruder active, it out of its dock and Head 1 docked."""
+    r.printer.lookup_object('toolhead').set_extruder('extruder1')
+    r.printer.lookup_object('filament_switch_sensor docked1').set(False)
+    r.printer.lookup_object('filament_switch_sensor docked0').set(True)
+
+
+def test_a_hand_fed_head_that_is_not_mounted_stays_paused_with_a_notice(rig, tmp_path, monkeypatch):
+    """Review of batch 2 (D2): with no tool target, the printer's resume gets the print only when the
+    active head is mounted."""
+    r = rig()
+    r.setup_map()
+    pr, events, path = start(r, tmp_path)
+    gcode = r.printer.lookup_object('gcode')
+    sd = r.printer.lookup_object('virtual_sdcard')
+    mount_head_two(r)
+    r.printer.lookup_object('filament_switch_sensor filament1').set(True)
+    r.run('SDCARD_PRINT_FILE FILENAME="%s"' % path)
+    sd.run_sd_line(gcode, 'G1 X20 Y30 Z5')
+    r.run('PAUSE')
+    r.printer.lookup_object('filament_switch_sensor docked1').set(True)     # Head 2 back in its dock
+    before = len(gcode.responses)
+    r.run('RESUME')
+    said = gcode.responses[before:]
+    assert pr.is_paused and 'vendor_resume' not in events, said
+    shown = attention(r)
+    assert shown is not None and shown['head'] == 'h1' and shown['resume'] is True, shown
+    assert 'Head 2' in shown['message'] and 'carriage' in shown['message'], shown
+    assert 'h1' not in shown['message']
+    r.printer.lookup_object('filament_switch_sensor docked1').set(False)    # picked up again
+    r.run('RESUME')
+    assert not pr.is_paused and events.count('vendor_resume') == 1, '\n'.join(gcode.responses[-8:])
+
+
 def attention(r):
     return r.obj._ui_content()['attention']
 
@@ -240,7 +274,6 @@ def test_a_runout_with_no_known_reload_target_never_resumes_by_itself(rig, tmp_p
     assert any(NO_FILAMENT_1 in m for m in gcode.responses[before:]), gcode.responses[before:]
 
 
-@pytest.mark.xfail(strict=True, reason="Next batch: audit item 12, a hand-fed head recorded empty then refilled is refused ('record and sensor contradict') instead of trusting the head sensor.")
 def test_a_hand_fed_head_that_was_emptied_stays_paused_and_resumes_once_it_reads_filament(rig, tmp_path, monkeypatch):
     """A print on a hand-fed head, with no T of its own. The sensor reading filament is enough."""
     r = rig()
@@ -249,7 +282,7 @@ def test_a_hand_fed_head_that_was_emptied_stays_paused_and_resumes_once_it_reads
     gcode = r.printer.lookup_object('gcode')
     sd = r.printer.lookup_object('virtual_sdcard')
     sensor = r.printer.lookup_object('filament_switch_sensor filament1')
-    r.printer.lookup_object('toolhead').set_extruder('extruder1')
+    mount_head_two(r)
     sensor.set(True)                                     # loaded by hand before the print
     r.run('SDCARD_PRINT_FILE FILENAME="%s"' % path)
     sd.run_sd_line(gcode, 'G1 X20 Y30 Z5')
@@ -273,14 +306,13 @@ def test_a_hand_fed_head_that_was_emptied_stays_paused_and_resumes_once_it_reads
     assert r.printer.lookup_object('gcode_move').gcode_position[:2] == [7., 8.]
 
 
-@pytest.mark.xfail(strict=True, reason='Next batch: audit items 12/22, hand-fed head readiness (material not set, mount) refuses Resume.')
 def test_a_hand_fed_head_that_reads_filament_resumes_through_the_printer(rig, tmp_path, monkeypatch):
     r = rig()
     r.setup_map()
     pr, events, path = start(r, tmp_path)
     gcode = r.printer.lookup_object('gcode')
     sd = r.printer.lookup_object('virtual_sdcard')
-    r.printer.lookup_object('toolhead').set_extruder('extruder1')
+    mount_head_two(r)
     r.printer.lookup_object('filament_switch_sensor filament1').set(True)
     r.run('SDCARD_PRINT_FILE FILENAME="%s"' % path)
     sd.run_sd_line(gcode, 'G1 X20 Y30 Z5')
@@ -306,8 +338,7 @@ def test_a_recovered_print_that_has_run_no_tool_yet_resumes_on_the_heads_filamen
     ps.set_current_file('recovered.gcode')
     ps.note_start()                                      # active, not started through openACE
     r.obj._reconcile_print_state()
-    assert r.obj.get_status(0)['job']['state'] == 'unestablished'
-    r.run('OPENACE_JOB_MAP DEFAULT=1')
+    assert r.obj.get_status(0)['job']['restored_from'] == 'default_map'   # AUD-05 A5: nothing to type
     r.printer.lookup_object('extruder').get_heater().set_temp(210)
     r.run('PAUSE')
     assert pr.is_paused and r.obj.resume_transaction.pending.required_tool == 0

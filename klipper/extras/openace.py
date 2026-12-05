@@ -317,8 +317,8 @@ class OpenACE:
 
     def _resume_tool(self):
         """The tool this print must have when it continues: the one it selected itself, or else the
-        tool for what its active head is recorded as holding (or as having held while a change was cut
-        short). Never another print's selection and never a guess (review 2026-11-29: with neither, a
+        tool for what its active head is recorded as holding from a unit (or as having held while a
+        change was cut short). Never another print's selection and never a guess (review 2026-11-29: with neither, a
         print resumed with an empty head)."""
         if self._print_tool is not None:
             return self._print_tool
@@ -329,7 +329,31 @@ class OpenACE:
             load = self.store.loaded.get(head)
         except Exception:
             return None
-        return self._tool_for_destination(getattr(load, "destination", None))
+        d = getattr(load, "destination", None)
+        if d is not None and d.is_direct:
+            # A hand-fed head has nothing for openACE to re-establish: its sensor decides, and the
+            # printer's own resume continues the print (AUD-05 D2).
+            return None
+        return self._tool_for_destination(d)
+
+    def _derived_resume_tool(self):
+        """(tool, derived): `_resume_tool()`, and whether it only came from the head record because
+        the print has selected nothing itself. A derived target gives way to a selection a person
+        makes while the print is paused (AUD-05 D1)."""
+        tool = self._resume_tool()
+        return tool, tool is not None and self._print_tool is None
+
+    def _active_head_unmounted(self):
+        """The active head when the printer reports it not mounted, else None. No reading is no
+        verdict (the printer's own resume then decides, as before)."""
+        head = self._active_head()
+        if head is None or self.printer_actions is None:
+            return None
+        try:
+            mounted = self.printer_actions.snapshot().mounted.get(head)
+        except Exception:
+            return None
+        return head if mounted is False else None
 
     def _active_head_reads_empty(self):
         """True only when the active head's own sensor reads clear right now."""
@@ -968,6 +992,7 @@ class OpenACE:
                                                    self.store.unit_identity(unit_id)))
             runtime.candidate_cache = self._candidate_cache()
             runtime.slot_text = self._slot_words
+            runtime.uid_owner = self._uid_owner
             self.units[unit_id] = runtime
             try:
                 candidate = runtime.bind(claimed=claimed)
@@ -1216,8 +1241,14 @@ class OpenACE:
             # after boot until some config edit happened to republish).
             self._publish()
         if not ok:
+            if runtime is not None and getattr(runtime, "crossed", None):
+                reason = runtime.replaced_reason = runtime.error = self._relabel(runtime.replaced_reason)
             self.last_error = "unit %s: %s" % (unit_id, reason)
             self.error_scope = ("unit_connection", unit_id)
+            # This unit's own answer, or the one another unit's crossed port was waiting for.
+            for uid in [unit_id] + [other for other, rt in sorted(self.units.items())
+                                    if (getattr(rt, "crossed", None) or {}).get("owner") == unit_id]:
+                self._resolve_crossed_units(uid)
             return
         if (connection_error[0] == ("unit_connection", unit_id)
                 and (self.error_scope, self.error_revision) == connection_error
@@ -1226,10 +1257,89 @@ class OpenACE:
             # Re-identification resolves only this unit's captured connection
             # label. Later persistence failures and other units' errors survive.
             self.last_error = None
+        adopted = getattr(runtime, "adopted", None)
+        if adopted:
+            # AUD-05 A1: a unit back on another cable or adapter, or another unit, is adopted. What the
+            # heads hold stays on record as history for their sensors to corroborate at the next press;
+            # another unit's slots start at rest (RB-28 Q6).
+            runtime.adopted = None
+            if adopted["device_changed"] and self.coordinator is not None:
+                # Review of AUD-05 A1: a stop the previous ACE never confirmed is not this one's to
+                # confirm. It stays, with its critical alert, until that ACE is back.
+                self.coordinator.hold_stops_of_replaced_unit(unit_id, "device %s" % adopted["previous"])
+            self._unit_heads_uncertain(unit_id, replaced=adopted["device_changed"])
+            self.state_revision += 1
+            self.gcode.respond_info(self._relabel(
+                "openace: unit %s is %s; openACE adopted it" % (
+                    unit_id, "a different unit" if adopted["device_changed"]
+                    else "connected through a different USB adapter")))
+        held = (self.coordinator.replaced_unit_stops().get(unit_id)
+                if self.coordinator is not None else None)
+        if held and runtime is not None and held == "device %s" % runtime.record.device:
+            self.coordinator.release_stops_of_replaced_unit(unit_id)   # the previous ACE is back
         observed = self.units[unit_id].record.to_document()
         if self.store.unit_identity(unit_id) == observed:
             return
         self._remember_identity(unit_id, observed)
+
+    def _uid_owner(self, asking, device):
+        """The OTHER configured unit whose recorded firmware UID is `device`, or None (review of
+        AUD-05 A1: a unit id follows its own device)."""
+        for unit_id in sorted(self.units):
+            if unit_id == asking:
+                continue
+            recorded = (self.store.unit_identity(unit_id).get("device")
+                        or getattr(self.units[unit_id].record, "device", None))
+            if recorded and recorded == device:
+                return unit_id
+        return None
+
+    def _resolve_crossed_units(self, unit_id):
+        """A unit whose port reaches another configured unit's ACE (review of AUD-05 A1). Crossed
+        cables (each reaches the other's ACE) re-bind both units to their own devices. A port whose ACE
+        belongs to a unit with no connection of its own goes to that unit. Anything else stays refused:
+        the other unit's answer may still be coming, and two claims on one ACE are not guessed."""
+        runtime = self.units.get(unit_id)
+        crossed = getattr(runtime, "crossed", None)
+        if not crossed:
+            return
+        other_id = crossed["owner"]
+        other = self.units.get(other_id)
+        if other is None:
+            return
+        theirs = getattr(other, "crossed", None)
+        if theirs and theirs["owner"] == unit_id:
+            plan = [(runtime, theirs["candidate"]), (other, crossed["candidate"])]
+        elif not theirs and other.status in ("unbound", "failed") and not (
+                other.driver is not None and other.driver.snapshot().connected):
+            plan = [(other, crossed["candidate"])]
+            runtime.crossed = None                 # its port is the other unit's now; it stays refused
+        else:
+            return
+        for rt, _candidate in plan:
+            rt.crossed = None
+            rt.replaced_reason = ""
+            rt.status, rt.error = "opening", ""
+            rt.close("re-binding to its own ACE")
+            if rt.session is not None:
+                rt.session.shutdown("re-binding to its own ACE")
+        names = " and ".join("unit %s" % rt.unit.id for rt, _c in plan)
+        self.gcode.respond_info(self._relabel(
+            "openace: %s %s connected to %s own ACE again (the USB cables were moved)"
+            % (names, "are each" if len(plan) > 1 else "is", "their" if len(plan) > 1 else "its")))
+        deadline = self.reactor.monotonic() + self.runtime.JOIN_DEADLINE_S
+
+        def reopen(eventtime):
+            # Never pump in a timer: wait for the old sessions' threads by polling.
+            waiting = [rt for rt, _c in plan
+                       if rt.session is not None and rt.session.pending_termination()]
+            if waiting and eventtime < deadline:
+                return eventtime + 0.05
+            for rt, candidate in plan:
+                rt.open(lambda ok, why, uid=rt.unit.id, expected=rt: self._unit_ready(uid, ok, why, expected),
+                        candidate=candidate)
+            return self.reactor.NEVER
+        self.reactor.register_timer(reopen, self.reactor.monotonic())
 
     def _remember_identity(self, unit_id, observed):
         """Record an observed identity, through the SAME guard every other write passes (R40).
@@ -1386,6 +1496,7 @@ class OpenACE:
                 runtime.ids = old.ids
             runtime.candidate_cache = self._candidate_cache()
             runtime.slot_text = self._slot_words
+            runtime.uid_owner = self._uid_owner
             self.units[uid] = runtime
             claimed = {rt.candidate.device: other for other, rt in self.units.items()
                        if other != uid and rt.candidate is not None}
@@ -4519,6 +4630,7 @@ class OpenACE:
             # it was given: on hardware, 2026-11-28, a stopped change to T2 was resumed by
             # re-selecting T1, which would have printed on in the wrong filament.
             record.required_tool = tool
+            record.required_derived = False
         fault = OpenACEFault(INTERNAL_ERROR if stage == "internal" else SELECTION_FAILED,
                              message, retry=RETRY_AFTER_RECOVERY,
                              head=d.head if d is not None else None,
@@ -4901,12 +5013,15 @@ class OpenACE:
             # is still yielding. The consumed T command owns the next print's tool intent;
             # keeping the previous tool here would undo its replay before releasing the file.
             record.required_tool = int(name[1:])
+            record.required_derived = False
         elif selects is not None:
             record.required_tool = selects          # the same intent, spelled OPENACE_SELECT TOOL=n
+            record.required_derived = False
         elif name in getattr(self.adapter, "VENDOR_START_MACROS", ()):
             # A restartable START owns its declared initial selection as well. Replaying it
             # must not subsequently restore the tool captured from the previous job.
             record.required_tool = tool
+            record.required_derived = False
 
     def _macro_sources(self):
         """Every macro's body as TEXT, keyed by upper-case name (g-code names are case-insensitive).
@@ -5406,6 +5521,7 @@ class OpenACE:
                     name, is_tool = "T%d" % int(record["tool"]), True
                     if captured is not None:
                         captured.required_tool = int(record["tool"])
+                        captured.required_derived = False
                 else:
                     # Not a filament change openACE can redo, and nothing to select. Refusing here
                     # answered every RESUME with the same line for ever; say it once and let the
@@ -5477,6 +5593,7 @@ class OpenACE:
                 # default not supplied in the file. Bind it before the yielding state refresh.
                 # A refresh-only retry must keep this intent despite later repair selections.
                 captured.required_tool = self._resume_tool()
+                captured.required_derived = False
         else:
             self._interrupted_start = None                   # only the state refresh is still owed
         after = getattr(self.printer_actions, "after_start_replay", None)
@@ -6331,7 +6448,11 @@ class OpenACE:
         already_pausing = state == "paused" or "PAUSE" in self._macros_in_script()
         if self.job_active:
             pause = getattr(self.coordinator, "paused", None)
-            record = self.resume_transaction.retain(pause.get("tool") if pause else self._resume_tool(), pause)
+            if pause:
+                record = self.resume_transaction.retain(pause.get("tool"), pause)
+            else:
+                tool, derived = self._derived_resume_tool()
+                record = self.resume_transaction.retain(tool, derived=derived)
             if not already_pausing:
                 self._retain_pause_evidence(record)
             self.native_suspension.request(reason)
@@ -6416,7 +6537,8 @@ class OpenACE:
         self._reconcile_print_state()
         # Captured now, while the head still holds what the print is on: a person may empty it while
         # paused, and Resume must still know what to load.
-        record = self.resume_transaction.retain(self._resume_tool())
+        tool, derived = self._derived_resume_tool()
+        record = self.resume_transaction.retain(tool, derived=derived)
         self._retain_pause_evidence(record)
         self.native_suspension.request("pause requested through " + origin)
         paused = self._pause_print_for_fault("pause requested through " + origin, gcmd=gcmd)
@@ -6493,11 +6615,16 @@ class OpenACE:
                             and scope == (self._job_generation, self._job_identity())
                             and (getattr(self.coordinator, "paused", None) or {}).get("stage") == "runout"):
                         self._next_select_origin = "runout_auto_load"
+                        if self.coordinator is not None:
+                            # Not a person's press: it never releases a replaced unit's held stop.
+                            self.coordinator.automatic_press = True
                         self.gcode.run_script("RESUME")
                 except Exception as exc:        # the print stays paused; the reason is already on screen
                     logging.warning("openace: automatic continuation after the runout did not finish: %s", exc)
                 finally:
                     self.__dict__.pop("_next_select_origin", None)
+                    if self.coordinator is not None:
+                        self.coordinator.automatic_press = False
                 return self.reactor.NEVER
             self.reactor.register_timer(resume, self.reactor.monotonic() + 1.0)
 
@@ -6888,6 +7015,26 @@ class OpenACE:
             return self.coordinator.resume_destination_problems(destination, check_thermal=False)
         return self.coordinator.resume_destination_problems(destination)
 
+    def _resume_identify_active_head(self, gcmd):
+        """A print with no tool target is handed to the printer's resume on what its active head
+        holds. At a hub head holding filament openACE did not load, that filament is identified first
+        (RB-28 P1; review of AUD-05 batch 2). Returns None when there is nothing to identify, True when
+        identified (the record names its slot), False when the print stays paused with the notice."""
+        coordinator = self.coordinator
+        head = self._active_head()
+        if coordinator is None or head is None or not coordinator.needs_identify(head):
+            return None
+        found, why = coordinator.identify_occupant(head)
+        if found:
+            return True
+        text = self._say(why)
+        coordinator.paused = {"tool": None, "destination": None, "stage": "identify", "reason": text,
+                              "head": head, "from_tool": None,
+                              "job": getattr(coordinator, "job_key", None)}
+        self.state_revision += 1
+        gcmd.respond_raw("!! openace: " + text)
+        return False
+
     def _resume_select(self, gcmd, tool):
         """Ordinary and replay preparation select the same way."""
         return self._select(gcmd, int(tool), stream=True)
@@ -6900,6 +7047,7 @@ class OpenACE:
             # occurred before the T command; or the active head says what the print is on.
             tool = self._resume_tool()
             record.required_tool = tool
+            record.required_derived = False
         if tool is None:
             # Nothing says which filament this print is on: no selection of its own and no record of
             # what its head holds. If the head reads filament, the printer's own resume continues the
@@ -6913,6 +7061,17 @@ class OpenACE:
                     # The screen's notice, resumable: the next press goes on once the head holds filament.
                     self.coordinator.paused = {"tool": None, "destination": None, "stage": "head_empty",
                                                "reason": text, "head": head, "from_tool": None,
+                                               "job": getattr(self.coordinator, "job_key", None)}
+                    self.state_revision += 1
+                gcmd.respond_raw("!! openace: " + text)
+                return False
+            unmounted = self._active_head_unmounted()
+            if unmounted:
+                # The printer's resume would print with no head on the carriage (review of AUD-05 D2).
+                text = self._relabel("%s is not on the carriage. Pick it up, then press Resume." % unmounted)
+                if self.coordinator is not None:
+                    self.coordinator.paused = {"tool": None, "destination": None, "stage": "select_head",
+                                               "reason": text, "head": unmounted, "from_tool": None,
                                                "job": getattr(self.coordinator, "job_key", None)}
                     self.state_revision += 1
                 gcmd.respond_raw("!! openace: " + text)
@@ -7316,6 +7475,7 @@ class OpenACE:
                     record = self.resume_transaction.pending
                     if record is not None and record.required_tool is None:
                         record.required_tool = self._resume_tool()
+                        record.required_derived = False
                     required = record.required_tool if record is not None else tool
                     destination = resolve(int(required), self._job_map, self.store.default_map) if required is not None else None
                     problems = self._resume_destination_problems(gcmd, destination) if destination is not None else []
@@ -7344,6 +7504,15 @@ class OpenACE:
                     return True
                 finally:
                     self._resuming = False
+            if tool is None:
+                identified = self._resume_identify_active_head(gcmd)
+                if identified is False:
+                    return False
+                if identified:
+                    tool, derived = self._derived_resume_tool()
+                    if record is not None and tool is not None:
+                        record.required_tool, record.required_derived = tool, derived
+                        self._resume_required_tool = tool
             if tool is None:
                 return True
             gcmd.respond_info("openace: %s before resuming" % self._say(self._change_words(tool)))

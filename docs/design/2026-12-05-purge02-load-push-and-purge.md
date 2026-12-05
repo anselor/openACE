@@ -158,8 +158,10 @@ zero diagonal; unknown old colour = black, unknown new = white; multi-colour = t
 material term; this is an openACE addition (Lead default for the value).
 
 **Scale (owner, 2026-12-05):** openACE's computed purge (formula + material term) is multiplied by
-openACE's `[openace_head] purge_multiplier` (default 1.0), then the 15 mm³ minimum applies. Its ZR-Ultra value is
-calibrated by one black -> white purge on the printer (until then 1); the fixture is the rule at 1.
+openACE's `[openace_head] purge_multiplier`, then the 15 mm³ minimum applies. Unset, the printer target's
+default applies (1.0 for a target that states none). The ZR-Ultra target's is 0.38, from the owner's FastPurge
+calibration on 2026-12-05 (Head 4, black -> clear PLA clean after 5-6 lines of 24.4 mm³ plus the ~30 mm³
+already purged, ~176 mm³; x1.2 margin / 560); the fixture is the rule at 1.
 
 Examples: black -> white 560; white -> black 80; red -> blue 237; blue -> yellow 653; same colour, other
 material 210; nothing known 710 mm³ (295 mm; within `max_extrude_only_distance` 1000 with push and

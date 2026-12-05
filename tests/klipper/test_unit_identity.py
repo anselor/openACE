@@ -1,4 +1,4 @@
-"""Unit identity: three concepts kept apart, replacement refused, acceptance is deliberate (R9)."""
+"""Unit identity: three concepts kept apart; a re-plugged or swapped unit is adopted (R9, AUD-05 A1)."""
 import pytest
 
 from openace.drivers.ace2 import UnitIdentity
@@ -34,20 +34,25 @@ def test_the_three_concepts_are_labelled_and_not_conflated():
     assert device.describe().startswith("device uid:")
 
 
-def test_a_changed_firmware_uid_on_the_same_binding_is_refused_until_accepted():
+def test_a_changed_firmware_uid_on_the_same_binding_is_adopted():
+    """AUD-05 A1: a unit re-plugged (or swapped) on its binding is adopted, never refused. Refusing
+    paused every tool change of a running print and could not be accepted while it ran."""
     unit = make(runtime.IdentityRecord("p1", "AAA", "uid:000000010000000200000003"))
-    refusal = unit.check_identity(UnitIdentity((9, 9, 9), "fw", "boot", "AAA"))
-    assert "firmware UID changed" in refusal
-    assert "OPENACE_UNIT_ACCEPT UNIT=ace0" in refusal
-    assert unit.replaced_reason
-    unit.accept_replacement()
+    assert unit.check_identity(UnitIdentity((9, 9, 9), "fw", "boot", "AAA")) == ""
     assert not unit.replaced_reason
+    assert unit.record.device == "uid:000000090000000900000009"
+    assert unit.adopted == {"reason": "firmware UID changed from uid:000000010000000200000003 to "
+                                      "uid:000000090000000900000009", "device_changed": True,
+                            "previous": "uid:000000010000000200000003"}
     assert unit.check_identity(UnitIdentity((9, 9, 9), "fw", "boot", "AAA")) == ""
 
 
-def test_a_changed_adapter_serial_is_replacement_evidence_too():
+def test_a_changed_adapter_serial_is_adopted_too():
     unit = make(runtime.IdentityRecord("p1", "AAA"), candidate(serial="BBB"))
-    assert "USB adapter serial changed" in unit.check_identity(UnitIdentity((0, 0, 0), "", "", "BBB"))
+    assert unit.check_identity(UnitIdentity((0, 0, 0), "", "", "BBB")) == ""
+    assert unit.record.adapter == "BBB" and not unit.replaced_reason
+    assert "USB adapter serial changed" in unit.adopted["reason"]
+    assert unit.adopted["device_changed"] is False
 
 
 def test_a_location_bound_unit_cannot_claim_a_replacement_was_detected():
@@ -81,19 +86,9 @@ def test_identity_survives_a_reconnect_because_the_record_outlives_the_driver():
     unit.check_identity(UnitIdentity((1, 2, 3), "fw", "boot", "AAA"))
     unit.driver = None                                       # the session ended; the record remains
     assert unit.check_identity(UnitIdentity((1, 2, 3), "fw", "boot", "AAA")) == ""
-    assert "firmware UID changed" in unit.check_identity(UnitIdentity((4, 5, 6), "fw", "boot", "AAA"))
-
-
-def test_accept_adopts_the_identity_that_was_reviewed_rather_than_a_blank_one():
-    """R22: discarding it would leave the unit unidentifiable, so the NEXT swap would go unnoticed."""
-    unit = make(runtime.IdentityRecord("p1", "AAA", "uid:000000010000000200000003"))
-    assert unit.check_identity(UnitIdentity((9, 9, 9), "fw", "boot", "AAA"))
-    assert unit.observed_record.device == "uid:000000090000000900000009"
-    unit.accept_replacement()
-    assert unit.record.device == "uid:000000090000000900000009"
-    assert unit.record.distinguishable
-    # A third unit on the same binding is now detected against the accepted identity.
-    assert "firmware UID changed" in unit.check_identity(UnitIdentity((4, 4, 4), "fw", "boot", "AAA"))
+    assert unit.adopted is None
+    assert unit.check_identity(UnitIdentity((4, 5, 6), "fw", "boot", "AAA")) == ""
+    assert "firmware UID changed" in unit.adopted["reason"]
 
 
 def test_identification_may_return_no_identity_at_all():

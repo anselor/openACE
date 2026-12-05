@@ -141,7 +141,8 @@ class HeadConfig:
     sensor_to_nozzle_mm: Optional[int] = None
     # PURGE-02 (owner, 2026-12-05): scales openACE's own computed purge on this head (outside a print,
     # or a print change the slicer's table does not cover); never the slicer's table purge. 0.01..10.
-    purge_multiplier: float = 1.0
+    # None = not set here; the printer target's default applies.
+    purge_multiplier: Optional[float] = None
 
 
 @dataclass
@@ -369,8 +370,9 @@ def parse_config(main: Dict[str, str], heads: Dict[str, Dict[str, str]], units: 
                                     (None if v.get("sensor_to_nozzle_mm") is None
                                      else _whole_mm(section, "sensor_to_nozzle_mm",
                                                     v.get("sensor_to_nozzle_mm"), 10, 150)),
-                                    _fraction(section, "purge_multiplier", v.get("purge_multiplier", 1.0),
-                                              0.01, 10.0)))
+                                    (None if v.get("purge_multiplier") is None
+                                     else _fraction(section, "purge_multiplier", v.get("purge_multiplier"),
+                                                    0.01, 10.0))))
     _check_physical_indices(head_cfgs)
     unit_cfgs = []  # type: List[UnitConfig]
     for uid, v in units.items():

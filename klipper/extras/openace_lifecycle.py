@@ -32,8 +32,6 @@ from openace.model.maps import JobMap, MapError
 TERMINAL = ("complete", "cancelled", "error", "standby")
 START_GRACE_S = 180.0   # a new start may sit in standby this long before openACE treats it as never started
 BUSY = ("printing", "paused")
-UNESTABLISHED = ("openace: job mapping not established after restart/resume: run OPENACE_JOB_MAP MAP=... "
-                 "or OPENACE_JOB_MAP DEFAULT=1")
 
 
 class _StagedJob:
@@ -178,7 +176,11 @@ class Lifecycle:
                 # resume: this job's map was never validated against what is printing now.
                 current = self._print_stats_filename()
                 established = self.host.job.get("file")
-                if current is not None and not self._same_print_file(current, established):
+                automatic = (established is None
+                             and self.host.job.get("restored_from") == "default_map")
+                # An automatic default-map job that never learned its file has no map to inherit:
+                # marking it again would only retire its own continuation (AUD-05 A5).
+                if current is not None and not automatic and not self._same_print_file(current, established):
                     self.host._mark_unestablished(
                         state, detail="job was established for %r; printer is now printing %r"
                                       % (established, current))
@@ -220,19 +222,24 @@ class Lifecycle:
         return eventtime + self.host.config.job_poll_interval
 
     def _mark_unestablished(self, print_state, detail=None):
+        """A print is running that no openACE start established a map for (a resume after a restart,
+        a start path openACE does not wrap, a different file than the established job's).
+
+        AUD-05 A5: it prints on the CURRENT default map, at once, with nothing to type. The previous
+        print's map is never inherited and its continuation is retired; `OPENACE_JOB_MAP` may still
+        replace this default with an explicit map while the print runs (`restored_from` "default_map")."""
         self.host.resume_transaction.begin_unestablished_job()
         if self.host.job_active:
             self.host.forget_print_tool()              # a different print took over: not its tool
-        self.host._job_map = None
+        staged = self._frozen_default_job(self._print_file())
         self.host._staged = None
+        self.host._job_map = staged.job_map
+        self.host.job = dict(staged.job, state="established", restored_from="default_map")
         self.host.job_active = True
-        self.host._job_established = False
-        self.host.job = {"source": "unestablished", "file": None, "config_revision": self.host.store.config_revision,
-                    "pairs": [], "active": True, "state": "unestablished", "restored_from": "none"}
-        self.host.last_error = UNESTABLISHED
-        reason = ("openace: a print is %s but no openACE start established a job map; any OPENACE_MAP "
-                  "from before the restart is gone. Routed operations are refused until "
-                  "OPENACE_JOB_MAP establishes one." % print_state)
+        self.host._job_established = True
+        self.host._sync_routing()
+        reason = ("openace: a print is %s but no openACE start established a job map; it uses the "
+                  "current default map" % print_state)
         if detail:
             reason += " (%s)" % detail
         logging.warning(reason)
@@ -886,7 +893,7 @@ class Lifecycle:
         if not self.host.job_active:
             raise gcmd.error("openace: no active print to establish a map for; a start command's "
                              "OPENACE_MAP sets the map for a print openACE starts")
-        if self.host._job_established:
+        if self.host._job_established and self.host.job.get("restored_from") != "default_map":
             raise gcmd.error("openace: this job's map is already established and is frozen for the print's "
                              "duration; use OPENACE_JOB_CLEAR after the print if you need to change it")
         # This establishes a map for a print that is ALREADY RUNNING (the whole point of `unestablished`);

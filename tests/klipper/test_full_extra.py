@@ -1237,8 +1237,8 @@ def test_a_recovered_print_restores_its_map_then_selecting_the_loaded_tool_only_
     ps.set_current_file("recovered.gcode")
     ps.note_start()                                       # the recovered print is active, no map yet
     r.obj._reconcile_print_state()
-    assert r.obj.get_status(0.0)["job"]["state"] == "unestablished"
-    r.run("OPENACE_JOB_MAP DEFAULT=1")
+    assert r.obj.get_status(0.0)["job"]["restored_from"] == "default_map"   # AUD-05 A5
+    r.run("OPENACE_JOB_MAP DEFAULT=1")                    # what the screen sends; still accepted
     moves = len(r.device.moves)
     r.run("OPENACE_SELECT TOOL=0")                        # what T0 calls on a printer
     assert [m[2] for m in r.device.moves[moves:]] == [2]  # one assist start; no feed, no retract

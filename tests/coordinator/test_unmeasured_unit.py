@@ -155,5 +155,6 @@ def test_unmeasured_edge_feed_rejects_an_already_present_inlet_without_motion(ri
     outcome = coord.select_tool(0)
 
     assert not outcome.ok
-    assert "already" in outcome.reason.lower() or "present" in outcome.reason.lower()
+    # AUD-05 A12: identified rather than refused; an unmeasured unit cannot identify, so nothing moves.
+    assert outcome.stage == "identify" and "could not measure" in outcome.reason
     assert unit.moves == before

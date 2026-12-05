@@ -37,6 +37,8 @@ class RecoveryMixin:
         self.last_error = None  # type: Optional[str]
         self.operation_manager = OperationManager(self.printer)
         self._unexpected_observations = {}  # latest event per configured unit/slot, not an event log
+        self._replaced_unit_stops = {}      # unit id -> the previous device whose stop is unconfirmed
+        self.automatic_press = False        # set while openACE itself presses RESUME (runout auto-load)
 
     @property
     def stop_pending(self):
@@ -62,6 +64,28 @@ class RecoveryMixin:
         # active until their own terminal decision incorporates this obligation.
         if not existed:
             self.operation_manager.hold(key, (unit_id,))
+
+    def hold_stops_of_replaced_unit(self, unit_id: str, previous: str) -> None:
+        """Review of AUD-05 A1: another ACE now answers as `unit_id`, while the previous one had a stop
+        it never confirmed. Stop obligations are keyed by unit id, so the new device must not confirm
+        them: the previous ACE may still be feeding. They stay, with a critical alert, until that ACE
+        is back (`release_stops_of_replaced_unit`) or the person's next press after the alert was
+        shown (`_recover_obligations`; no restart, which would end a paused print)."""
+        if self.operation_manager.unit_pending(unit_id):
+            self._replaced_unit_stops[unit_id] = {"previous": str(previous), "shown": False}
+
+    def release_stops_of_replaced_unit(self, unit_id: str) -> None:
+        self._replaced_unit_stops.pop(unit_id, None)
+
+    def replaced_unit_stops(self) -> dict:
+        return {unit_id: held["previous"] for unit_id, held in self._replaced_unit_stops.items()
+                if self.operation_manager.unit_pending(unit_id)}
+
+    def _replaced_stop_text(self, unit_id: str) -> str:
+        held = self._replaced_unit_stops.get(unit_id) or {}
+        return ("the ACE that was connected as unit %s before (%s) has not confirmed that it stopped and "
+                "may still be feeding; power it off or unplug it, then press Resume"
+                % (unit_id, held.get("previous")))
 
     def _retry_words(self) -> str:
         return retry_words(self)
@@ -113,7 +137,9 @@ class RecoveryMixin:
             unresolved = self.operation_manager.unit_pending(unit_id)
             if slots or unresolved:
                 self._mark_stop_pending(unit_id, slot=slots[0] if slots else None)
-            if self.operation_manager.unit_pending(unit_id):
+            if self.operation_manager.unit_pending(unit_id) and unit_id in self._replaced_unit_stops:
+                blocked.append(self._replaced_stop_text(unit_id))
+            elif self.operation_manager.unit_pending(unit_id):
                 blocked.append("unit %s has an unresolved stop (it has not confirmed that it stopped%s); "
                                "check its connection, then %s"
                                % (unit_id, " on slots %s" % (list(slots),) if slots else "", self._retry_words()))
@@ -391,6 +417,18 @@ class RecoveryMixin:
                                             "(unit fault %r, %s; possible causes: %s)"
                                             % (unit_id, slot, motion.reason, unit.snapshot().fault,
                                                slot_reading(entry), DEVICE_ERROR_CAUSES))
+        # The next press after the alert was shown is the person's word that the previous ACE is off
+        # (the lost-strand pattern): the hold goes, and the ACE answering now confirms the stop.
+        # Only a person's press counts: openACE's own automatic RESUME neither shows nor releases.
+        person = not getattr(self, "automatic_press", False)
+        for unit_id, held in list(self._replaced_unit_stops.items()):
+            if not self.operation_manager.unit_pending(unit_id) or (held["shown"] and person):
+                self._replaced_unit_stops.pop(unit_id)
+        replaced = self.replaced_unit_stops()
+        for unit_id in replaced:
+            if person:
+                self._replaced_unit_stops[unit_id]["shown"] = True
+        uncleared.update(replaced)            # the device answering now is not the one that owes the stop
         for h, owner in list(self.buffer_owners.items()):
             # A unit whose error could not be cleared keeps its uncertain owner until the power cycle: a
             # stop sent into that error can never confirm (Codex, 2026-09-27).
@@ -409,6 +447,10 @@ class RecoveryMixin:
             unit_id for unit_id, unit in self.units.items() if unit.stop_obligations()}
         cleared = set()   # operations whose last evidence obligation was cleared in this pass
         for unit_id in sorted(pending_units):
+            if unit_id in replaced:
+                report.ok = False
+                report.waiting.append(self._replaced_stop_text(unit_id))
+                continue
             if unit_id in uncleared:
                 continue
             unit = self.units[unit_id]
@@ -530,9 +572,10 @@ class RecoveryMixin:
                     report.applied.append("%s: its only route %s; sensor reads filament -> loaded "
                                           "(assumed from that route)" % (h, single))
                     continue
+                # AUD-05 A12: noted, not a hold. The next load or unload identifies it (P1); a Resume
+                # with nothing to load continues on what the sensor reads.
                 self.loaded.mark_unknown(h, interrupted=True)
-                report.ok = False
-                report.waiting.append(self._unloaded_filament_text(h))
+                report.applied.append(self._unloaded_filament_text(h))
                 continue
             if has_sensor and present is True and load.moving \
                     and load.destination is not None:
@@ -582,9 +625,8 @@ class RecoveryMixin:
                                       % (h, load.destination))
             elif (has_sensor and present is True and load.state == "unknown" and load.destination is None):
                 # Sourceless filament at a head with two or more routes: P1 identifies it at the next
-                # load or unload. Nobody is asked what it is.
-                report.ok = False
-                report.waiting.append(self._unloaded_filament_text(h))
+                # load or unload. Nobody is asked what it is, and nothing waits on it (AUD-05 A12).
+                report.applied.append(self._unloaded_filament_text(h))
             else:
                 report.ok = False
                 report.waiting.append("head %s: %s" % (h, self._why_unverified(h, caps, present)))

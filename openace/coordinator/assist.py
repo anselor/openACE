@@ -132,10 +132,20 @@ class BufferAssistMixin:
                            "message": "openACE cannot stop %s on %s:%d (%s): its stop is "
                                       "unconfirmed. Power the unit off or unplug it now, then plug it "
                                       "back in" % (assist_words(owner), owner.unit, owner.slot, owner.reason)})
+        replaced = getattr(self, "replaced_unit_stops", None)
+        replaced = set(replaced() if replaced is not None else ())
+        for unit_id in sorted(replaced):
+            # Review of AUD-05 A1: the ACE now answering as this unit is not the one that owes the stop.
+            alerts = [a for a in alerts if a["unit"] != unit_id]
+            alerts.append({"severity": "critical", "kind": "assist_stop_unconfirmed", "unit": unit_id,
+                           "slot": None, "head": None,
+                           "message": "openACE cannot confirm that the ACE connected as %s before it was "
+                                      "replaced has stopped: it may still be feeding. Power it off or unplug "
+                                      "it now" % unit_id})
         covered = {(a["unit"], a["slot"]) for a in alerts}
         for unit_id, unit in sorted(self.units.items()):
             for slot in unit.stop_obligations():
-                if (unit_id, slot) in covered:
+                if (unit_id, slot) in covered or unit_id in replaced:
                     continue
                 covered.add((unit_id, slot))
                 alerts.append({"severity": "warning", "kind": "stop_unconfirmed",
@@ -325,8 +335,14 @@ class BufferAssistMixin:
             if load.state == "loaded" and load.destination is not None:
                 self.loaded.set(owner.head, HeadLoad("loaded", load.destination, load.identity, Evidence.PERSISTED))
         else:
+            load = self.loaded.get(owner.head)
+            held = load.state == "loaded" and load.destination == owner.destination and not load.moving
             self._assist_uncertain(owner.head, owner.destination)
-            self._head_tool.pop(owner.head, None)
+            if not held:
+                # Only a change cut short loses its purge provenance. A head loaded from the assisting
+                # slot keeps it, as after a lost connection (AUD-05 A6): the assist pushes from behind
+                # and never moves the filament the extruder grips.
+                self._head_tool.pop(owner.head, None)
         operation = self.operation_manager.ensure(owner.owner_id, None, "assist")
         operation.track_slot(owner.unit, owner.slot)
         self.operation_manager.add_unresolved(owner.owner_id, owner.unit)

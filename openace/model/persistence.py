@@ -1,6 +1,7 @@
 """JSON document form of openACE runtime state, stored via Klipper save_variables in phase 2."""
 import copy
 from dataclasses import dataclass, field
+import json
 import math
 from typing import Any, Dict, Tuple
 
@@ -372,7 +373,49 @@ def _load_to(l):
     return entry
 
 
+# PERSIST-01: Klipper's save_variables stores every variable through a default (interpolating)
+# configparser, which cannot hold a '%' (a lone one refuses the save, '%%' comes back as '%' and then
+# breaks every later save, '%(x)s' stops Klipper from starting). So no saved string may contain one: a
+# string with a '%', or one that starts with the marker itself, is saved as the marker followed by its
+# JSON form with '%' written as \u0025. Every other string is saved as it is, so documents written
+# before this encoding read back unchanged. See docs/design/2026-12-05-persist-percent.md.
+TEXT_MARK = "~openace-text~"
+
+
+def _encode_text(value):
+    if isinstance(value, str):
+        if "%" in value or value.startswith(TEXT_MARK):
+            return TEXT_MARK + json.dumps(value, ensure_ascii=False).replace("%", "\\u0025")
+        return value
+    if isinstance(value, dict):
+        return {_encode_text(k): _encode_text(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_encode_text(v) for v in value)
+    return value
+
+
+def _decode_text(value):
+    if isinstance(value, str):
+        if value.startswith(TEXT_MARK):
+            try:
+                text = json.loads(value[len(TEXT_MARK):])
+            except ValueError:
+                return value          # not something openACE wrote: keep it as it is
+            return text if isinstance(text, str) else value
+        return value
+    if isinstance(value, dict):
+        return {_decode_text(k): _decode_text(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_decode_text(v) for v in value)
+    return value
+
+
 def to_document(state: RuntimeState) -> Dict[str, Any]:
+    """The saved form of `state`. Its strings are encoded (`_encode_text`); `from_document` decodes."""
+    return _encode_text(_document(state))
+
+
+def _document(state: RuntimeState) -> Dict[str, Any]:
     return {
         "schema": SCHEMA_VERSION,
         "features": FEATURE_LEVEL,
@@ -463,6 +506,7 @@ def _authority_from(doc, section, keys, validator):
 
 
 def from_document(doc: Dict[str, Any]) -> RuntimeState:
+    doc = _decode_text(doc)
     try:
         if not isinstance(doc, dict):
             raise PersistenceError("state document must be a mapping")

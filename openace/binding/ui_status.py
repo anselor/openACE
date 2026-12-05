@@ -389,6 +389,10 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
                 detail = ("%s could not unload the filament%s: it is still at the head. Check that its spool "
                           "can turn and take the filament back, then press Resume." % (where, slot_text))
         attention["message"] = detail
+        if paused and paused.get("resume_reason"):
+            # AUD-05 D4: a resume that failed after taking the pause keeps the pause's stage and code;
+            # what stopped THIS resume is the message.
+            attention["message"] = user_text(str(paused["resume_reason"]), topo.units, topo.heads, letters)
         # `detail` is openACE's own account of what failed, for a log or a "more" view. It is never
         # needed to act and is not for the main message (owner, 2026-11-28: "excessive internal
         # details"). Always present, empty when there is nothing beyond the message.

@@ -310,15 +310,15 @@ def test_reset_state_is_refused_while_a_job_is_active(tmp_path):
     assert obj.get_status(0.0)["default_tool_map"] == {}
 
 
-def test_reset_state_is_refused_while_a_job_is_unestablished(tmp_path):
+def test_reset_state_is_refused_while_an_unannounced_job_runs(tmp_path):
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
     # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
     define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0)]})
     printer.lookup_object("print_stats").note_start()      # a resume openACE did not start
     printer.get_reactor().advance(3.0)
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
-    with pytest.raises(FakeCommandError, match="a job is active \\(unestablished\\)"):
+    assert obj.get_status(0.0)["job"]["restored_from"] == "default_map"     # AUD-05 A5
+    with pytest.raises(FakeCommandError, match="a job is active"):
         gcode.run("OPENACE_RESET_STATE FORCE=1")
     assert obj.get_status(0.0)["default_tool_map"] != {}
 
@@ -373,14 +373,14 @@ def test_job_map_rejects_map_and_default_together(tmp_path):
         gcode.run("OPENACE_JOB_MAP MAP='[[0,0]]' DEFAULT=1")
 
 
-def test_job_map_accepts_an_explicit_map_on_an_unestablished_job(tmp_path):
+def test_job_map_accepts_an_explicit_map_on_an_unannounced_job(tmp_path):
     printer, obj = boot(tmp_path)
     gcode = printer.lookup_object("gcode")
     # 2026-09-24: a tool IS the route; same tools the removed WIRE + MAP_DEFAULT pair made.
     define_tools(gcode, heads_of(obj), {"h0": [("ace0", 0)]})
     printer.lookup_object("print_stats").note_start()      # a resume openACE did not start
     printer.get_reactor().advance(3.0)
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
+    assert obj.get_status(0.0)["job"]["restored_from"] == "default_map"     # AUD-05 A5
     gcode.run("OPENACE_JOB_MAP MAP='[[0,0]]'")
     st = obj.get_status(0.0)
     assert st["job"]["state"] == "established" and st["job"]["restored_from"] == "OPENACE_JOB_MAP"

@@ -1089,6 +1089,14 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         `requested` is the source a selection is about to load (None for an unload): an incoming
         filament cut short in the tube is in the way of any OTHER source of this head."""
         load = self.loaded.get(head)
+        if load.state == "empty" and caps.toolhead_sensor and self._presence(head, caps) is True:
+            # AUD-05 A12: filament at a head recorded empty. The sensor is trusted: a head with one
+            # route holds that route's filament (RB-28 P0); at a hub head which slot is unknown, so the
+            # record goes sourceless and the change identifies it (P1) before anything feeds.
+            single = self._single_route(head)
+            if single is None or not self._settle_from_route(head, single):
+                self.loaded.mark_unknown(head, interrupted=True)
+            return self.loaded.get(head)
         if load.moving and caps.toolhead_sensor and load.destination is not None:
             # The record names the only source that can be in the head; the sensor says whether it is.
             # Present: that filament is there but was never proven loaded to the nozzle (the change was

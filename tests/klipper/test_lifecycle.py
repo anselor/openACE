@@ -15,6 +15,18 @@ SDCARD_CFG = CFG.replace("[gcode_macro T0]",
                          "[virtual_sdcard]\npath: /home/t13dp/printer_data/gcodes\n\n[gcode_macro T0]", 1)
 
 
+def assert_on_the_default_map(obj):
+    """AUD-05 A5: a print openACE did not start runs on the current default map, with nothing to type;
+    routing goes through it (the harness unit is unbound, so the select stops there)."""
+    from openace.model.topology import Destination
+    with pytest.raises(FakeCommandError, match="ACE A is unbound"):
+        obj.gcode.run("OPENACE_SELECT TOOL=0")
+    job = obj.get_status(0.0)["job"]
+    assert job["state"] == "established" and job["restored_from"] == "default_map", job
+    assert job["source"] == "default_frozen"
+    assert obj._job_map.resolve(0) == Destination("h0", "ace0", 0)
+
+
 def boot_print(tmp_path, cfg=CFG, extended_parser="v0.12"):
     printer, obj = boot(tmp_path, cfg, extended_parser=extended_parser)
     # These tests isolate filename forwarding, staging and lifecycle transitions.
@@ -343,9 +355,7 @@ def test_a_different_unwrapped_print_invalidates_the_established_map(tmp_path):
     ps.note_complete()
     ps.set_current_file("different.gcode")
     ps.note_start()                                       # unwrapped: no wrapper, no poll tick since
-    with pytest.raises(FakeCommandError, match="job mapping not established"):
-        gcode.run("M104 T0 S210")
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
+    assert_on_the_default_map(obj)               # AUD-05 A5: the old map is not inherited
 
 
 def test_a_different_subdirectory_is_not_collapsed_to_a_matching_basename(tmp_path):
@@ -358,9 +368,7 @@ def test_a_different_subdirectory_is_not_collapsed_to_a_matching_basename(tmp_pa
     ps.note_complete()
     ps.set_current_file("b/part.gcode")                   # same basename, different subdirectory
     ps.note_start()                                       # unwrapped: no wrapper, no poll tick since
-    with pytest.raises(FakeCommandError, match="job mapping not established"):
-        gcode.run("M104 T0 S210")
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
+    assert_on_the_default_map(obj)               # AUD-05 A5: the old map is not inherited
     # sanity: the normalizer itself agrees these are different, and does not collapse to basenames
     assert obj._normalize_print_file("a/part.gcode") != obj._normalize_print_file("b/part.gcode")
     assert not obj._same_print_file("a/part.gcode", "b/part.gcode")
@@ -380,7 +388,7 @@ def test_a_wrapped_subdirectory_start_stays_established_across_a_poll_tick(tmp_p
     gcode.run("M104 T0 S210")                                # still routable: never fell to unestablished
 
 
-def test_an_unwrapped_different_subdirectory_file_is_unestablished_with_a_configured_sdcard_root(tmp_path):
+def test_an_unwrapped_different_subdirectory_file_is_on_the_default_map_with_a_configured_sdcard_root(tmp_path):
     """Same shape as the no-root test above, but with a real virtual_sdcard root configured: a/part.gcode
     and b/part.gcode must still compare distinct once the root prefix is in play, not just when both sides
     are already bare relative strings."""
@@ -389,9 +397,7 @@ def test_an_unwrapped_different_subdirectory_file_is_unestablished_with_a_config
     ps.note_complete()
     ps.set_current_file("b/part.gcode")
     ps.note_start()                                          # unwrapped: no wrapper, no poll tick since
-    with pytest.raises(FakeCommandError, match="job mapping not established"):
-        gcode.run("M104 T0 S210")
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
+    assert_on_the_default_map(obj)               # AUD-05 A5: the old map is not inherited
 
 
 def test_the_absolute_path_virtual_sdcard_reports_normalises_to_the_wrappers_relative_identity(tmp_path):
@@ -413,7 +419,7 @@ def test_the_absolute_path_virtual_sdcard_reports_normalises_to_the_wrappers_rel
     gcode.run("M104 T0 S210")                                                   # still routable
 
 
-def test_the_same_file_restarted_unwrapped_after_completion_is_also_unestablished(tmp_path):
+def test_the_same_file_restarted_unwrapped_after_completion_is_also_on_the_default_map(tmp_path):
     """Control: a print openACE did not start is unestablished on its own terms (regardless of the file
     comparison above) once its completion has actually been observed - the map belongs to a start openACE
     ran, not to a filename that happens to repeat."""
@@ -424,9 +430,7 @@ def test_the_same_file_restarted_unwrapped_after_completion_is_also_unestablishe
     assert obj.job_active is False
     ps.set_current_file("old.gcode")
     ps.note_start()                                       # unwrapped restart of the very same file
-    with pytest.raises(FakeCommandError, match="job mapping not established"):
-        gcode.run("M104 T0 S210")
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
+    assert_on_the_default_map(obj)               # AUD-05 A5: the old map is not inherited
 
 
 def test_job_map_default_establishes_the_map_and_unblocks_routing(tmp_path):
@@ -454,15 +458,13 @@ def test_job_map_with_an_explicit_map_establishes_it(tmp_path):
     assert obj.get_status(0.0)["job"]["pairs"] == [[0, 2]]
 
 
-def test_an_invalid_map_leaves_the_job_unestablished(tmp_path):
+def test_an_invalid_map_leaves_the_job_on_the_default_map(tmp_path):
     printer, obj, gcode, started, ps = boot_print(tmp_path)
     ps.note_start()
     printer.get_reactor().advance(3.0)
     with pytest.raises(FakeCommandError, match="MAP rejected"):
         gcode.run('OPENACE_JOB_MAP MAP="[[0,9]]"')
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
-    with pytest.raises(FakeCommandError, match="job mapping not established"):
-        gcode.run("OPENACE_SELECT TOOL=0")
+    assert_on_the_default_map(obj)
 
 
 def test_job_map_requires_exactly_one_of_map_or_default(tmp_path):
@@ -472,7 +474,7 @@ def test_job_map_requires_exactly_one_of_map_or_default(tmp_path):
     for bad in ("OPENACE_JOB_MAP", 'OPENACE_JOB_MAP MAP="[[0,1]]" DEFAULT=1'):
         with pytest.raises(FakeCommandError, match="exactly one of"):
             gcode.run(bad)
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
+    assert_on_the_default_map(obj)
 
 
 def test_job_map_never_replaces_an_established_prints_frozen_map(tmp_path):
@@ -500,7 +502,7 @@ def test_job_map_default_takes_only_the_literal_one(tmp_path):
     for bad in ("OPENACE_JOB_MAP DEFAULT=2", "OPENACE_JOB_MAP DEFAULT=0", "OPENACE_JOB_MAP DEFAULT=yes"):
         with pytest.raises(FakeCommandError, match="only the literal value 1"):
             gcode.run(bad)
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
+    assert_on_the_default_map(obj)
     gcode.run("OPENACE_JOB_MAP DEFAULT=1")
     assert obj.get_status(0.0)["job"]["state"] == "established"
 
@@ -514,11 +516,11 @@ def test_a_fresh_start_through_the_wrappers_is_unaffected(tmp_path):
         gcode.run("OPENACE_SELECT TOOL=0")
 
 
-def test_an_unestablished_job_clears_when_the_print_ends(tmp_path):
+def test_an_unannounced_job_clears_when_the_print_ends(tmp_path):
     printer, obj, gcode, started, ps = boot_print(tmp_path)
     ps.note_start()
     printer.get_reactor().advance(3.0)
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
+    assert_on_the_default_map(obj)
     ps.note_cancel()
     printer.get_reactor().advance(3.0)
     assert obj.job_active is False and obj.get_status(0.0)["job"]["state"] == "none"
@@ -593,9 +595,7 @@ def test_a_resume_is_caught_without_waiting_for_a_poll_tick(tmp_path):
     printer, obj, gcode, started, ps = boot_print(tmp_path)
     ps.note_start()                                      # resumed this instant; no poll has run
     assert obj.job_active is False                       # nothing has observed it yet
-    with pytest.raises(FakeCommandError, match="job mapping not established"):
-        gcode.run("OPENACE_SELECT TOOL=0")
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
+    assert_on_the_default_map(obj)
 
 
 def test_an_edit_is_refused_in_the_same_window(tmp_path):
@@ -622,7 +622,7 @@ def test_job_map_preserves_slicer_expectations_and_pending_temps(tmp_path):
     printer, obj, gcode, started, ps = boot_print(tmp_path)
     ps.note_start()                                       # a vendor resume openACE did not start
     printer.get_reactor().advance(3.0)
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
+    assert_on_the_default_map(obj)
     from openace.model.expectations import ToolExpectation
     obj.expectations.exps.reset(declared=True)
     obj.expectations.exps.set(ToolExpectation(0, "PLA", "#FF0000", 210, "PLA Red", True, 0.4, None, None))
@@ -725,7 +725,7 @@ def test_job_map_clears_a_leftover_m23_stage(tmp_path):
     printer, obj, gcode, started, ps = boot_print(tmp_path)
     ps.note_start()                                       # a vendor resume openACE did not start
     printer.get_reactor().advance(3.0)
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
+    assert_on_the_default_map(obj)
 
     class _LeftoverStage:
         blocked_reason = None

@@ -98,7 +98,14 @@ def test_the_route_fingerprint_hashes_the_historical_head_repr_while_extruder_in
 
 
 def test_purge_multiplier_reaches_the_coordinator_and_stays_out_of_the_fingerprint(rig):
-    """PURGE-02: per head, default 1; not route geometry."""
+    """PURGE-02: per head, the target's default when unset (1 for a target that states none), the
+    head's own value when set; not route geometry."""
     r = rig()
-    assert r.obj.coordinator.config.purge_multiplier("h0") == 1.0
+    assert r.obj.coordinator.config.purge_multiplier("h0") == r.obj.target.purge_multiplier
+    r.obj.target.purge_multiplier = 0.38
+    assert r.obj.coordinator.config.purge_multiplier("h0") == 0.38
+    import dataclasses
+    r.obj._head_cfgs = [dataclasses.replace(c, purge_multiplier=1.5) if c.id == "h0" else c
+                        for c in r.obj._head_cfgs]
+    assert r.obj.coordinator.config.purge_multiplier("h0") == 1.5
     assert "purge_multiplier" not in r.obj.coordinator.config.adaptive_config_fingerprint

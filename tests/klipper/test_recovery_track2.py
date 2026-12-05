@@ -429,22 +429,28 @@ def test_an_interrupted_vendor_handoff_can_be_resumed_again(rig, tmp_path):
 
 @pytest.mark.parametrize("map_command", ["DEFAULT=1", 'MAP="[[0,0]]"'])
 def test_explicit_map_adopts_restart_replay_then_real_load_continues_file(rig, tmp_path, map_command):
+    """AUD-05 A5: a print observed after a restart runs on the current default map with nothing typed;
+    the file's T0 loads at once. OPENACE_JOB_MAP may still replace that default while it is paused,
+    and the pause record is adopted rather than lost."""
     r = rig()
     r.setup_map()
     pr, events, path = vendor_printer(r, tmp_path)
     r.run('SDCARD_PRINT_FILE FILENAME="%s"' % path)
-    r.obj._mark_unestablished("printing")  # restart observation: no old map may be guessed
+    r.obj._mark_unestablished("printing")  # restart observation: no old map is inherited
     sd = r.printer.lookup_object("virtual_sdcard")
     gcode = r.printer.lookup_object("gcode")
     sd.run_sd_line(gcode, "T0")
+    assert not pr.is_paused, "\n".join(gcode.responses[-8:])
+    assert r.obj.store.loaded.get("h0").verified
+    r.obj.lifecycle._install_pause_entries()
+    r.run("PAUSE")
     before = r.obj.resume_transaction.pending
-    assert before.replay["macro"] == "T0" and pr.is_paused
+    assert before is not None and pr.is_paused
     generation = r.obj._job_generation
     r.run("OPENACE_JOB_MAP " + map_command)
     assert r.obj._job_generation > generation
     assert r.obj.resume_transaction.pending is before
     assert before.generation == r.obj._job_generation
-    assert before.replay["job"] == r.obj._job_identity()
     r.run("RESUME")
     assert events.count("vendor_resume") == 1
     assert r.obj.store.loaded.get("h0").verified
@@ -580,15 +586,8 @@ def test_new_unestablished_job_does_not_expose_previous_pause(rig, tmp_path):
     old = r.obj.resume_transaction.pending
     r.obj._mark_unestablished("printing", detail="a different file was observed")
     assert r.obj.coordinator.paused is None
-    gcode = r.printer.lookup_object("gcode")
-    r.printer.lookup_object("virtual_sdcard").run_sd_line(gcode, "T1")
-    current = r.obj.resume_transaction.pending
-    assert current is not old
-    assert current.required_tool == 1
-    r.run('OPENACE_JOB_MAP MAP="[[1,0]]"')
-    assert r.obj.resume_transaction.pending is current
-    assert current.generation == r.obj._job_generation
-    assert current.replay["job"] == r.obj._job_identity()
+    assert r.obj.resume_transaction.pending is not old
+    assert r.obj.get_status(0)["job"]["restored_from"] == "default_map"   # AUD-05 A5
 
 
 def test_never_retry_fault_remains_binding_beside_completed_start_replay(rig, tmp_path):

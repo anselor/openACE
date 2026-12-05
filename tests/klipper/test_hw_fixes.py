@@ -106,15 +106,69 @@ def test_the_coordinator_is_repointed_at_the_driver_the_reopen_built(rig):
     assert r.obj.coordinator.units["ace0"].snapshot().connected
 
 
-def test_a_reopen_that_finds_a_different_unit_is_refused(rig):
-    """Ruling 1: reconnecting re-identifies, and a changed identity is a replacement, not a reconnect."""
+def test_a_reopen_that_finds_a_different_unit_adopts_it_and_keeps_the_head_record(rig):
+    """AUD-05 A1: re-plugged through another cable or adapter (or another unit): openACE adopts what
+    is attached, saves that identity and keeps what the head holds as history for its sensor to
+    corroborate. Nothing to type, nothing refused."""
     r = rig()
+    r.setup_map()
+    _present(r)
     unit = _unplug(r)
+    remembered(r.obj, 'h0', 'ace0', 0)
     unit.record.device = "a-different-unit"
     r.run("OPENACE_RECOVER")
-    assert unit.replaced_reason, "the reopen adopted a unit it did not bind"
-    assert "OPENACE_UNIT_ACCEPT" in unit.replaced_reason
-    assert not unit.driver.snapshot().connected
+    assert not unit.replaced_reason
+    assert r.wait(lambda: unit.driver.snapshot().connected)
+    assert unit.record.device != "a-different-unit"
+    assert r.obj.store.unit_identity("ace0")["device"] == unit.record.device, "the adopted identity is saved"
+    load = r.obj.store.loaded.get('h0')
+    assert load.destination == Destination('h0', 'ace0', 0), load
+    said = r.printer.lookup_object('gcode').responses
+    assert any('ACE A' in m and 'adopted' in m for m in said), said[-5:]
+    assert not any('OPENACE_UNIT_ACCEPT' in m or 'ace0' in m for m in said if 'adopted' in m)
+
+
+def test_a_different_unit_does_not_confirm_the_previous_units_unconfirmed_stop(rig):
+    """Review of AUD-05 A1: stop obligations are keyed by unit id. When another ACE answers as ace0, a
+    stop the previous ACE never confirmed stays, with its critical alert: that ACE may still feed."""
+    r = rig()
+    r.setup_map()
+    unit = _unplug(r)
+    r.obj.coordinator._mark_stop_pending("ace0", "feed:lost", 0)
+    unit.record.device = "a-different-unit"
+    with pytest.raises(FakeCommandError, match="may still be feeding"):
+        r.run("OPENACE_RECOVER")
+    assert unit.driver.snapshot().connected
+    assert r.obj.coordinator.stop_pending["ace0"]
+    critical = [a for a in r.obj._alerts() if a["severity"] == "critical"]
+    assert critical and "ACE A" in critical[0]["message"] and "ace0" not in critical[0]["message"]
+
+
+def test_the_next_recover_after_the_alert_releases_the_previous_units_stop(rig):
+    """The hold from a UID change never needs the old ACE back or a restart: the press after the
+    critical alert is the person's word that the previous ACE is off."""
+    r = rig()
+    r.setup_map()
+    unit = _unplug(r)
+    r.obj.coordinator._mark_stop_pending("ace0", "feed:lost", 0)
+    unit.record.device = "a-different-unit"
+    with pytest.raises(FakeCommandError, match="may still be feeding"):
+        r.run("OPENACE_RECOVER")
+    assert [a for a in r.obj._alerts() if a["severity"] == "critical"]
+    r.run("OPENACE_RECOVER")
+    assert not r.obj.coordinator.stop_pending["ace0"]
+    assert not [a for a in r.obj._alerts() if a["severity"] == "critical"]
+
+
+def test_a_new_adapter_on_the_same_unit_confirms_its_stop_as_before(rig):
+    r = rig()
+    r.setup_map()
+    unit = _unplug(r)
+    r.obj.coordinator._mark_stop_pending("ace0", "feed:lost", 0)
+    unit.record.adapter = "ANOTHER-ADAPTER"
+    r.run("OPENACE_RECOVER")
+    assert not r.obj.coordinator.stop_pending["ace0"]
+    assert not [a for a in r.obj._alerts() if a["severity"] == "critical"]
 
 
 def test_a_reopen_is_refused_while_the_previous_worker_is_still_alive(rig):
@@ -176,8 +230,7 @@ def test_a_reopen_never_restores_loaded_state_verification(rig):
     _present(r)                                  # filament IS there; which spool it is, is not known
     unit = _unplug(r)
     r.obj.store.loaded.mark_unknown("h0")
-    with pytest.raises(FakeCommandError):
-        r.run("OPENACE_RECOVER")                     # h0 is unknown and nothing here can prove it
+    r.run("OPENACE_RECOVER")                         # AUD-05 A12: noted, not refused; P1 identifies it
     assert unit.driver.snapshot().connected, unit.error
     assert r.obj.store.loaded.get("h0").state == "unknown"
 
@@ -234,8 +287,10 @@ def test_recovery_reads_presence_on_demand_when_no_edge_was_observed(rig):
     assert actions.sensor_modes()["h0"] == "event"
     _present(r)                                      # filament is there, and no edge announced it
     assert actions.read_presence("h0") is True
-    assert "no toolhead sensor" not in _needs_confirmation(r)
-    assert "did not load" in _needs_confirmation(r)       # RB-28: information, never a question
+    r.run("OPENACE_RECOVER HEAD=h0")                     # AUD-05 A12: noted, never a hold
+    said = "\n".join(r.printer.lookup_object("gcode").responses[-5:])
+    assert "no toolhead sensor" not in said
+    assert "did not load" in said, said                  # RB-28: information, never a question
 
 
 def test_a_qualified_sensor_still_records_an_empty_head_on_its_own(rig):

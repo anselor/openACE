@@ -189,6 +189,10 @@ def test_the_zr_ultra_target_states_its_purge_minimum_and_min_flush_vol():
     target = load_extra("openace_adapter_zr_ultra").ZrUltraAdapter().target_defaults()
     resolved = resolve_target(parse_config(*base())[0], target)
     assert (resolved.purge_minimum_mm3, resolved.min_flush_vol_mm3) == (15.0, 0.0)
+    # The owner's FastPurge calibration (2026-12-05): the ZR-Ultra's own purge multiplier.
+    assert resolved.purge_multiplier == 0.38
+    from openace.binding.target import TargetDefaults
+    assert resolve_target(parse_config(*base())[0], TargetDefaults()).purge_multiplier == 1.0
 
 
 def test_sensor_to_nozzle_is_absent_by_default_and_a_whole_length_in_10_to_150():
@@ -204,10 +208,11 @@ def test_sensor_to_nozzle_is_absent_by_default_and_a_whole_length_in_10_to_150()
             parse_config(main, heads, units)
 
 
-def test_purge_multiplier_is_per_head_positive_and_defaults_to_1():
-    """PURGE-02 (owner, 2026-12-05): scales openACE's own computed purge on that head."""
+def test_purge_multiplier_is_per_head_positive_and_unset_by_default():
+    """PURGE-02 (owner, 2026-12-05): scales openACE's own computed purge on that head; unset = the
+    printer target's default."""
     _cfg, heads, _units = parse_config(*base())
-    assert heads[0].purge_multiplier == 1.0
+    assert heads[0].purge_multiplier is None
     main, heads, units = base()
     heads["h0"] = dict(heads["h0"], purge_multiplier=" 1.25 ")
     assert parse_config(main, heads, units)[1][0].purge_multiplier == 1.25

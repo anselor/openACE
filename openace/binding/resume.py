@@ -59,6 +59,7 @@ class PauseRecord:
     internal_error_id: Optional[str] = None
     internal_retry_used: bool = False
     internal_resolved: bool = False
+    required_derived: bool = False      # required_tool only came from the head record (AUD-05 D1)
 
 
 @dataclass(frozen=True)
@@ -315,11 +316,13 @@ class ResumeTransaction:
         record.admission_pause = dict(value)
 
     def adoption_context(self):
-        """Only an explicit map for this unestablished print can adopt its unfinished command."""
+        """Only an explicit map for a print running on the automatic default map (AUD-05 A5) can
+        adopt its unfinished command."""
         record = self.pending
+        job = self.host.job if isinstance(getattr(self.host, "job", None), dict) else {}
         if (record is not None and record.generation == self.host._job_generation
                 and record.job_identity == self.host._job_identity()
-                and record.job_identity[2] == "unestablished"):
+                and job.get("restored_from") == "default_map"):
             return record
         return None
 
@@ -435,8 +438,9 @@ class ResumeTransaction:
             status["pause_evidence_error"] = record.interruption_state_error
         return status
 
-    def retain(self, required_tool=None, pause=None, replay=None):
-        """Capture unfinished print work when it fails, before an operator can clear its view."""
+    def retain(self, required_tool=None, pause=None, replay=None, derived=False):
+        """Capture unfinished print work when it fails, before an operator can clear its view.
+        `derived`: `required_tool` only came from the head record (AUD-05 D1)."""
         host = self.host
         if (self.pending is None or self.pending.generation != host._job_generation
                 or self.pending.job_identity != host._job_identity()):
@@ -446,9 +450,11 @@ class ResumeTransaction:
                                          host.last_error, host._fault_sequence, host.error_revision)
             self.pending.job_identity = host._job_identity()
             self.pending.last_good_tool = host._resume_tool()
+            self.pending.required_derived = bool(derived and required_tool is not None)
         else:
             if self.pending.required_tool is None:
                 self.pending.required_tool = required_tool
+                self.pending.required_derived = bool(derived and required_tool is not None)
             if self.pending.pause is None and pause:
                 self.pending.pause = dict(pause)
             if self.pending.replay is None and replay:
@@ -506,6 +512,15 @@ class ResumeTransaction:
                     raise
                 raise critical from (original if original is not None else exc)
 
+    def _same_head(self, tool, other):
+        host = self.host
+        try:
+            a = resolve(int(tool), host._job_map, host.store.default_map)
+            b = resolve(int(other), host._job_map, host.store.default_map)
+        except Exception:
+            return False
+        return a is not None and b is not None and a.head == b.head
+
     def _stage(self, stage):
         """Say where an accepted RESUME is, for a screen: openACE's own filament work, then the
         printer's own resume (heat and return), then nothing. Published at once, not at the next tick
@@ -537,11 +552,13 @@ class ResumeTransaction:
             tool = pause.get("tool") if pause else None
             if tool is None and replay is not None:
                 tool = replay.get("tool")
+            derived = False
             if tool is None:
-                tool = host._resume_tool()
+                tool, derived = host._derived_resume_tool()
             self.pending = PauseRecord(generation, tool, dict(pause) if pause else None,
                                          dict(replay) if replay else None, host.last_error,
                                          host._fault_sequence, host.error_revision)
+            self.pending.required_derived = derived
             self.pending.job_identity = host._job_identity()
             self.pending.last_good_tool = host._resume_tool()
         attempt = self.pending
@@ -554,7 +571,15 @@ class ResumeTransaction:
             if attempt.required_tool is None and host._interrupted_start is not None:
                 attempt.required_tool = host._interrupted_start.get("tool")
             if attempt.required_tool is None:
-                attempt.required_tool = host._resume_tool()
+                attempt.required_tool, attempt.required_derived = host._derived_resume_tool()
+        if (attempt.required_derived and host._print_tool is not None
+                and host._print_tool != attempt.required_tool
+                and self._same_head(attempt.required_tool, host._print_tool)):
+            # AUD-05 D1: the target only came from what the head held, and a person has since
+            # selected a tool for THAT head while the print was paused. That selection is what the
+            # print goes on with. A selection on another head says nothing about this print.
+            attempt.required_tool = host._print_tool
+            attempt.required_derived = False
         if attempt.pause is None and pause:
             attempt.pause = dict(pause)
         attempt.error = host.last_error
@@ -562,6 +587,16 @@ class ResumeTransaction:
         attempt.error_revision = host.error_revision
         previous_assist_ids = ({owner["id"] for owner in coordinator.buffer_status().values()}
                                if coordinator is not None else set())
+        # AUD-05 D4: the console line that stops this attempt is what its restored notice says.
+        stopped_by = []
+        paused_at_start = pause
+        respond_raw = gcmd.respond_raw
+
+        def say(text):
+            if str(text).startswith("!! "):
+                stopped_by.append(str(text))
+            return respond_raw(text)
+        gcmd.respond_raw = say
         self.running = True
         self._stage("filament")
         def same_attempt():
@@ -678,8 +713,27 @@ class ResumeTransaction:
                                             same_attempt, sys.exc_info()[1])
             finally:
                 if self.pending is attempt and host._job_generation == generation:
-                    if coordinator is not None and coordinator.paused is None and attempt.pause is not None:
-                        coordinator.paused = dict(attempt.pause)
+                    standing = coordinator.paused if coordinator is not None else None
+                    base = (attempt.pause if standing is None
+                            else standing if standing is paused_at_start else None)
+                    if base is not None:
+                        # Restored when this attempt took the pause, or updated when it is the same
+                        # notice still standing; a notice set during the attempt is left as it is.
+                        restored = dict(base)
+                        restored.pop("resume_reason", None)
+                        if stopped_by:
+                            # AUD-05 D4: the notice says why THIS resume stopped; the pause keeps its
+                            # own stage and code.
+                            text = stopped_by[-1]
+                            for prefix in ("!! openace: ", "!! "):
+                                if text.startswith(prefix):
+                                    text = text[len(prefix):]
+                                    break
+                            relabel = getattr(host, "_relabel", None)
+                            restored["resume_reason"] = relabel(text) if relabel is not None else text
+                        if standing is None or stopped_by:
+                            coordinator.paused = restored
                 host._resume_required_tool = None
+                gcmd.respond_raw = respond_raw
                 self.running = False
                 self._stage(None)

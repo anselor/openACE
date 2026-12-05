@@ -197,7 +197,7 @@ macro. `_OPENACE_ZRU_UNLOAD_CLEAR` is gone too: the pull-back after the tip shap
 
 | Command | Purpose | Slicer |
 |---|---|---|
-| `OPENACE_JOB_MAP MAP="[[s,v],...]"` or `OPENACE_JOB_MAP DEFAULT=1` | Establish the job map for a print openACE did not see start (after a restart or resume). Give exactly one of the two. Refused when no print is active and when the job already has a map. | no |
+| `OPENACE_JOB_MAP MAP="[[s,v],...]"` or `OPENACE_JOB_MAP DEFAULT=1` | Replace the map of a print openACE did not see start (after a restart or resume). Such a print uses the current default map on its own; this command is only needed to give it a different one. Give exactly one of the two. Refused when no print is active and when the print already has a map from its start or from this command. | no |
 | `OPENACE_JOB_CLEAR` | Drop the frozen job map (also automatic on complete / cancel / error / restart). | no |
 
 ## Hooks for vendor macros

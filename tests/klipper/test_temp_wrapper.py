@@ -180,39 +180,28 @@ def test_a_shutdown_cancels_a_routed_wait(tmp_path):
     assert heaters.waits[-1][2] is True and printer.is_shutdown()
 
 
-def test_a_T_addressed_heater_command_is_refused_while_the_job_is_unestablished(tmp_path):
-    """A T-addressed M104/M109 would heat whichever head the map says, so it is a routed operation."""
+def test_a_T_addressed_heater_command_routes_through_the_default_map_on_an_unannounced_print(tmp_path):
+    """AUD-05 A5: a print openACE did not start runs on the current default map, so a T-addressed
+    M104/M109 heats the head that map names, with nothing to type first."""
     printer, obj, gcode, heaters = boot_with_heaters(tmp_path)
     ps = printer.lookup_object("print_stats")
     obj._install_lifecycle_hooks()
     ps.note_start()                                      # a resume openACE did not start
     printer.get_reactor().advance(3.0)
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
-    n = len(heaters.calls)
-    with pytest.raises(FakeCommandError, match="job mapping not established"):
-        gcode.run("M104 S200 T1")
-    with pytest.raises(FakeCommandError, match="job mapping not established"):
-        gcode.run("M109 S200 T1")
-    assert len(heaters.calls) == n
-    gcode.run("M104 S200")                               # no T: untouched pass-through is unaffected
-    assert printer.lookup_object("gcode_macro M104").calls
-    gcode.run("OPENACE_JOB_MAP DEFAULT=1")
+    assert obj.get_status(0.0)["job"]["restored_from"] == "default_map"
     gcode.run("M104 S200 T1")
     assert heaters.calls[-1] == ("extruder", 200.0, False)
 
 
-def test_a_routed_heater_command_is_refused_in_the_polling_window(tmp_path):
-    """Codex's case: note_start() followed immediately by a T-addressed M104, with no clock advance."""
+def test_a_routed_heater_command_in_the_polling_window_uses_the_default_map(tmp_path):
+    """Codex's case: note_start() followed immediately by a T-addressed M104, with no clock advance.
+    The guard reconciles synchronously, so the command routes through the fresh default map."""
     printer, obj, gcode, heaters = boot_with_heaters(tmp_path)
     obj._install_lifecycle_hooks()
     printer.lookup_object("print_stats").note_start()
-    n = len(heaters.calls)
-    with pytest.raises(FakeCommandError, match="job mapping not established"):
-        gcode.run("M104 S210 T0")
-    with pytest.raises(FakeCommandError, match="job mapping not established"):
-        gcode.run("M109 S210 T1")
-    assert len(heaters.calls) == n
-    assert obj.get_status(0.0)["job"]["state"] == "unestablished"
+    gcode.run("M104 S210 T1")
+    assert heaters.calls[-1] == ("extruder", 210.0, False)
+    assert obj.get_status(0.0)["job"]["restored_from"] == "default_map"
 
 
 # ------------------------------------------- round-6: resolve AFTER the guard, never before

@@ -170,9 +170,9 @@ def test_recover_verified_empty_with_present_sensor_is_a_contradiction(rig):
     assert loaded.get("h0").verified_empty
     printer.set_sensor("h0", True)
     report = coord.recover("h0")
-    assert not report.ok
+    assert report.ok                                       # AUD-05 A12: noted, never a hold
     assert not loaded.get("h0").verified_empty
-    q = " ".join(report.waiting)
+    q = " ".join(report.applied)
     assert "h0" in q and "did not load" in q and "CONFIRM" not in q     # RB-28 R-j: no question
 
 
@@ -236,7 +236,7 @@ def test_held_unknown_with_present_sensor_is_not_relabelled_by_a_manual_tool(rig
     loaded.mark_unknown("h0", interrupted=True)
     printer.set_sensor("h0", True)
     report = coord.recover("h0")
-    assert not report.ok and loaded.get("h0").state == "unknown" and loaded.get("h0").destination is None
+    assert report.ok and loaded.get("h0").state == "unknown" and loaded.get("h0").destination is None
     calls = len(unit.calls)
     out = coord.select_tool(5)
     assert not out.ok and out.stage in ("identify", "preflight"), out

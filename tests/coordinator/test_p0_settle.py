@@ -74,5 +74,5 @@ def test_sourceless_filament_at_a_two_route_head_waits_for_the_next_change_witho
     assert load.state == 'unknown' and load.destination is None
     assert not r['loaded'].is_held_unknown('h0')
     no_question(report)
-    text = " ".join(report.waiting)
-    assert 'next load or unload' in text, report.waiting
+    assert report.ok, report.waiting                    # AUD-05 A12: noted, never a hold
+    assert 'next load or unload' in " ".join(report.applied), report.applied

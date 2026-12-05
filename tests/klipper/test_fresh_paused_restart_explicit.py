@@ -33,16 +33,14 @@ def test_fresh_paused_host_requires_mapping_tool_and_original_evidence(rig, tmp_
     # Vendor/power-loss port reports paused, but does NOT import the previous
     # Python record, its selected tool, targets or saved gcode coordinates.
     pr2.is_paused = pr2.pause_command_sent = pr2.suspended = True
-    before = len(fresh.device.moves)
     fresh.run('RESUME')
-    assert pr2.is_paused and 'vendor_resume' not in events2
-    assert len(fresh.device.moves) == before
-    assert not fresh.obj._job_established
-    fresh.run('OPENACE_JOB_MAP DEFAULT=1')
+    # AUD-05 A5: the print is on the current default map at once (nothing to type). Without the
+    # original pause evidence (audit item 8, open) the printer's resume still does not run.
     assert fresh.obj._job_established
+    assert fresh.obj.get_status(0)['job']['restored_from'] == 'default_map'
+    assert pr2.is_paused and 'vendor_resume' not in events2
     fresh.run('RESUME')
     assert pr2.is_paused and 'vendor_resume' not in events2
-    assert len(fresh.device.moves) == before
     responses = '\n'.join(fresh.printer.lookup_object('gcode').responses)
     assert 'required tool' in responses or 'original' in responses, responses
     assert fresh.obj.resume_transaction.pending is not original_record

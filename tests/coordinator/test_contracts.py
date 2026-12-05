@@ -18,9 +18,11 @@ def test_already_triggered_sensor_on_verified_empty_head_is_rejected(rig):
     printer.set_sensor("h0", True)                                # sensor falsely (or stalely) shows present
     calls_before = len(unit.calls)
     out = coord.select_tool(0)
-    assert not out.ok and out.stage == "feed"
-    assert "sensor already triggered" in out.reason
-    assert not any(c[0] == "feed" for c in unit.calls[calls_before:])
+    # AUD-05 A12: the sensor is trusted, so the filament is identified (RB-28 P1) rather than refused;
+    # this rig matches no slot, so it is an alert and nothing is loaded.
+    assert not out.ok and out.stage == "identify", out
+    assert "did not load" in out.reason
+    assert not any(c[0] == "feed" and ":push:" not in str(c) for c in unit.calls[calls_before:])
 
 
 # (c) duplicate events: repeated observations are harmless and cannot double-complete an operation.

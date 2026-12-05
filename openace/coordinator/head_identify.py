@@ -33,6 +33,12 @@ class HeadIdentifyMixin:
         return bool(caps.toolhead_sensor and load.state == "unknown" and load.destination is None
                     and len(self._ace_routes(head)) >= 2 and self._presence(head, caps) is True)
 
+    def needs_identify(self, head: str) -> bool:
+        """Public form of `_needs_identify` for the binding's resume (AUD-05 review): sourceless
+        filament at a head with two or more ACE routes, its sensor reading present."""
+        caps = self.printer.capabilities().heads.get(head)
+        return bool(caps is not None and self._needs_identify(head, self.loaded.get(head), caps))
+
     def identify_occupant(self, head: str) -> Tuple[bool, str]:
         """Run P1 on `head`. (True, "") with the occupant recorded in transit; (False, text) otherwise,
         `text` the alert (or why it could not run). Runs as its own operation, before any heat."""

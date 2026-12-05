@@ -43,6 +43,9 @@ class TargetDefaults:
     # the colour formula. A target states its own; these are only what a target that says nothing gets.
     purge_minimum_mm3: float = 15.0
     min_flush_vol_mm3: float = 0.0
+    # PURGE-02: the scale on openACE's own computed purge for a head whose `[openace_head]
+    # purge_multiplier` is not set (the slicer's table purge is never scaled).
+    purge_multiplier: float = 1.0
 
 
 @dataclass
@@ -53,6 +56,7 @@ class ResolvedTarget:
     dock_sensor: Optional[Callable[[int], Optional[str]]]
     purge_minimum_mm3: float = 15.0
     min_flush_vol_mm3: float = 0.0
+    purge_multiplier: float = 1.0
 
 
 def resolve_target(cfg: OpenACEConfig, defaults: TargetDefaults) -> ResolvedTarget:
@@ -77,4 +81,5 @@ def resolve_target(cfg: OpenACEConfig, defaults: TargetDefaults) -> ResolvedTarg
             raise ConfigError("the printer adapter's mount_hall_band default is not lo <= hi: %r" % (band,))
     return ResolvedTarget(macros=macros, mount_hall=str(hall).strip(), mount_hall_band=band,
                           dock_sensor=defaults.dock_sensor, purge_minimum_mm3=float(defaults.purge_minimum_mm3),
-                          min_flush_vol_mm3=float(defaults.min_flush_vol_mm3))
+                          min_flush_vol_mm3=float(defaults.min_flush_vol_mm3),
+                          purge_multiplier=float(defaults.purge_multiplier))

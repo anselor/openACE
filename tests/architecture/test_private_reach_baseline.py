@@ -138,6 +138,7 @@ BASELINE = {('openace_heater.py', 'HeaterRouting', 'failed_standby', 'host', '_r
  ('openace_lifecycle.py', 'Lifecycle', '_mark_unestablished', 'host', '_job_established', 'write'): 1,
  ('openace_lifecycle.py', 'Lifecycle', '_mark_unestablished', 'host', '_job_map', 'write'): 1,
  ('openace_lifecycle.py', 'Lifecycle', '_mark_unestablished', 'host', '_staged', 'write'): 1,
+ ('openace_lifecycle.py', 'Lifecycle', '_mark_unestablished', 'host', '_sync_routing', 'call'): 1,
  ('openace_lifecycle.py', 'Lifecycle', '_note_start_state', 'host', '_job_seen_busy', 'write'): 1,
  ('openace_lifecycle.py', 'Lifecycle', '_poll_print_state', 'host', '_poll_stopped', 'read'): 2,
  ('openace_lifecycle.py', 'Lifecycle', '_poll_print_state', 'host', '_reconcile_print_state', 'call'): 1,

@@ -22,10 +22,12 @@ def test_persisted_empty_not_verified_is_not_fed_into(rig):
     loaded.set("h0", HeadLoad.empty(Evidence.PERSISTED))
     calls_before = len(unit.calls)
     out = coord.select_tool(0)
+    # AUD-05 A12: the sensor reads filament, so the change identifies it first (RB-28 P1); in this
+    # rig no slot matches, so it is an alert and nothing is loaded.
     assert not out.ok
-    assert out.stage == "unload"
-    assert "not confirmed" in out.reason and "OPENACE_" not in out.reason
-    assert unit.calls[calls_before:] == []          # no feed (or any other) call was issued on the unit
+    assert out.stage == "identify", out
+    assert "OPENACE_" not in out.reason
+    assert not any(c[0] == "feed" and ":push:" not in str(c) for c in unit.calls[calls_before:])
 
 
 def test_unit_fault_during_feed_aborts(rig):
@@ -163,8 +165,8 @@ def test_recover_reports_sourceless_filament_without_asking(rig):
     coord, printer, loaded = rig["coord"], rig["printer"], rig["loaded"]
     loaded.mark_unknown("h0"); printer.set_sensor("h0", True)
     report = coord.recover("h0")
-    assert not report.ok and "did not load" in report.waiting[0]
-    assert "CONFIRM" not in report.waiting[0]
+    assert report.ok and "did not load" in report.applied[0]      # AUD-05 A12: noted, never a hold
+    assert "CONFIRM" not in report.applied[0]
 
 
 

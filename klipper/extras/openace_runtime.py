@@ -245,6 +245,9 @@ class UnitRuntime:
         self.observed_record = None        # what the refused connection evidenced, kept for ACCEPT
         self.slot_text = None              # (unit id, slot) -> "ACE A slot 2", for the driver's log lines
         self.replaced_reason = ""          # set when a replacement is detected; cleared by ACCEPT
+        self.adopted = None                # AUD-05 A1: what the last identification adopted, for the host
+        self.crossed = None                # AUD-05 A1 review: this port reaches another unit's ACE
+        self.uid_owner = None              # (asking unit id, firmware UID) -> the unit that UID is on record for
         self.status = "not started"
         self.error = ""
         # Bumped whenever an attempt in flight is ABANDONED. `open()` captures
@@ -287,17 +290,33 @@ class UnitRuntime:
         return self.candidate
 
     def check_identity(self, identity):
-        """Compare what was observed against what is on record (R9). Returns a refusal reason or ""."""
+        """Compare what was observed against what is on record (R9) and adopt it. Returns "".
+
+        AUD-05 A1: a unit that comes back with a different adapter serial (another cable or adapter) or
+        firmware UID (another unit) is adopted, not refused. Refusing paused every tool change of a
+        running print and could not be accepted until the print ended. `adopted` tells the host what
+        changed, so it can say so and keep the head records as history (`_unit_heads_uncertain`)."""
         observed = self.record.observed(self.candidate, identity)
         reason = self.record.replacement_of(observed)
-        if reason:
-            self.observed_record = observed          # what ACCEPT will adopt if the operator says so
+        self.adopted = None
+        self.crossed = None
+        owner = (self.uid_owner(self.unit.id, observed.device)
+                 if reason and observed.device and self.uid_owner is not None else None)
+        if owner:
+            # Review of AUD-05 A1: this firmware UID is another configured unit's. It is never adopted
+            # here: that would make this unit's slots drive the other ACE. The host re-binds each unit
+            # to its own device when the bindings cross (`crossed`), and refuses otherwise.
+            self.crossed = {"owner": owner, "candidate": self.candidate}
             self.replaced_reason = (
-                "unit %s: %s. openACE will not adopt a unit it did not bind: the filament in the old "
-                "unit's slots is not the filament in this one's. Confirm with "
-                "OPENACE_UNIT_ACCEPT UNIT=%s once you know which unit is attached."
-                % (self.unit.id, reason, self.unit.id))
+                "unit %s's USB connection reaches unit %s's ACE (firmware UID %s), not its own; check "
+                "which ACE each USB cable goes to" % (self.unit.id, owner, observed.device))
             return self.replaced_reason
+        self.replaced_reason = ""
+        if reason:
+            self.adopted = {"reason": reason, "previous": self.record.device,
+                            "device_changed": bool(self.record.device and observed.device
+                                                   and self.record.device != observed.device)}
+            logging.warning("openace: unit %s: %s; adopting the unit now attached", self.unit.id, reason)
         self.record = IdentityRecord(observed.location, observed.adapter or self.record.adapter,
                                      observed.device or self.record.device)
         return ""
@@ -634,7 +653,8 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
                                purge_minimum_mm3=host.target.purge_minimum_mm3,
                                purge_multiplier=lambda head: next(
                                    (c.purge_multiplier for c in (getattr(host, "_head_cfgs", ()) or ())
-                                    if c.id == head), 1.0),
+                                    if c.id == head and c.purge_multiplier is not None),
+                                   host.target.purge_multiplier),
                                min_flush_vol_mm3=host.target.min_flush_vol_mm3,
                                adaptive_config_fingerprint=fingerprint,
                                adaptive_timeout_s=host.config.adaptive_timeout_s,
