@@ -108,9 +108,8 @@ class UnitPoller:
 
     def stop(self):
         """Unregister, not just park (I3): `UnitRuntime.open` builds a NEW `UnitPoller` on every
-        close/re-open cycle (`OPENACE_UNIT_ACCEPT`, a renewal, a re-identify after a replacement is
-        accepted), so parking at `NEVER` would leave one more permanently-registered reactor timer
-        behind on every cycle -- the "one owner per timer" constraint, and Global Constraint 10's
+        close/re-open cycle (a reopen, a renewal, a port handed to its unit), so parking at `NEVER`
+        would leave one more permanently-registered reactor timer behind on every cycle -- the "one owner per timer" constraint, and Global Constraint 10's
         one-reader/one-writer-thread budget, both cut against that."""
         if self.timer is not None:
             self.reactor.unregister_timer(self.timer)
@@ -136,18 +135,24 @@ class IdentityRecord:
     comparison has to survive a reconnect to mean anything.
     """
 
-    def __init__(self, location=None, adapter=None, device=None):
+    def __init__(self, location=None, adapter=None, device=None, awaiting_uid=False):
         self.location = location
         self.adapter = adapter
         self.device = device
+        # Unit-is-its-UID 1.7: registered and waiting for its first firmware UID (saved at registration).
+        self.awaiting_uid = bool(awaiting_uid)
 
     @classmethod
     def from_document(cls, saved):
         saved = saved or {}
-        return cls(saved.get("location"), saved.get("adapter"), saved.get("device"))
+        return cls(saved.get("location"), saved.get("adapter"), saved.get("device"),
+                   saved.get("awaiting_uid") is True)
 
     def to_document(self):
-        return {"location": self.location, "adapter": self.adapter, "device": self.device}
+        document = {"location": self.location, "adapter": self.adapter, "device": self.device}
+        if self.awaiting_uid and not self.device:
+            document["awaiting_uid"] = True
+        return document
 
     @property
     def distinguishable(self):
@@ -167,20 +172,6 @@ class IdentityRecord:
         return IdentityRecord(candidate.by_path or candidate.device if candidate else None,
                               candidate.serial_number if candidate else None,
                               device)
-
-    def replacement_of(self, other):
-        """Is `other` evidence that a DIFFERENT unit is now on this binding?
-
-        Only a change in something that distinguishes units counts. A location that stayed the same
-        proves nothing either way, and saying otherwise would be a claim the evidence cannot support.
-        """
-        if not (self.distinguishable and other.distinguishable):
-            return ""
-        if self.device and other.device and self.device != other.device:
-            return "firmware UID changed from %s to %s" % (self.device, other.device)
-        if self.adapter and other.adapter and self.adapter != other.adapter:
-            return "USB adapter serial changed from %s to %s" % (self.adapter, other.adapter)
-        return ""
 
     def describe(self):
         if self.device:
@@ -218,6 +209,81 @@ class CandidateCache:
             self.counters.add("candidate_walks")
 
 
+def port_key(candidate):
+    """A USB port as the port->UID table knows it: its by-path link (or tty) and the cable serial.
+
+    The serial belongs to the CH343 inside the cable, not to the ACE, so it says which CABLE; the
+    by-path says which socket. Neither says which ACE: only the firmware UID does."""
+    if candidate is None:
+        return None
+    return (candidate.by_path or candidate.device, candidate.serial_number)
+
+
+class PortTable:
+    """Unit-is-its-UID section 1.1: the firmware UID each attached port identified as.
+
+    An entry goes when its port leaves the inventory or its tty node changes (`retain`), and when a
+    session on that port loses its link (`forget`): an ACE swapped behind an unchanged cable does not
+    re-enumerate USB. `announced` remembers that the console already said a new ACE is on this port,
+    so the line appears once per plug-in or link loss, never once per re-check."""
+
+    def __init__(self):
+        self.entries = {}          # port key -> {"uid", "tty", "stamp", "announced", "at"}
+
+    def uid(self, key):
+        entry = self.entries.get(key)
+        return entry["uid"] if entry is not None else None
+
+    def set(self, key, uid, tty=None, stamp=None, at=0.0):
+        if key is None or not uid:
+            return
+        entry = self.entries.get(key)
+        announced = bool(entry and entry["uid"] == uid and entry["announced"])
+        self.entries[key] = {"uid": uid, "tty": tty, "stamp": stamp, "announced": announced, "at": at,
+                             "confirmed": True}
+
+    def unconfirm(self, key):
+        """A session on this port lost its link: the ACE behind the cable may have changed. The UID
+        stays as the last one seen there (its unit goes first), but is no longer taken as proof."""
+        entry = self.entries.get(key)
+        if entry is not None:
+            entry["confirmed"], entry["announced"] = False, False
+
+    def confirmed(self, key):
+        entry = self.entries.get(key)
+        return bool(entry and entry.get("confirmed", True))
+
+    def identified_at(self, key):
+        """When this port was last identified (reactor time), or None."""
+        entry = self.entries.get(key)
+        return entry["at"] if entry is not None else None
+
+    def forget(self, key):
+        self.entries.pop(key, None)
+
+    def announce(self, key):
+        """True the first time it is asked for this port's current entry."""
+        entry = self.entries.get(key)
+        if entry is None or entry["announced"]:
+            return False
+        entry["announced"] = True
+        return True
+
+    def retain(self, candidates, stamps):
+        """Keep only entries whose port is still attached with the same tty node (`stamps`: tty name
+        -> sysfs inode, from the inventory fingerprint)."""
+        present = {port_key(c): c for c in candidates}
+        for key in list(self.entries):
+            entry = self.entries[key]
+            candidate = present.get(key)
+            if candidate is None:
+                del self.entries[key]
+                continue
+            tty = os.path.basename(candidate.device)
+            if entry["tty"] is not None and (entry["tty"] != tty or stamps.get(tty) != entry["stamp"]):
+                del self.entries[key]
+
+
 class UnitRuntime:
     """One configured `[openace_unit]`: its port binding, transport session and driver."""
 
@@ -242,12 +308,16 @@ class UnitRuntime:
         # REL-04 F6: reply times and failures for this unit, kept across reconnects like the ID pool.
         self.reply_stats = ReplyStats()
         self.record = record or IdentityRecord()
-        self.observed_record = None        # what the refused connection evidenced, kept for ACCEPT
         self.slot_text = None              # (unit id, slot) -> "ACE A slot 2", for the driver's log lines
-        self.replaced_reason = ""          # set when a replacement is detected; cleared by ACCEPT
-        self.adopted = None                # AUD-05 A1: what the last identification adopted, for the host
-        self.crossed = None                # AUD-05 A1 review: this port reaches another unit's ACE
-        self.uid_owner = None              # (asking unit id, firmware UID) -> the unit that UID is on record for
+        # Unit-is-its-UID: the host's decision on what an identification evidenced. Called with
+        # (this runtime, observed IdentityRecord); returns a refusal or "". None: compare UIDs only.
+        self.identify = None
+        # Unit-is-its-UID: the host's filter over discovered ports, (this runtime, candidates) -> the
+        # ports this unit may open (never one the port table says is another ACE's, nor a busy one).
+        self.port_filter = None
+        self.observed = None               # what the last identification evidenced
+        self.last_port_key = None          # the port it was last on (words only; never a claim)
+        self.identification_only = False   # a port probe: opened only to read the firmware UID
         self.status = "not started"
         self.error = ""
         # Bumped whenever an attempt in flight is ABANDONED. `open()` captures
@@ -276,13 +346,45 @@ class UnitRuntime:
             if cache is not None:
                 cache.record(fingerprint, candidates)
         candidates = [c for c in candidates if getattr(c, "generation", framing.NAME) == framing.NAME]
+        if self.candidate is not None:
+            # The port this unit was last on, for words only (a stuck previous connection there).
+            self.last_port_key = port_key(self.candidate)
+        if self.port_filter is not None:
+            candidates = self.port_filter(self, candidates)
+        # Unit-is-its-UID 1.2: a unit with a firmware UID looks first where it was last seen (its
+        # identity record's by-path, then its cable serial), then at its registration's binding. These
+        # are hints: identification decides whose connection it is.
+        if self.record.device:
+            found = None
+            for hint in (("usb_path:%s" % self.record.location) if self.record.location else None,
+                         ("usb_serial:%s" % self.record.adapter) if self.record.adapter else None):
+                if hint is None or hint == self.unit.binding:
+                    continue
+                try:
+                    found = resolve_binding(self.unit.id, hint, candidates, generation=framing.NAME)
+                    break
+                except DiscoveryError:
+                    continue
+            if found is not None:
+                self.candidate = found
+                if claimed is not None and self.candidate.device in claimed:
+                    raise AmbiguousBinding(
+                        "unit %s and unit %s both resolve to %s; openACE refuses both rather than "
+                        "choosing one" % (self.unit.id, claimed[self.candidate.device], self.candidate.device))
+                return self.candidate
         # `self.candidate` is assigned BEFORE the check below can raise (M6): `_start_units`'s conflict
         # scan reads `rt.candidate` off every unit that ran `bind()`, refused or not, to find every
         # rival on a contested endpoint. Raising before this assignment would leave a refused unit's
         # `candidate` at `None`, and the scan would see only one side of the collision -- silently
         # letting the other one bind and open.
-        self.candidate = resolve_binding(self.unit.id, self.unit.binding, candidates,
-                                         generation=framing.NAME)
+        try:
+            self.candidate = resolve_binding(self.unit.id, self.unit.binding, candidates,
+                                             generation=framing.NAME)
+        except DiscoveryError:
+            # Nothing resolved: no candidate, so no stale claim on a port this unit cannot open
+            # (review of e1f9773). `last_port_key` keeps where it was, for the words.
+            self.candidate = None
+            raise
         if claimed is not None and self.candidate.device in claimed:
             raise AmbiguousBinding(
                 "unit %s and unit %s both resolve to %s; openACE refuses both rather than choosing one"
@@ -290,55 +392,34 @@ class UnitRuntime:
         return self.candidate
 
     def check_identity(self, identity):
-        """Compare what was observed against what is on record (R9) and adopt it. Returns "".
+        """Unit-is-its-UID: is the ACE on this connection this unit? Returns a refusal or "".
 
-        AUD-05 A1: a unit that comes back with a different adapter serial (another cable or adapter) or
-        firmware UID (another unit) is adopted, not refused. Refusing paused every tool change of a
-        running print and could not be accepted until the print ended. `adopted` tells the host what
-        changed, so it can say so and keep the head records as history (`_unit_heads_uncertain`)."""
+        A unit IS its firmware UID. Another UID on this unit's binding is another unit (a registered
+        one, whose connection this is, or a new ACE), never adopted into this unit's id. The host
+        decides (`identify`), because only it knows the other units and the port table. A unit whose
+        ACE reports no UID keeps its binding as its identity, as before."""
         observed = self.record.observed(self.candidate, identity)
-        reason = self.record.replacement_of(observed)
-        self.adopted = None
-        self.crossed = None
-        owner = (self.uid_owner(self.unit.id, observed.device)
-                 if reason and observed.device and self.uid_owner is not None else None)
-        if owner:
-            # Review of AUD-05 A1: this firmware UID is another configured unit's. It is never adopted
-            # here: that would make this unit's slots drive the other ACE. The host re-binds each unit
-            # to its own device when the bindings cross (`crossed`), and refuses otherwise.
-            self.crossed = {"owner": owner, "candidate": self.candidate}
-            self.replaced_reason = (
-                "unit %s's USB connection reaches unit %s's ACE (firmware UID %s), not its own; check "
-                "which ACE each USB cable goes to" % (self.unit.id, owner, observed.device))
-            return self.replaced_reason
-        self.replaced_reason = ""
-        if reason:
-            self.adopted = {"reason": reason, "previous": self.record.device,
-                            "device_changed": bool(self.record.device and observed.device
-                                                   and self.record.device != observed.device)}
-            logging.warning("openace: unit %s: %s; adopting the unit now attached", self.unit.id, reason)
+        self.observed = observed
+        if self.identify is not None:
+            refusal = self.identify(self, observed)
+        elif self.record.device and observed.device and observed.device != self.record.device:
+            refusal = ("unit %s is not connected: the ACE on its USB connection is another ACE "
+                       "(firmware UID %s)" % (self.unit.id, observed.device))
+        else:
+            refusal = ""
+        if refusal:
+            return refusal
         self.record = IdentityRecord(observed.location, observed.adapter or self.record.adapter,
-                                     observed.device or self.record.device)
+                                     observed.device or self.record.device,
+                                     self.record.awaiting_uid and not (observed.device or self.record.device))
         return ""
-
-    def accept_replacement(self):
-        """`OPENACE_UNIT_ACCEPT`: adopt the identity that was REVIEWED, not a blank one (R22).
-
-        Discarding the observed device identity here would leave the unit unidentifiable again, so the
-        next replacement would go unnoticed -- the opposite of what accepting one is for. Loaded state
-        is a separate matter and is cleared by the caller: the filament in this unit's slots is not the
-        filament that was in the old one's.
-        """
-        self.replaced_reason = ""
-        self.record = self.observed_record or self.record.observed(self.candidate, None)
-        self.observed_record = None
 
     def open(self, on_done, marshal=None, port_factory=None, candidate=None):
         """`candidate` lets a caller that already ran `bind()` (`_start_units`'s "bind every unit
         first, then open" pass, R33) hand over the SAME resolution, port and endpoint-claim check
         included, instead of this re-running `bind()` on its own (M5): a second, unconsulted discovery
         pass could land on an endpoint another unit had since claimed, between the two passes. A caller
-        with no prior bind of its own (`OPENACE_UNIT_ACCEPT`'s reopen) omits it and gets one here."""
+        with no prior bind of its own omits it and gets one here."""
         if candidate is not None:
             self.candidate = candidate
         else:
@@ -382,9 +463,13 @@ class UnitRuntime:
             if report.ok:
                 refusal = self.check_identity(report.identity)
                 if refusal:
-                    self.status, self.error = "replaced", refusal
-                    logging.warning("openace: %s", refusal)
+                    # Unit-is-its-UID: not this unit's ACE. The unit stays disconnected ("unbound"),
+                    # with every record kept; the port table keeps it from reopening this port.
+                    # An identification-only connection (a port re-check) is refused by design, every
+                    # 30 s while an ACE stays unadded: not a warning (A1 review 9).
+                    (logging.debug if self.identification_only else logging.warning)("openace: %s", refusal)
                     self.close("identity refused")
+                    self.status, self.error = "unbound", refusal
                     on_done(False, refusal)
                     return
             self.status = "ready" if report.ok else "failed"
@@ -436,12 +521,9 @@ class UnitRuntime:
 
         This is NOT `may_renew`. A renewal takes a WORKING link away and puts it back, so it asks
         whether anything is in flight. A reopen is the opposite situation: the link is already gone,
-        and the only questions are whether it is really gone and whether the operator still owes an
-        identity decision. Whether the previous session's threads have terminated is asked separately,
+        and the only question is whether it is really gone. Whether the previous session's threads have terminated is asked separately,
         by `await_termination`, because the answer to that one is worth WAITING for.
         """
-        if self.replaced_reason:
-            return self.replaced_reason
         if self.driver is not None and self.driver.snapshot().connected:
             return "unit %s is already connected" % self.unit.id
         return ""
@@ -503,8 +585,8 @@ class UnitRuntime:
         the RUNTIME's, so no id is reused across the reconnect (R35a); the binding is resolved again
         against the endpoints other units have already claimed, because a port that moved while the
         cable was out must not be adopted silently; and `open()` runs identification and compares the
-        result against the persisted record, so a DIFFERENT unit on the binding is refused here exactly
-        as it is at startup, until `OPENACE_UNIT_ACCEPT`.
+        result against the persisted record, so a DIFFERENT ACE on the binding is never taken for this
+        unit, exactly as at startup (unit-is-its-UID).
 
         What it deliberately does not do is restore loaded state. A link coming back says nothing about
         what is in the slots or at the heads; every head stays unknown until recovery proves otherwise.
@@ -514,6 +596,15 @@ class UnitRuntime:
             on_done(False, refusal)
             return False
         logging.info("openace: reopening unit %s", self.unit.id)
+        # From here until the new open is under way, this unit's port is still its own: it is closed
+        # and waiting for the old session's threads, and no other opener may take it (A1 review 3).
+        self.reopen_in_progress = True
+        try:
+            return self._reopen(on_done, claimed)
+        finally:
+            self.reopen_in_progress = False
+
+    def _reopen(self, on_done, claimed):
         self.close("reopen")
         if self.session is not None:
             # Final for the OLD session object (R17): a starter racing this must not reopen the port
@@ -569,7 +660,6 @@ class UnitRuntime:
                 "port": self.candidate.device if self.candidate else None,
                 "identity": self.record.describe(),
                 "identity_distinguishable": self.record.distinguishable,
-                "replacement_suspected": bool(self.replaced_reason),
                 "firmware": self._device_firmware(),
                 "port_present": self.port_present(),
                 "connected": connected,

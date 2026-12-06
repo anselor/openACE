@@ -144,7 +144,6 @@
           },
           "port": "<str>",
           "port_present": "<bool>",
-          "replacement_suspected": "<bool>",
           "rollback_assist_supported": "<bool>",
           "shutdown_stop_delivery": {},
           "slots": [

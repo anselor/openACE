@@ -132,20 +132,10 @@ class BufferAssistMixin:
                            "message": "openACE cannot stop %s on %s:%d (%s): its stop is "
                                       "unconfirmed. Power the unit off or unplug it now, then plug it "
                                       "back in" % (assist_words(owner), owner.unit, owner.slot, owner.reason)})
-        replaced = getattr(self, "replaced_unit_stops", None)
-        replaced = set(replaced() if replaced is not None else ())
-        for unit_id in sorted(replaced):
-            # Review of AUD-05 A1: the ACE now answering as this unit is not the one that owes the stop.
-            alerts = [a for a in alerts if a["unit"] != unit_id]
-            alerts.append({"severity": "critical", "kind": "assist_stop_unconfirmed", "unit": unit_id,
-                           "slot": None, "head": None,
-                           "message": "openACE cannot confirm that the ACE connected as %s before it was "
-                                      "replaced has stopped: it may still be feeding. Power it off or unplug "
-                                      "it now" % unit_id})
         covered = {(a["unit"], a["slot"]) for a in alerts}
         for unit_id, unit in sorted(self.units.items()):
             for slot in unit.stop_obligations():
-                if (unit_id, slot) in covered or unit_id in replaced:
+                if (unit_id, slot) in covered:
                     continue
                 covered.add((unit_id, slot))
                 alerts.append({"severity": "warning", "kind": "stop_unconfirmed",

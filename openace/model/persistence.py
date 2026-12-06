@@ -53,7 +53,7 @@ _IDENTITY_KEYS = {"material", "color", "nozzle_temp", "bed_temp", "name", "spool
                   "vendor", "line", "color_name"}
 _LOAD_KEYS = {"state", "destination", "identity", "evidence", "cause"}
 _UNIT_KEYS = {"id", "name"}
-_UNIT_IDENTITY_KEYS = {"location", "adapter", "device"}
+_UNIT_IDENTITY_KEYS = {"location", "adapter", "device", "awaiting_uid"}
 _SLOT_DISTANCE_KEYS = {"head", "unit", "slot", "hub_mm", "head_mm", "fingerprint"}
 _PARKED_KEYS = {"head", "unit", "slot", "out_mm", "exact", "low_mm", "approx", "clean", "back_mm", "from_mm", "from_hi_mm", "cmd_mm",
                 "clear"}
@@ -540,6 +540,9 @@ def from_document(doc: Dict[str, Any]) -> RuntimeState:
             if isinstance(record, dict):
                 unit_identities[str(unit_id)] = {k: record.get(k) for k in
                                                  ("location", "adapter", "device")}
+                if record.get("awaiting_uid") is True:
+                    # Unit-is-its-UID 1.7: registered by ADD/ADOPT and waiting for its first UID.
+                    unit_identities[str(unit_id)]["awaiting_uid"] = True
         return RuntimeState(wiring, default_map, identities, loads, doc.get("layout", "head_major"),
                             unit_names, unit_identities,
                             _authority_from(doc, "registrations", REGISTRATION_KEYS, validated_registrations),

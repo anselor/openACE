@@ -103,17 +103,10 @@ def validated_source_settings(key, sparse_dict):
 def validated_registrations(records):
     if not isinstance(records, dict):
         raise PersistenceError('registrations must be a mapping')
-    result, bindings = {}, set()
-    for uid, entry in records.items():
-        valid = validated_registration(uid, entry)
-        for kind in ('usb_serial', 'usb_path'):
-            if valid.get(kind):
-                binding = (kind, valid[kind])
-                if binding in bindings:
-                    raise PersistenceError('duplicate unit binding %s:%s' % binding)
-                bindings.add(binding)
-        result[uid] = valid
-    return result
+    # Two registrations may name one USB key (unit-is-its-UID 1.6): the key names a cable or a socket,
+    # not an ACE, and a new ACE may be adopted on the cable an absent unit last used. Whose port it is
+    # is settled by identification; units without a firmware UID that collide are refused at bind.
+    return {uid: validated_registration(uid, entry) for uid, entry in records.items()}
 
 
 def validated_sources(records):

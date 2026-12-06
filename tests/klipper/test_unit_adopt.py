@@ -76,6 +76,9 @@ def test_adopt_takes_the_lowest_free_id_and_the_detected_generation(manual_print
                               by_path="/dev/serial/by-path/usb-test", serial_number="SN")
     monkeypatch.setattr(r.obj.runtime, "discover", lambda *args: [candidate])
     monkeypatch.setattr(r.obj.runtime.UnitRuntime, "open", lambda self, *args, **kwargs: None)
+    # This ACE 1 answers identification with no firmware UID (identification is covered in
+    # test_unit_is_its_uid*.py); the stubbed port never answers, so say what it would.
+    monkeypatch.setattr(r.obj, "_identify_for_adoption", lambda serial, path: ("", None))
     result = r.obj.tool_maps.adopt_unit(r.obj.store.config_revision, {"usb_serial": "SN"})
     assert result["ok"] and result["unit"] == "ace0"            # ace1 is taken; ace0 is the lowest free
     assert r.obj.store.unit_letters == {"ace1": "A", "ace0": "B"}

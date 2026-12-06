@@ -279,7 +279,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
     def replace_unit(self, unit_id: str, unit) -> None:
         """Re-point at the driver object a reopened unit now uses (C1).
 
-        `UnitRuntime.open` builds a NEW driver every time it runs, so an `OPENACE_UNIT_ACCEPT` or any
+        `UnitRuntime.open` builds a NEW driver every time it runs, so a port handover or any
         other reopen leaves this table holding the previous, closed one: motion through that unit is
         refused for the life of the process while status reports the unit ready, and the new driver's
         events never reach the scheduler, so no waiter on the unit can ever be satisfied. The binding

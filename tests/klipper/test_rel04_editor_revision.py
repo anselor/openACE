@@ -54,14 +54,14 @@ def test_connection_lost_and_restored_with_identical_data_moves_the_revision_twi
     assert e.bumps == 2
 
 
-def test_a_replacement_detected_and_accepted_moves_the_revision(rig):
+def test_a_unit_found_unidentified_and_cleared_moves_the_revision(rig):
     r = rig()
     e = Editor(r.obj)
     runtime = r.obj.units["ace0"]
-    runtime.replaced_reason = "unit ace0: firmware UID changed"
-    assert e.step() and e.served["units"]["ace0"]["replacement"] is True
-    runtime.accept_replacement()
-    assert e.step() and e.served["units"]["ace0"]["replacement"] is False
+    runtime.unidentified = True
+    assert e.step() and e.served["units"]["ace0"]["unidentified"] is True
+    runtime.unidentified = False
+    assert e.step() and e.served["units"]["ace0"]["unidentified"] is False
     assert not e.step()
 
 

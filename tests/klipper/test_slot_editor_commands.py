@@ -17,7 +17,8 @@ def test_editor_lookup_follows_edits_and_shares_the_ui_signal(rig):
     before = r.obj.editor_status.get_status()
     assert before["schema"] == 1 and "ace0" in before["units"]
     assert before["write_fence"] == 1 and before["tool_maps"] == 1
-    assert before["max_virtual_tools"] >= 4 and before["units"]["ace0"]["replacement"] is False
+    assert before["max_virtual_tools"] >= 4 and before["units"]["ace0"]["unidentified"] is False
+    assert "replacement" not in before["units"]["ace0"]
     assert r.obj.editor_status.get_status() is before                    # unchanged: same object
     r.run('OPENACE_SET_FILAMENT UNIT=ace0 SLOT=1 MATERIAL=PETG COLOR=112233 TEMP=240 VENDOR=Acme')
     after = r.obj.editor_status.get_status()

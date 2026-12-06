@@ -85,7 +85,7 @@
       "generation": "ace2",
       "name": "ace0",
       "observed_device": "device uid:8f3b4b9749b091083536364b",
-      "replacement": false,
+      "unidentified": false,
       "slots": [
         {
           "filament": {

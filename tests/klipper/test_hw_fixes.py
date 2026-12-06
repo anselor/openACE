@@ -106,58 +106,43 @@ def test_the_coordinator_is_repointed_at_the_driver_the_reopen_built(rig):
     assert r.obj.coordinator.units["ace0"].snapshot().connected
 
 
-def test_a_reopen_that_finds_a_different_unit_adopts_it_and_keeps_the_head_record(rig):
-    """AUD-05 A1: re-plugged through another cable or adapter (or another unit): openACE adopts what
-    is attached, saves that identity and keeps what the head holds as history for its sensor to
-    corroborate. Nothing to type, nothing refused."""
+def test_a_reopen_that_finds_a_different_ace_leaves_the_unit_disconnected_with_its_records(rig):
+    """Unit-is-its-UID: another firmware UID on this unit's cable is another ACE. The unit stays
+    disconnected, keeps its UID, its routes and what the head holds; nothing is adopted."""
     r = rig()
     r.setup_map()
     _present(r)
     unit = _unplug(r)
     remembered(r.obj, 'h0', 'ace0', 0)
-    unit.record.device = "a-different-unit"
-    r.run("OPENACE_RECOVER")
-    assert not unit.replaced_reason
-    assert r.wait(lambda: unit.driver.snapshot().connected)
-    assert unit.record.device != "a-different-unit"
-    assert r.obj.store.unit_identity("ace0")["device"] == unit.record.device, "the adopted identity is saved"
-    load = r.obj.store.loaded.get('h0')
-    assert load.destination == Destination('h0', 'ace0', 0), load
+    tools = dict(r.obj.store.default_map.assigned())
+    unit.record.device = "uid:the-unit-on-record"
+    r.obj.store.remember_unit_identity("ace0", unit.record.to_document())
+    try:
+        r.run("OPENACE_RECOVER")
+    except FakeCommandError:
+        pass
+    assert not unit.driver.snapshot().connected and unit.status == "unbound"
+    assert unit.record.device == "uid:the-unit-on-record"
+    assert r.obj.store.unit_identity("ace0")["device"] == "uid:the-unit-on-record"
+    assert dict(r.obj.store.default_map.assigned()) == tools
+    assert r.obj.store.loaded.get('h0').destination == Destination('h0', 'ace0', 0)
     said = r.printer.lookup_object('gcode').responses
-    assert any('ACE A' in m and 'adopted' in m for m in said), said[-5:]
-    assert not any('OPENACE_UNIT_ACCEPT' in m or 'ace0' in m for m in said if 'adopted' in m)
+    assert not any('adopted' in m for m in said), said[-5:]
+    assert any('new ACE' in m and 'ACE A' in m and 'ace0' not in m for m in said), said[-5:]
 
 
-def test_a_different_unit_does_not_confirm_the_previous_units_unconfirmed_stop(rig):
-    """Review of AUD-05 A1: stop obligations are keyed by unit id. When another ACE answers as ace0, a
-    stop the previous ACE never confirmed stays, with its critical alert: that ACE may still feed."""
+def test_a_different_ace_never_confirms_the_units_unconfirmed_stop(rig):
+    """Stop obligations are keyed by unit id, and a unit is its UID: another ACE on its cable can never
+    confirm its stop."""
     r = rig()
     r.setup_map()
     unit = _unplug(r)
     r.obj.coordinator._mark_stop_pending("ace0", "feed:lost", 0)
-    unit.record.device = "a-different-unit"
-    with pytest.raises(FakeCommandError, match="may still be feeding"):
+    unit.record.device = "uid:the-unit-on-record"
+    with pytest.raises(FakeCommandError):
         r.run("OPENACE_RECOVER")
-    assert unit.driver.snapshot().connected
+    assert not unit.driver.snapshot().connected
     assert r.obj.coordinator.stop_pending["ace0"]
-    critical = [a for a in r.obj._alerts() if a["severity"] == "critical"]
-    assert critical and "ACE A" in critical[0]["message"] and "ace0" not in critical[0]["message"]
-
-
-def test_the_next_recover_after_the_alert_releases_the_previous_units_stop(rig):
-    """The hold from a UID change never needs the old ACE back or a restart: the press after the
-    critical alert is the person's word that the previous ACE is off."""
-    r = rig()
-    r.setup_map()
-    unit = _unplug(r)
-    r.obj.coordinator._mark_stop_pending("ace0", "feed:lost", 0)
-    unit.record.device = "a-different-unit"
-    with pytest.raises(FakeCommandError, match="may still be feeding"):
-        r.run("OPENACE_RECOVER")
-    assert [a for a in r.obj._alerts() if a["severity"] == "critical"]
-    r.run("OPENACE_RECOVER")
-    assert not r.obj.coordinator.stop_pending["ace0"]
-    assert not [a for a in r.obj._alerts() if a["severity"] == "critical"]
 
 
 def test_a_new_adapter_on_the_same_unit_confirms_its_stop_as_before(rig):

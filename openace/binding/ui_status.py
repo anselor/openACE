@@ -183,9 +183,11 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
              dryer_units: Iterable[str] = (), alerts: Iterable[dict] = (),
              job_tools: Optional[Dict[int, Destination]] = None, editor_revision: int = 0,
              spent: Iterable[str] = (), resuming: Optional[str] = None,
-             tip_slots: Optional[Dict[str, str]] = None, tip_heads: Optional[Dict[str, str]] = None) -> dict:
+             tip_slots: Optional[Dict[str, str]] = None, tip_heads: Optional[Dict[str, str]] = None,
+             unit_states: Optional[Dict[str, tuple]] = None) -> dict:
     """Everything except `revision`, which the publisher owns. `tip_slots` / `tip_heads`: the tip
-    profile chosen for a slot ("ace0:1") or a hand-fed head (TIP-01); rows say null when none is."""
+    profile chosen for a slot ("ace0:1") or a hand-fed head (TIP-01); rows say null when none is.
+    `unit_states`: unit id -> (unidentified, error already in labels or None), unit-is-its-UID."""
     topo = store.topology
     # Every unit shown has a letter. The store owns and saves them; the fallback only covers a store
     # that carries none, and gives the same sorted-id answer the store would.
@@ -214,9 +216,13 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
             # be kind of a lie"). They are shown again when the slot has filament.
             row.update(_filament(None if row["present"] is False else identities.get(key)))
             slots.append(row)
+        unidentified, error = (unit_states or {}).get(unit.id, (False, None))
         units.append({"id": unit.id, "label": letters[unit.id],
                       "name": _description(store.unit_names.get(unit.id), unit.id),
-                      "connected": up, "dryer": unit.id in dryers, "slots": slots})
+                      "connected": up, "dryer": unit.id in dryers,
+                      # Unit-is-its-UID: offer Remove when it cannot tell which ACE is it; and why a
+                      # unit is not connected, in labels (null when there is nothing to say).
+                      "unidentified": bool(unidentified), "error": error or None, "slots": slots})
 
     heads = [_head(h.id, topo.feed(h.id), loads.get(h.id, HeadLoad.unknown()), sensors.get(h.id), identities)
              for h in sorted(topo.heads.values(), key=lambda h: h.id)]

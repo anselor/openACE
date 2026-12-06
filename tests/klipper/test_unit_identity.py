@@ -1,4 +1,4 @@
-"""Unit identity: three concepts kept apart; a re-plugged or swapped unit is adopted (R9, AUD-05 A1)."""
+"""Unit identity: three concepts kept apart; a unit IS its firmware UID (R9, unit-is-its-UID)."""
 import pytest
 
 from openace.drivers.ace2 import UnitIdentity
@@ -34,25 +34,28 @@ def test_the_three_concepts_are_labelled_and_not_conflated():
     assert device.describe().startswith("device uid:")
 
 
-def test_a_changed_firmware_uid_on_the_same_binding_is_adopted():
-    """AUD-05 A1: a unit re-plugged (or swapped) on its binding is adopted, never refused. Refusing
-    paused every tool change of a running print and could not be accepted while it ran."""
+def test_a_new_uid_on_a_known_units_cable_is_not_that_unit():
+    """Unit-is-its-UID: another firmware UID on this unit's binding is another ACE. It is refused for
+    this unit and never written into its record; the unit keeps its own UID."""
     unit = make(runtime.IdentityRecord("p1", "AAA", "uid:000000010000000200000003"))
-    assert unit.check_identity(UnitIdentity((9, 9, 9), "fw", "boot", "AAA")) == ""
-    assert not unit.replaced_reason
-    assert unit.record.device == "uid:000000090000000900000009"
-    assert unit.adopted == {"reason": "firmware UID changed from uid:000000010000000200000003 to "
-                                      "uid:000000090000000900000009", "device_changed": True,
-                            "previous": "uid:000000010000000200000003"}
-    assert unit.check_identity(UnitIdentity((9, 9, 9), "fw", "boot", "AAA")) == ""
+    refusal = unit.check_identity(UnitIdentity((9, 9, 9), "fw", "boot", "AAA"))
+    assert "another ACE" in refusal
+    assert unit.record.device == "uid:000000010000000200000003"
+    assert unit.observed.device == "uid:000000090000000900000009"
+    assert unit.check_identity(UnitIdentity((1, 2, 3), "fw", "boot", "AAA")) == ""
 
 
-def test_a_changed_adapter_serial_is_adopted_too():
+def test_a_changed_cable_serial_with_the_same_uid_is_the_same_unit():
+    unit = make(runtime.IdentityRecord("p1", "AAA", "uid:000000010000000200000003"), candidate(serial="BBB"))
+    assert unit.check_identity(UnitIdentity((1, 2, 3), "fw", "boot", "BBB")) == ""
+    assert unit.record.adapter == "BBB" and unit.record.device == "uid:000000010000000200000003"
+
+
+def test_a_unit_without_a_firmware_uid_keeps_binding_identity():
+    """Section 1.8: an ACE that reports no UID is identified by its binding, as before."""
     unit = make(runtime.IdentityRecord("p1", "AAA"), candidate(serial="BBB"))
     assert unit.check_identity(UnitIdentity((0, 0, 0), "", "", "BBB")) == ""
-    assert unit.record.adapter == "BBB" and not unit.replaced_reason
-    assert "USB adapter serial changed" in unit.adopted["reason"]
-    assert unit.adopted["device_changed"] is False
+    assert unit.record.adapter == "BBB" and unit.record.device is None
 
 
 def test_a_location_bound_unit_cannot_claim_a_replacement_was_detected():
@@ -70,7 +73,7 @@ def test_the_first_observation_is_recorded_rather_than_refused():
     assert unit.record.device and unit.record.adapter == "AAA"
 
 
-def test_two_units_resolving_to_one_endpoint_refuse_both(monkeypatch):
+def test_two_units_without_a_uid_resolving_to_one_endpoint_refuse_both(monkeypatch):
     unit = runtime.UnitRuntime(Unit(), bridge=None)
     monkeypatch.setattr(runtime, "discover", lambda framings, root: [candidate()])
     monkeypatch.setattr(runtime, "resolve_binding",
@@ -86,9 +89,7 @@ def test_identity_survives_a_reconnect_because_the_record_outlives_the_driver():
     unit.check_identity(UnitIdentity((1, 2, 3), "fw", "boot", "AAA"))
     unit.driver = None                                       # the session ended; the record remains
     assert unit.check_identity(UnitIdentity((1, 2, 3), "fw", "boot", "AAA")) == ""
-    assert unit.adopted is None
-    assert unit.check_identity(UnitIdentity((4, 5, 6), "fw", "boot", "AAA")) == ""
-    assert "firmware UID changed" in unit.adopted["reason"]
+    assert "another ACE" in unit.check_identity(UnitIdentity((4, 5, 6), "fw", "boot", "AAA"))
 
 
 def test_identification_may_return_no_identity_at_all():
@@ -120,3 +121,37 @@ def test_a_unit_with_motion_in_flight_may_not_be_renewed():
     assert "unresolved stop" in unit.may_renew(Coordinator())
     unit.status = "failed"
     assert "not connected" in unit.may_renew()
+
+
+def test_bind_tries_the_last_seen_hint_before_the_registration(monkeypatch):
+    """Section 1.2: a unit with a UID looks first where it was last seen (by-path, then cable
+    serial), then at its registration's binding."""
+    seen = candidate(device="/dev/ttyACM1", serial="ZZZ", path="/dev/serial/by-path/p2")
+    registered = candidate()
+    monkeypatch.setattr(runtime, "discover", lambda framings, root: [registered, seen])
+    unit = runtime.UnitRuntime(Unit(), bridge=None,
+                               record=runtime.IdentityRecord("/dev/serial/by-path/p2", "ZZZ", "uid:1"))
+    assert unit.bind() is seen
+    unit.port_filter = lambda rt, cands: [c for c in cands if c is not seen]
+    assert unit.bind() is registered
+
+
+def test_the_port_table_forgets_a_port_when_it_is_unplugged_or_its_node_changes():
+    table = runtime.PortTable()
+    port = candidate()
+    key = runtime.port_key(port)
+    table.set(key, "uid:C", "ttyACM0", 7)
+    table.retain([port], {"ttyACM0": 7})
+    assert table.uid(key) == "uid:C"
+    table.retain([port], {"ttyACM0": 8})             # re-plugged: a new sysfs node
+    assert table.uid(key) is None
+    table.set(key, "uid:C", "ttyACM0", 8)
+    table.retain([], {})                              # unplugged
+    assert table.uid(key) is None
+    table.set(key, "uid:C", "ttyACM0", 8)
+    assert table.announce(key) and not table.announce(key)
+    table.set(key, "uid:C", "ttyACM0", 8)             # the re-check's own answer: still announced
+    assert not table.announce(key)
+    table.forget(key)                                 # a link lost: forgotten, announced again
+    table.set(key, "uid:C", "ttyACM0", 8)
+    assert table.announce(key)

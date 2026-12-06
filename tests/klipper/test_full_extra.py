@@ -157,7 +157,7 @@ class Rig:
         self.printer.add_object("openace", self.obj)
         self.printer.send_event("klippy:ready")
         self.wait(lambda: self.obj.units and self.obj.units["ace0"].status in ("ready", "failed",
-                                                                              "replaced", "unbound"))
+                                                                              "unbound"))
         # The emulated ACE does not simulate auto-advance travel: harness loads use the plain-feed
         # probe. Production defaults to the ACE's auto-advance (adaptive_probe_mode: assist).
         if getattr(self.obj, "coordinator", None) is not None:
@@ -313,20 +313,6 @@ def test_expectations_reach_the_coordinator_through_the_one_seam(rig):
     assert "material" in str(excinfo.value).lower()
 
 
-def test_a_selection_is_refused_while_a_unit_reports_a_replacement(rig):
-    r = rig()
-    r.setup_map()
-    r.obj.units["ace0"].replaced_reason = "unit ace0: firmware UID changed from A to B."
-    with pytest.raises(FakeCommandError) as excinfo:
-        r.run("OPENACE_SELECT TOOL=0")
-    assert "firmware UID changed" in str(excinfo.value)
-    with pytest.raises(FakeCommandError):
-        r.run("OPENACE_UNIT_ACCEPT UNIT=nope")
-    r.run("OPENACE_UNIT_ACCEPT UNIT=ace0")
-    # RB-28 (Q6): the new unit's slots are at rest; an empty head stays empty.
-    assert r.obj.store.loaded.get("h0").state == "empty"
-
-
 def test_a_disconnect_during_a_selection_fails_it_and_leaves_the_head_unknown(rig):
     r = rig()
     r.setup_map()
@@ -476,45 +462,6 @@ def test_two_units_resolving_to_one_endpoint_refuse_both_at_startup(rig, monkeyp
     with pytest.raises(AmbiguousBinding) as excinfo:
         second.bind(claims)
     assert "refuses both rather than choosing one" in str(excinfo.value)
-
-
-def test_accepting_a_replacement_persists_before_it_takes_effect(rig):
-    """R22: a failed write must leave openACE still refusing the unit, not believing it accepted one."""
-    r = rig()
-    r.setup_map()
-    unit = r.obj.units["ace0"]
-    unit.replaced_reason = "unit ace0: firmware UID changed from A to B."
-    unit.observed_record = r.module.runtime.IdentityRecord("p1", "SN1", "uid:B")
-    saved = r.printer.lookup_object("save_variables")
-    saved.fail_next = True
-    with pytest.raises(FakeCommandError) as excinfo:
-        r.run("OPENACE_UNIT_ACCEPT UNIT=ace0")
-    assert "nothing was changed" in str(excinfo.value)
-    assert unit.replaced_reason                                  # still refused
-    assert r.obj.store.unit_identity("ace0").get("device") != "uid:B"
-    r.run("OPENACE_UNIT_ACCEPT UNIT=ace0")                       # and it works once the write succeeds
-    assert not unit.replaced_reason
-    assert r.obj.store.unit_identity("ace0")["device"] == "uid:B"
-    assert r.obj.store.loaded.get("h0").state == "empty"     # RB-28 (Q6): the new unit starts at rest
-
-
-def test_accept_is_refused_while_a_job_or_an_operation_is_live(rig):
-    """R9-amended: identity is not something to change under a running print."""
-    r = rig()
-    r.setup_map()
-    unit = r.obj.units["ace0"]
-    unit.replaced_reason = "unit ace0: firmware UID changed from A to B."
-    r.obj.operation = "select T0"
-    with pytest.raises(FakeCommandError) as excinfo:
-        r.run("OPENACE_UNIT_ACCEPT UNIT=ace0")
-    assert "in progress" in str(excinfo.value)
-    r.obj.operation = None
-    r.obj.coordinator._mark_stop_pending("ace0")
-    # a stop the press cannot confirm (the next press tries to first; here it stays unconfirmed)
-    r.obj.coordinator.settle_stops = lambda *units: "unconfirmed"
-    with pytest.raises(FakeCommandError) as excinfo:
-        r.run("OPENACE_UNIT_ACCEPT UNIT=ace0")
-    assert "unresolved stop" in str(excinfo.value)
 
 
 # ------------------------------------------------- round-3 rulings (R26, R27, R28, R33, R34)
@@ -682,10 +629,6 @@ def test_status_says_what_is_wrong_and_what_to_do_about_it(rig):
     assert devices["units"]["ace0"]["id_space"] == "ok"
     assert devices["abort"]["endpoint"] == "openace/abort"
 
-    r.obj.units["ace0"].replaced_reason = "unit ace0: firmware UID changed from A to B."
-    assert "firmware UID changed" in r.obj.get_status(0.0)["devices"]["units"]["ace0"]["action"]
-
-    r.obj.units["ace0"].replaced_reason = ""
     session = r.obj.units["ace0"].session
     session.ids._next = 0xFFFE
     assert r.obj.get_status(0.0)["devices"]["units"]["ace0"]["id_space"] == "ok"
@@ -817,30 +760,28 @@ def test_a_failed_delivery_is_never_downgraded_to_timed_out(rig):
 # ------------------------------------------------- final-review fixes (C1, I3, R35a)
 
 
-def _accept_a_replacement(r):
-    """Drive the documented replacement remedy: a detected swap, then OPENACE_UNIT_ACCEPT."""
+def _reopen_unit(r):
+    """Drive a reopen: the link drops, the port stays, and OPENACE_RECOVER reopens and re-identifies."""
     unit = r.obj.units["ace0"]
-    unit.replaced_reason = "unit ace0: a different unit was detected on this binding."
-    # The identity the operator is accepting is the one the attached unit actually reports, which is
-    # what makes the reopen's re-identification succeed -- exactly as it does on the machine.
-    unit.observed_record = r.module.runtime.IdentityRecord("p1", "SN1", unit.record.device)
-    r.run("OPENACE_UNIT_ACCEPT UNIT=ace0")
-    assert r.wait(lambda: unit.status in ("ready", "failed", "replaced")), "the unit never reopened"
+    unit.session.close("cable unplugged")
+    assert r.wait(lambda: not unit.driver.snapshot().connected)
+    r.run("OPENACE_RECOVER UNIT=ace0")
+    assert r.wait(lambda: unit.status in ("ready", "failed", "unbound")), "the unit never reopened"
     assert unit.status == "ready", unit.error
     return unit
 
 
-def test_a_unit_can_be_selected_through_after_its_replacement_is_accepted(rig):
-    """C1: `OPENACE_UNIT_ACCEPT` reopens the unit, and `UnitRuntime.open` builds a NEW driver.
+def test_a_unit_can_be_selected_through_after_it_is_reopened(rig):
+    """C1: a reopen builds a NEW driver (`UnitRuntime.open`).
 
     The coordinator's unit table is built once at startup. Left pointing at the old, closed driver it
     refuses every motion call through the unit for the life of the process while status reports the
     unit ready, and the new driver's events never reach the scheduler, so no waiter is ever satisfied.
-    This is the operator's documented remedy path, so it has to end in a usable unit.
+    A reopen is the documented way back, so it has to end in a usable unit.
     """
     r = rig()
     before = r.obj.units["ace0"].driver
-    unit = _accept_a_replacement(r)
+    unit = _reopen_unit(r)
     assert unit.driver is not before                      # the reopen really did build a new one
     assert r.obj.coordinator.units["ace0"] is unit.view
     assert unit.view.driver is unit.driver
@@ -857,13 +798,13 @@ def test_initial_and_reopened_drivers_reach_the_coordinator_only_through_overlay
     assert r.obj.coordinator.units["ace0"] is runtime.view
     assert runtime.view.driver is runtime.driver
     old_view = runtime.view
-    _accept_a_replacement(r)
+    _reopen_unit(r)
     assert runtime.view is not old_view
     assert r.obj.coordinator.units["ace0"] is runtime.view
     assert runtime.view.driver is runtime.driver
 
 
-def test_the_id_allocator_survives_the_reopen_an_accept_performs(rig):
+def test_the_id_allocator_survives_a_reopen(rig):
     """R35(a): one allocator per UNIT, handed to every session the unit ever opens.
 
     A reopen mints a new `SerialSession`; if the allocator were minted with it, a reply written before
@@ -873,7 +814,7 @@ def test_the_id_allocator_survives_the_reopen_an_accept_performs(rig):
     unit = r.obj.units["ace0"]
     ids, session_before = unit.ids, unit.session
     issued_before = ids.issued()
-    _accept_a_replacement(r)
+    _reopen_unit(r)
     assert unit.session is not session_before             # a new session
     assert unit.ids is ids and unit.session.ids is ids    # the same allocator, handed to it
     assert ids.issued() > issued_before                   # the reopen's own requests, none reused
@@ -1268,40 +1209,6 @@ def test_rb28_alerts_reach_the_console_with_head_labels_not_ids(rig):
         assert "Head 1's filament sensor cannot be read" in text and " h0" not in text, text
     announced = [x for x in r.printer.lookup_object("gcode").responses if "hand-loaded" in x]
     assert announced and all("h0" not in x and "T0" not in x for x in announced), announced
-
-
-def test_accept_waits_for_the_previous_session_to_end_before_reopening(rig):
-    """pty-lock flake (2026-12-01): OPENACE_UNIT_ACCEPT closed the unit and opened a NEW session at once.
-    The old reader, still parked in its last read, kept the port's exclusive lock until that read
-    returned, so the new open could fail with "could not exclusively lock port". The accept now waits for
-    the old session to end before opening, as a reopen does. Deterministic: the old session reports
-    itself still running for a while, and nothing may open until it has ended."""
-    r = rig()
-    unit = r.obj.units["ace0"]
-    unit.replaced_reason = "unit ace0: a different unit was detected on this binding."
-    unit.observed_record = r.module.runtime.IdentityRecord("p1", "SN1", unit.record.device)
-    old = unit.session
-    order = []
-    lingering = {"left": 5}
-
-    def pending():
-        if lingering["left"]:
-            lingering["left"] -= 1
-            order.append("still running")
-            return "unit ace0: session 1 is still running"
-        return ""
-    old.pending_termination = pending
-    real_open = unit.open
-
-    def open_(*a, **k):
-        order.append("open")
-        return real_open(*a, **k)
-    unit.open = open_
-    r.run("OPENACE_UNIT_ACCEPT UNIT=ace0")
-    assert order[-1] == "open" and order.count("still running") == 5, order
-    assert r.wait(lambda: unit.status in ("ready", "failed", "replaced"))
-    assert unit.status == "ready", unit.error
-
 
 
 @pytest.fixture

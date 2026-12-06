@@ -150,6 +150,11 @@ class StateStore:
         candidate.wiring = dict(topology.wiring)
         candidate.unit_names = {uid: name for uid, name in candidate.unit_names.items() if uid in topology.units}
         candidate.unit_identities = {uid: value for uid, value in candidate.unit_identities.items() if uid in topology.units}
+        # Unit-is-its-UID 1.7: a unit registered now (OPENACE_UNIT_ADD / ADOPT) is saved as waiting for
+        # its first firmware UID; that marker, not an empty identity, lets it take the first one it sees.
+        for uid in sorted(set(topology.units) - set(self.topology.units)):
+            candidate.unit_identities.setdefault(uid, {"location": None, "adapter": None, "device": None,
+                                                       "awaiting_uid": True})
         # A removed unit gives its letter up; a newly registered one takes the lowest free letter, in
         # the same write that registers it. Every other unit keeps its letter.
         candidate.unit_letters = assign_unit_letters(candidate.unit_letters, topology.units)
@@ -191,7 +196,7 @@ class StateStore:
         self.document_status = "ok"
 
     # ----- adoption: a registration, its name and its slot assignments as ONE candidate -----
-    def candidate_adoption(self, unit_id, registrations, name, assign):
+    def candidate_adoption(self, unit_id, registrations, name, assign, identity=None):
         """One candidate holding a newly registered unit, its custom name and its slot assignments.
 
         `registrations` is the complete saved set including `unit_id`. `assign(default_map, topology)`
@@ -207,6 +212,9 @@ class StateStore:
         candidate.wiring = dict(topology.wiring)
         if name:
             candidate.unit_names[unit_id] = name
+        if identity:
+            # Unit-is-its-UID 1.7: the UID OPENACE_UNIT_ADOPT identified is saved with the registration.
+            candidate.unit_identities[unit_id] = dict(identity)
         candidate._adoption = (topology, default_map)
         return candidate
 

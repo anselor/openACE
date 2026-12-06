@@ -108,14 +108,17 @@ class UnitSettingsEditor:
             index += 1
         return "ace%d" % index
 
-    def adopt(self, expected_revision, request, generation=None):
+    def adopt(self, expected_revision, request, generation=None, identity=None):
         """Register a unit, name it and say which head each of its slots feeds, as ONE edit: one
         candidate, one save, or nothing (owner, 2026-11-28: adopting from the screen is one page and
         nothing is registered before ADOPT is pressed).
 
         `request`: {"usb_serial" | "usb_path", "name", "slots": [{"slot", "head"}, ...]}. A slot not
         listed, or listed with head None, is unassigned. `generation` is what the caller detected on
-        the attached device (None keeps the default). Returns (EditResult, unit id or None)."""
+        the attached device (None keeps the default). `identity` is what the caller identified on it
+        ({"location", "adapter", "device"}), saved in the same write (unit-is-its-UID 1.7); a USB key
+        another unit's registration still names does not block an identified ACE, whose UID decides.
+        Returns (EditResult, unit id or None)."""
         if type(expected_revision) is not int or expected_revision != self.store.config_revision:
             return EditResult(False, "the configuration changed since this edit was reviewed "
                                      "(revision %s, now %d); read it again" % (expected_revision,
@@ -152,7 +155,7 @@ class UnitSettingsEditor:
                 return refused("slot %d is named twice in this adoption" % (slot + 1))
             wanted[slot] = head or None
         for uid, record in sorted(self.store.effective_registrations().items()):
-            if record.get(kind) == value:
+            if record.get(kind) == value and not (identity or {}).get("device"):
                 return refused("%s (%s) already uses %s %s; nothing was adopted"
                                % (self._title(uid), uid, kind, value))
         unit_id = self.free_unit_id()
@@ -189,7 +192,7 @@ class UnitSettingsEditor:
             reason = self.validate_candidate(plain)
             if reason:
                 return refused(reason)
-            candidate = self.store.candidate_adoption(unit_id, registrations, name, assign)
+            candidate = self.store.candidate_adoption(unit_id, registrations, name, assign, identity)
             topology = candidate._adoption[0]
             literal = self.store.candidate_adoption_literal(candidate)
         except (PersistenceError, SlotRowsRefused, MapError, TopologyError, ValueError, TypeError) as exc:

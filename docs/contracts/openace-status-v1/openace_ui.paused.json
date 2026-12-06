@@ -99,6 +99,7 @@
     {
       "connected": true,
       "dryer": true,
+      "error": null,
       "id": "ace0",
       "label": "A",
       "name": "ACE 2",
@@ -155,7 +156,8 @@
           "tip_profile": null,
           "vendor": ""
         }
-      ]
+      ],
+      "unidentified": false
     }
   ]
 }
