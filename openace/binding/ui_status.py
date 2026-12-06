@@ -38,7 +38,7 @@ ATTENTION_CODES = {
 
 
 FEATURES = ("jog", "unit_remove_unmap", "feed_unit", "job_resuming", "labels", "adopt_unit",
-            "slot_position", "tip_profiles", "step_message")
+            "slot_position", "tip_profiles", "step_message", "preload")
 
 
 def slot_position(parked, unit_id, slot) -> str:

@@ -114,6 +114,8 @@ class SlotDistanceMixin:
                 return str(describe(d))
             except Exception:
                 pass
+        if d.unit is None:
+            return "the hand-fed filament"
         return "%s:%d" % (d.unit, d.slot)
 
     # ----- distances (a cache) ----------------------------------------------------------------------

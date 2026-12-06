@@ -26,7 +26,7 @@ X_LIMITS = (-15.0, 312.0)
 Y_LIMITS = (-3.0, 350.0)
 BRUSH = (240.0, 275.0)
 SPOT = (-13.0, 285.0)
-DEFAULT = (-13.0, 80.0)
+FRONT = (-13.0, 80.0)      # a spot in front of the lane (the old vendor spot; the default is SPOT)
 LANE = MACROS["_OPENACE_ZRU_PARK"]["variables"]["lane_y"]
 FEED_LANE = MACROS["_OPENACE_ZRU_FEED_POSITION"]["variables"]["back_y"]
 # The ZR-Ultra's four heads, (X, Y) offsets from its saved_variables.cfg (Z ignored), plus a larger
@@ -76,7 +76,7 @@ def test_just_outside_the_real_limits_falls_back_to_the_default(make, value, fra
     save(r, value)
     seen = seen_at_park(r)
     park_ok(r)
-    assert seen == [(-13.0, 80.0)]
+    assert seen == [SPOT]                  # the default is the wiper spot (owner, 2026-12-06)
     assert fragment in r["adapter"].target_status()["purge_position"]["problem"]
 
 
@@ -124,7 +124,7 @@ def within_limits(points, offset=(0.0, 0.0)):
                for x, y in points)
 
 
-@pytest.mark.parametrize("spot", [SPOT, DEFAULT], ids=["spot_y285", "default_y80"])
+@pytest.mark.parametrize("spot", [SPOT, FRONT], ids=["spot_y285", "front_y80"])
 @pytest.mark.parametrize("head", sorted(HEAD_OFFSETS))
 def test_park_never_moves_sideways_behind_the_lane_from_anywhere_on_the_bed(head, spot):
     offset = HEAD_OFFSETS[head]
@@ -165,8 +165,8 @@ def test_park_from_in_front_of_the_lane_goes_sideways_then_back():
 
 
 def test_park_to_a_spot_in_front_of_the_lane_from_in_front_stays_one_straight_move():
-    """The default spot (Y80) from in front of the lane: the single diagonal it always was."""
-    h = harness_at(150.0, 150.0, spot=DEFAULT)
+    """A spot in front of the lane (Y80, the old vendor default), from in front of the lane: the single diagonal it always was."""
+    h = harness_at(150.0, 150.0, spot=FRONT)
     h.run("_OPENACE_ZRU_PARK")
     assert [l for l in h.lines if l.startswith("G0")] == ["G0 X-13.0 Y80.0 F15000"]
 

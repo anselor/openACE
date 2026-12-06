@@ -70,7 +70,7 @@ Not part of the contract (may change): `capabilities`, `layout`, `ownership_*`, 
 `{"purge_position": {"x", "y", "source", "problem"}, "dock_lane_y": {"y", "source", "problem"}}`:
 the spot the last park went to and the lane it used (no sideways move behind it), `source`
 `"saved"` (save_variables `purge_position` / `dock_lane_y`) or `"default"` (absent or invalid;
-X-13 Y80, lane Y260), and `problem` naming a rejected value. It is `{}` until the first park after a
+X-13 Y285, the wiper spot, since 2026-12-06; lane Y260), and `problem` naming a rejected value. It is `{}` until the first park after a
 restart.
 
 ## Unit letters and slot labels
@@ -104,6 +104,7 @@ always an id. Its answer says which letter the unit got ("ACE B registered (ace1
 | `OPENACE_SELECT TOOL=<n>` | What every `T<n>` calls; usable directly. A failed load is pulled back and tried again, up to `load_attempts` times (default 5), before the print pauses. | Same as T<n>. | no |
 | `OPENACE_UNLOAD HEAD=<h> [TO_UNIT=1]` | Unload a head back toward its ACE; TO_UNIT parks it at the ACE (eject). | none | no |
 | `OPENACE_LOAD_DIRECT HEAD=<h> [TEMP=<c>] [PRIME=<mm>] [DONE=1]` | A head fed by a spool on top of it rather than by an ACE. Without `DONE`: select that head, park it and heat it, then say so and wait. With `DONE=1`: check its sensor if it has one, prime, record the load and return the head to standby. `TEMP` overrides the filament identity's own temperature. `PRIME` defaults to the printer's grip-to-nozzle distance (80 mm on the ZR-Ultra), sent in steps of at most 10 mm; `PRIME=0` extrudes nothing. Refused on an ACE-fed head (use `T<n>`) and while a print is running. | none | no |
+| `OPENACE_LOAD_DIRECT HEAD=<h> GRIPPED=<mm> [TEMP=<c>] [ID=<id>] [ORIGIN=preload]` | PRELOAD-01: one call for a hand-fed head whose filament is already held `GRIPPED` mm past its sensor (the screen grips it after an insertion). With the sensor reading filament: pick up the head, move it to the purge position, heat it, push the rest of the way to the nozzle, purge and wipe there, record the load and return the heater to standby. Reported in `openace_progress` (`kind` `load_direct`; `origin` `preload` only with `ORIGIN=preload`) and stoppable through `openace/abort` by its id; a stop or failure after the push started leaves the head in transit, and the same call retries. Refused while a print runs or is paused, with `DONE` or `PRIME`, and on a head with ACE filament. | none | no |
 | `OPENACE_RECOVER [HEAD=<h>] [UNIT=<id>] [CLEAR_PAUSE=1]` | Reconcile loaded state by the head sensors, reopen units, resolve pending stops, drop a pending swap retry. Moves nothing and asks nothing; any other parameter (the former `CONFIRM`, `FORGET`, `EMPTY`) is refused. | none | no |
 | `OPENACE_STATUS` | Topology, maps, loaded state, learned hub clearances, route fingerprints. | none | no |
 | `OPENACE_LOADED_DIRECT HEAD=` | Record that a hand-fed head now holds filament. Moves and heats nothing; for a caller that did the physical load itself (the screen's own load procedure). Refused when the head's sensor reads clear. |

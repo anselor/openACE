@@ -3322,7 +3322,7 @@ class OpenACE:
         self._fence(gcmd)
         self._apply(gcmd, self.editor.rename_unit(gcmd.get("UNIT"), gcmd.get("NAME")))
 
-    def _direct_head(self, gcmd, name):
+    def _direct_head(self, gcmd, name, check_record=True):
         """The head named by HEAD=, checked to have a tool that loads it BY HAND.
 
         2026-09-24: a head may have both ACE tools and a manual tool (operator), so "is this head fed by
@@ -3343,7 +3343,8 @@ class OpenACE:
             raise gcmd.error("openace: no tool loads %s by hand; define one first, for example "
                              "OPENACE_MAP_TOOL TOOL=<n> HEAD=%s" % (head_id, head_id))
         load = self.store.loaded.get(head.id)
-        if load.state == "loaded" and load.destination is not None and not load.destination.is_direct:
+        if (check_record and load.state == "loaded" and load.destination is not None
+                and not load.destination.is_direct):
             raise gcmd.error("openace: head %s holds filament from %s; run OPENACE_UNLOAD HEAD=%s first, "
                              "then load it by hand" % (head_id, load.destination, head_id))
         return head
@@ -4447,6 +4448,9 @@ class OpenACE:
         that declares none). PRIME=0 extrudes nothing.
         """
         name = "OPENACE_LOAD_DIRECT"
+        if gcmd.get("GRIPPED", None) is not None:
+            # PRELOAD-01: the coordinator's any-state check owns the unit-record refusal, in labels.
+            return self._load_gripped(gcmd, self._direct_head(gcmd, name, check_record=False))
         head = self._direct_head(gcmd, name)
         self._reconcile_print_state()
         if self.job_active and self.lifecycle._print_state() != "paused":
@@ -4505,6 +4509,60 @@ class OpenACE:
             return
         gcmd.respond_info("openace: %s is loaded%s. Set what is in it with OPENACE_SET_FILAMENT HEAD=%s"
                           % (head.id, (" and primed %dmm" % primed) if primed > 0 else "", head.id))
+
+    def _load_gripped(self, gcmd, head):
+        """PRELOAD-01: OPENACE_LOAD_DIRECT HEAD= GRIPPED=<mm> [TEMP=] [ID=] [ORIGIN=preload].
+
+        The screen detected filament inserted into an empty hand-fed head and gripped it cold,
+        `GRIPPED` mm past the sensor. One blocking call mounts and parks the head, heats it, pushes the
+        rest of the way, purges and wipes at the purge position, records the load and lets the heater
+        go to standby. Refused in a print, paused included: a hand-fed head's paused reload is the
+        print's own filament change (AUD-05 D2; the hand-fed M600 belongs to the screen, 2026-11-27)."""
+        name = "OPENACE_LOAD_DIRECT"
+        if gcmd.get("DONE", None) is not None or gcmd.get("PRIME", None) is not None:
+            raise gcmd.error("openace: GRIPPED cannot be combined with DONE or PRIME")
+        origin = gcmd.get("ORIGIN", None)
+        if origin is not None and origin != "preload":
+            raise gcmd.error("openace: ORIGIN=%s is not known; the one accepted value is preload" % origin)
+        gripped = gcmd.get_float("GRIPPED")
+        temp = gcmd.get_float("TEMP", 0.0)
+        self._reconcile_print_state()
+        if self.job_active:
+            if self.lifecycle._print_state() == "paused":
+                raise gcmd.error(self._say("openace: a print is paused; head %s is loaded through the print's "
+                                           "filament change, not here" % head.id))
+            raise gcmd.error(self._say("openace: head %s cannot be loaded while a print is running" % head.id))
+        if self.operation is not None:
+            raise gcmd.error("openace: openACE is busy with another operation; try again when it finishes")
+        if self.printer_actions is None or self.routing is None:
+            raise gcmd.error("openace: this printer target cannot move; %s needs one that can" % name)
+        op_id = self._operation_id(gcmd)
+        self.operation = "openace_load_direct %s" % head.id
+        self.progress.begin("load_direct", head=head.id, op_id=op_id, origin=origin)
+        coordinator = self.coordinator
+        outcome = None
+        try:
+            outcome = self.routing.load_gripped(head.id, gripped, temp)
+        except Exception as exc:
+            self._progress_result(False, exc)
+            raise
+        finally:
+            self.operation = None
+            # Every ending past the checks lets the heater go: a failure, a stop and an exception
+            # alike (success takes the idle policy below). A refusal during the checks heated
+            # nothing and touches nothing.
+            if (outcome is None or not outcome.ok) and getattr(coordinator, "preload_opened", False):
+                self.heater.failed_standby(gcmd, head.id, False)
+        self._progress_result(outcome.ok, None if outcome.ok else outcome.reason)
+        if not outcome.ok:
+            if (self.progress.operation or {}).get("result") == "stopped":
+                raise gcmd.error(self._say("openace: loading head %s was stopped" % head.id))
+            logging.info("openace: preload of %s failed at %s: %s", head.id, outcome.stage, outcome.reason)
+            raise gcmd.error(self._say("openace: %s" % outcome.reason))
+        self.heater.idle_standby(gcmd, None, head.id, False)
+        self.state_revision += 1
+        if outcome.reason:
+            gcmd.respond_info(self._say("openace: head %s is loaded (%s)" % (head.id, outcome.reason)))
 
     def cmd_CHECKPOINT(self, gcmd):
         """Consume a fault that arrived asynchronously, here rather than at the next command openACE

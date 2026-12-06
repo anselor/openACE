@@ -107,15 +107,17 @@ class PurgeMixin:
             return 1.0
         return factor if math.isfinite(factor) and factor > 0 else 1.0
 
-    def _push_mm(self, head: str, caps) -> Optional[float]:
+    def _push_mm(self, head: str, caps, past_sensor_mm: Optional[float] = None) -> Optional[float]:
         """§A: the measured length to push past the capture, or None for the purge macro's `load_mm`
         (not measured: the printer says so once per head; or under 1 mm, logged). The capture's commanded
         travel is what the head already holds past its sensor; the ACE's overrun past the trip is not
-        measured, so the push errs long, never short."""
+        measured, so the push errs long, never short. `past_sensor_mm` (PRELOAD-01: the screen's grip)
+        replaces the capture when given."""
         measured = caps.sensor_to_nozzle_mm
         if not measured:
             return None
-        push = float(measured) - float(caps.capture_mm or 0)
+        past = caps.capture_mm if past_sensor_mm is None else past_sensor_mm
+        push = float(measured) - float(past or 0)
         if push < 1:
             logging.info("openace: head %s: push %.0f mm is under 1 mm; using the purge macro's load_mm",
                          head, push)

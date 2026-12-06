@@ -106,7 +106,9 @@ unless the saved value was rejected. Before the first park the object is `{}`.
 Until the bin exists the owner purges just past the far end of the wiper brush (brush X-13
 Y240..275; travel X -15..312, Y -3..350). (`[-13, 230]`, in front of the brush, was considered
 briefly and dropped by the owner.) The code default stays `[-13.0, 80.0]`, matching the screen
-firmware.
+firmware. **Superseded 2026-12-06:** the default is `[-13.0, 285.0]` (`DEFAULT_PURGE_POSITION` and
+`variable_park_y` in `config/openace-zr_ultra.cfg`), so a missing or invalid `purge_position` also
+purges by the wiper.
 
 The owner's condition: "Y=285 is *probably* okay as long as motion stays front-to-back... Anything
 within the bounds of the normal X/Y print travel range should be free of obstructions." Y285 is

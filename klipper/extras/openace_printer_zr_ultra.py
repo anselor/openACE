@@ -152,9 +152,11 @@ MACRO_LABELS = {"_OPENACE_ZRU_EXTRUDE": "extrude macro", "_OPENACE_ZRU_FEED_POSI
 MM3_PER_MM = 2.405
 # PURGE-01 (docs/design/2026-12-02-purge-position.md): the screen firmware keeps the purge spot in
 # `save_variables.purge_position = [x, y]` (G-code frame). openACE reads it before every move to that
-# spot and falls back to the vendor spot below, which is also what config/openace-zr_ultra.cfg declares.
+# spot and falls back to the default below, which is also what config/openace-zr_ultra.cfg declares:
+# X-13 Y285, by the wiper (owner, 2026-12-06: purges only by the wiper; dev-time values ship as
+# defaults). It was the vendor's X-13 Y80, over the chamber fan intake.
 PURGE_POSITION_VARIABLE = "purge_position"
-DEFAULT_PURGE_POSITION = (-13.0, 80.0)
+DEFAULT_PURGE_POSITION = (-13.0, 285.0)
 # The lateral-safe lane of the park (machine Y): the screen firmware's own `dock_lane_y` setting, read
 # together with purge_position. Default as the screen firmware's and _OPENACE_ZRU_PARK's lane_y.
 DOCK_LANE_VARIABLE = "dock_lane_y"

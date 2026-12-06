@@ -510,6 +510,161 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
                 raise critical from original
             raise
 
+    def load_gripped(self, head: str, gripped_mm: float, temperature: float = 0.0) -> Outcome:
+        """PRELOAD-01: load a hand-fed head whose filament the screen already gripped `gripped_mm`
+        past its sensor: mount, park at the purge position, heat, push the rest of the way, purge, wipe
+        and record it loaded. `temperature` overrides the filament's own (0: the identity's).
+
+        Every check runs before anything moves or heats. The record goes in transit, saved, after the
+        sensors are quieted and before the push: a stop or failure from then on leaves the head in
+        transit, and the same call is the retry. The purge and the wipe are the printer's `finish_load`,
+        the ACE load's own call; nothing here extrudes anywhere else."""
+        d = Destination(head)
+        op = self._op("preload")
+        self.preload_opened = False         # whether the checks passed and the operation opened
+        if head not in self.topology.heads:
+            return Outcome(False, "preflight", "head %s is not configured" % head, op)
+        if self.topology.feed(head) != "direct":
+            units = sorted({u for (u, _s), h in self.topology.wiring.items() if h == head})
+            return Outcome(False, "preflight", "head %s is fed from %s; load it from its slot"
+                           % (head, " and ".join(units)), op)
+        load = self.loaded.get(head)
+        if load.destination is not None and not load.destination.is_direct:
+            # Any state: an in-transit or uncertain record of a unit slot is that slot's filament too.
+            return Outcome(False, "preflight", "head %s holds filament from %s, or may; unload it first"
+                           % (head, "%s:%d" % (load.destination.unit, load.destination.slot)), op)
+        caps = self.printer.capabilities().heads[head]
+        measured = caps.sensor_to_nozzle_mm
+        if (isinstance(gripped_mm, bool) or not isinstance(gripped_mm, (int, float))
+                or not math.isfinite(gripped_mm) or gripped_mm < 0
+                or (measured and gripped_mm > float(measured) - 1)):
+            return Outcome(False, "preflight", "GRIPPED=%s must be a length from 0 to %s mm" % (
+                gripped_mm, ("%g" % (float(measured) - 1)) if measured else "the head's push length"), op)
+        identity = self.identities.get(head) or FilamentIdentity()
+        t_new = float(temperature or 0) or float(getattr(identity, "nozzle_temp", 0) or 0)
+        if not math.isfinite(t_new) or not 0 < t_new <= self.config.max_temp:
+            return Outcome(False, "preflight", "head %s has no filament temperature; set its filament first"
+                           % head, op)
+        present = self.printer.read_presence(head)
+        if present is False:
+            return Outcome(False, "sensor", self._preload_clear_text(head), op)
+        if present is not True:
+            return Outcome(False, "sensor", self._preload_unreadable_text(head), op)
+        if self.operation_manager.blocks_submission():
+            return Outcome(False, "reserve", "another operation is in progress; wait for it to finish, then try again", op)
+        plan = self.resolve_purge(head, identity, False, t_new=t_new)
+        problems = list(self.printer.preflight(("change_tool", "park", "purge", "wipe")))
+        if not math.isfinite(plan.mm3) or plan.mm3 < 0:
+            problems.append("purge volume %r for head %s is not a finite, non-negative number of mm^3"
+                            % (plan.mm3, head))
+        preflight_load = getattr(self.printer, "preflight_load", None)
+        if preflight_load is not None and not problems:
+            problems += list(preflight_load(head, plan.t_new, plan.mm3, capture_mm=0))
+        if problems:
+            return Outcome(False, "preflight", "; ".join(problems), op)
+        operation = self.operation_manager.open(op, head, "preload", ("head:%s" % head, "printer:motion"))
+        if operation is None:
+            return Outcome(False, "reserve", "another operation is in progress; wait for it to finish, then try again", op)
+        self.preload_opened = True
+        try:
+            operation.begin_printer(self._printer_operation_horizon())
+            self._progress("plan", ["position", "heat", "purge"])
+            self._progress("phase", "position")
+            snap = self.printer.snapshot()
+            if snap.active_head != head or not snap.mounted.get(head, False):
+                self._progress("step", ("pick_up", None))
+                selected = self.motion_executor.printer_event(
+                    EventKind.HEAD_SELECTED, op + ":select", self.config.select_timeout_s,
+                    lambda sub: self.printer.select_head(head, sub),
+                    verify=lambda: (self.printer.snapshot().active_head == head
+                                    and self.printer.snapshot().mounted.get(head, False)),
+                    operation_id=op)
+                if not selected.ok:
+                    return self._fail("select_head", "head %s could not be picked up: %s"
+                                      % (head, selected.reason or "no reason given"), op, head)
+            parked = self._park(head, op)
+            if not parked.ok:
+                return self._fail("park", "head %s could not move to the purge position: %s"
+                                  % (head, parked.reason or "no reason given"), op, head)
+            self._progress("phase", "heat")
+            heated = self.motion_executor.heater_ready(
+                head, plan.t_high, op + ":heat", self.config.heat_timeout_s, self.config.ready_band_c)
+            if not heated.ok:
+                return self._fail("heat", self._closed(op) or "head %s did not reach %.0f °C"
+                                  % (head, plan.t_high), op, head)
+            if self._closed(op):
+                return self._fail("heat", self._closed(op), op, head)
+            # Before the push: the filament is still there, the watch is armed, the sensors are quiet,
+            # and only then does the record say filament is moving (a quiet failure leaves it as it was).
+            present = self._presence(head, caps)
+            if present is not True:
+                return self._fail("sensor", (self._preload_clear_text(head) + "; nothing was pushed")
+                                  if present is False else self._preload_unreadable_text(head), op, head)
+            self._watch_inlet(head)
+            quiet_problem = self._quiet_sensor(head, op)
+            if quiet_problem:
+                return self._fail("quiet", quiet_problem, op, head)
+            if self.loaded.mark_in_transit(head, d, identity) is False:
+                return self._fail("persist", "head %s's record could not be saved; nothing was pushed" % head,
+                                  op, head)
+            self._progress("phase", "purge")
+            self._purge_log(head, plan)
+            push = self._push_mm(head, caps, past_sensor_mm=float(gripped_mm))
+            step_down = plan.t_new if plan.t_new and plan.t_high > plan.t_new else None
+            finished = self._action(
+                "finish_load", head, op,
+                lambda sub: self.printer.finish_load(
+                    head, plan.mm3, sub, push_mm=push, step_down_c=step_down,
+                    prime_mm3=self.config.purge_minimum_mm3,
+                    on_step=lambda key: self._progress("step", (key, None))))
+            if self._closed(op):
+                return self._fail("finish_load", self._closed(op), op, head)
+            if not finished.ok:
+                return self._fail("finish_load", "loading head %s did not finish: %s. Its filament may be "
+                                  "part way in; check the head" % (head, finished.reason or "the purge failed"),
+                                  op, head)
+            lost = self._inlet_continuity_lost(d, caps)
+            if lost:
+                if "cannot be read" in lost:
+                    lost = self._preload_unreadable_text(head)
+                else:
+                    lost = ("head %s's filament sensor read clear during the load, so it is not confirmed. "
+                            "The filament may have slipped or broken, or the sensor may not be reporting; "
+                            "check the head" % head)
+                return self._fail("finish_load", lost, op, head)
+            if self._closed(op):
+                return self._fail("finish_load", self._closed(op), op, head)
+            if self.loaded.commit_load(head, HeadLoad.loaded(d, identity, Evidence.TOOLHEAD_SENSOR)) is False:
+                return self._fail("persist", "head %s is loaded, but the record could not be saved" % head, op, head)
+            step = (getattr(finished, "data", None) or {}).get("step_down")
+            if isinstance(step, dict) and step.get("done") is False:
+                text = ("openace: head %s is loaded and purged, but cooling to %.0f C for the last prime did "
+                        "not finish (%s)" % (head, float(step.get("target") or 0.0),
+                                             step.get("reason") or "no reason given"))
+                logging.warning("%s", text)
+                self._say_console(text)
+            note = self.operation_manager.restore_quieted(op)
+            held = operation.finish(Commit())
+            if held:
+                return Outcome(False, "held", held, op)
+            return Outcome(True, "done", note or "", op)
+        except Exception as original:
+            critical = self.operation_manager.cleanup_exception(
+                op, original, lambda: self.abort(op, "internal error during the preload", head), "preload")
+            if critical is not None:
+                raise critical from original
+            raise
+
+    @staticmethod
+    def _preload_unreadable_text(head):
+        """Outside a print there is no Resume: the person checks the sensor and presses Load again."""
+        return "head %s's filament sensor cannot be read; check it, then try again" % head
+
+    @staticmethod
+    def _preload_clear_text(head):
+        return ("head %s reads no filament at its sensor. The filament may have slipped out, or the sensor "
+                "may not be reporting. Insert it until the head grips it, then try again" % head)
+
     def _purge_tail(self, head, op, total_mm, temp, stop_on_clear, step_mm=10):
         """Push `total_mm` through `head` in `step_mm` extruder steps at `temp` (the head is at the
         purge position already). `stop_on_clear`: stop at the head sensor's clear edge. Returns

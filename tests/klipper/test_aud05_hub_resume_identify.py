@@ -55,7 +55,7 @@ def test_identified_filament_at_a_hub_head_is_what_the_print_resumes_with(rig, t
     # off the sensor, so the identified filament is pulled back and loaded again.
     sensor = r.printer.lookup_object('filament_switch_sensor filament0')
     r.printer.lookup_object("gcode_macro _OPENACE_ZRU_PARK").on_call = \
-        lambda gcmd: (gcode.run("G90"), gcode.run("G0 X-13 Y80 F6000"))
+        lambda gcmd: (gcode.run("G90"), gcode.run("G0 X-13 Y285 F6000"))
     r.printer.lookup_object('gcode_macro _OPENACE_ZRU_RETRACT').on_call = lambda gcmd: sensor.set(False)
     calls = spy_on_selection(r, monkeypatch)
     r.run('RESUME')

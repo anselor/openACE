@@ -1,0 +1,31 @@
+{
+  "operation": {
+    "attempt": 1,
+    "head": "h1",
+    "id": "wmp-preload-3",
+    "kind": "load_direct",
+    "message": "Pushing the filament to the nozzle of Head 2",
+    "of": 1,
+    "origin": "preload",
+    "phases": [
+      {
+        "key": "position",
+        "state": "done"
+      },
+      {
+        "key": "heat",
+        "state": "done"
+      },
+      {
+        "key": "purge",
+        "state": "active"
+      }
+    ],
+    "result": null,
+    "source": null,
+    "step": "push",
+    "tool": null
+  },
+  "schema": 1,
+  "session": "268000"
+}

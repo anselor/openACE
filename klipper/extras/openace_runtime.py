@@ -861,6 +861,10 @@ class RoutingAdapter:
         self.refresh()
         return self.coordinator.complete_direct(head, prime_mm, step_mm)
 
+    def load_gripped(self, head, gripped_mm, temperature):
+        self.refresh()
+        return self.coordinator.load_gripped(head, gripped_mm, temperature)
+
     def unload(self, head, to_unit):
         self.refresh()
         return self.coordinator.unload_head(head, to_unit=to_unit)

@@ -74,3 +74,18 @@ def test_push_step_fixture():
     p.step("push", "Pushing A2 to the nozzle of Head 2")
     doc = check("openace_progress.push.json", p.content())
     assert doc["operation"]["step"] == "push" and doc["operation"]["message"] != "Purging"
+
+
+def test_preload_fixture():
+    """PRELOAD-01: a hand-fed head loaded from the screen's grip; no slot, no tool, origin preload."""
+    p = Progress()
+    p.session = "268000"
+    p.begin("load_direct", head="h1", op_id="wmp-preload-3", origin="preload")
+    p.plan(["position", "heat", "purge"])
+    for key in ("position", "heat", "purge"):
+        p.phase(key)
+    p.step("push", "Pushing the filament to the nozzle of Head 2")
+    doc = check("openace_progress.preload.json", p.content())
+    op = doc["operation"]
+    assert op["kind"] == "load_direct" and op["origin"] == "preload"
+    assert op["source"] is None and op["tool"] is None and op["step"] == "push"

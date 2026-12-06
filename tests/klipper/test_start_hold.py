@@ -36,7 +36,7 @@ def hold_printer(r, tmp_path):
     # The shared rig's park macro only RESPONDs, so the head never leaves X0 Y0 and a retried
     # unload's park check fails. The hold tests park for real (review of b87c543, item A).
     park = printer.lookup_object("gcode_macro _OPENACE_ZRU_PARK")
-    park.on_call = lambda g: gcode.run_script_from_command("G0 X-13 Y80 F6000")
+    park.on_call = lambda g: gcode.run_script_from_command("G0 X-13 Y285 F6000")
 
     def send_cancel_command():
         ps.note_cancel()

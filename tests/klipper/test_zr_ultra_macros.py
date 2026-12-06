@@ -210,11 +210,11 @@ def test_park_declares_the_target_it_moves_to_as_variables(harness):
     """The park target is a contract of the park macro (C1 reads it back): the rendered move is the
     declared variables, not a literal that could drift away from them."""
     # REL-02: every shipped macro also declares its body revision, `openace_rev`.
-    assert MACROS["_OPENACE_ZRU_PARK"]["variables"] == {"park_x": -13, "park_y": 80, "lane_y": 260,
+    assert MACROS["_OPENACE_ZRU_PARK"]["variables"] == {"park_x": -13, "park_y": 285, "lane_y": 260,
                                                         "openace_rev": 1}
     harness.run("_OPENACE_ZRU_PARK")
-    assert harness.moves == [dict(X=-13.0, Y=80.0, F=15000.0, absolute_coordinates=True,
-                                  absolute_extrude=True, speed_factor=1.0, extrude_factor=1.0)]
+    assert harness.moves[-1] == dict(X=-13.0, Y=285.0, F=15000.0, absolute_coordinates=True,
+                                     absolute_extrude=True, speed_factor=1.0, extrude_factor=1.0)
 
 
 def test_park_moves_to_the_purge_position_in_absolute_coordinates_and_restores_modal_state(harness):
@@ -222,9 +222,11 @@ def test_park_moves_to_the_purge_position_in_absolute_coordinates_and_restores_m
     harness.lines.clear()
     harness.run("_OPENACE_ZRU_PARK")
     assert harness.lines == ["_OPENACE_ZRU_PARK", "SAVE_GCODE_STATE NAME=_openace_park", "G90",
-                             "G0 X-13 Y80 F15000", "M400", "RESTORE_GCODE_STATE NAME=_openace_park"]
-    assert harness.moves == [dict(X=-13.0, Y=80.0, F=15000.0, absolute_coordinates=True,
-                                  absolute_extrude=True, speed_factor=1.0, extrude_factor=1.0)]
+                             "G0 X-13 F15000", "G0 X-13 Y285 F15000", "M400",
+                             "RESTORE_GCODE_STATE NAME=_openace_park"]
+    # The default spot is behind the lane: sideways in front of it, then straight back.
+    assert [m.get("Y") for m in harness.moves] == [None, 285.0]
+    assert all(m["absolute_coordinates"] and m["X"] == -13.0 for m in harness.moves)
     assert harness.state()["absolute_coordinates"] is False     # RESTORE without MOVE: modal only
 
 

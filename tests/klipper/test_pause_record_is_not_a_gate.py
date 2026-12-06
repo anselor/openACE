@@ -32,7 +32,7 @@ def settle_head(r):
     The park macro moves to its target here so that unload can complete, as `booted` does."""
     gcode = r.printer.lookup_object("gcode")
     r.printer.lookup_object("gcode_macro _OPENACE_ZRU_PARK").on_call = \
-        lambda gcmd: (gcode.run("G90"), gcode.run("G0 X-13 Y80 F6000"))
+        lambda gcmd: (gcode.run("G90"), gcode.run("G0 X-13 Y285 F6000"))
     sensor = r.printer.lookup_object('filament_switch_sensor filament0')
     # The extruder's pull-back takes the tip off the sensor, as on the machine.
     r.printer.lookup_object('gcode_macro _OPENACE_ZRU_RETRACT').on_call = lambda gcmd: sensor.set(False)

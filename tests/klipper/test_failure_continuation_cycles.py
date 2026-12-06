@@ -91,7 +91,7 @@ def test_public_paused_unload_failure_keeps_required_tool_and_resume_reloads(rig
     # The stock fixture's park is a no-op; compose the configured physical XY
     # move so unload's real fresh park verification can reach tip shaping.
     park = r.printer.lookup_object('gcode_macro _OPENACE_ZRU_PARK')
-    park.on_call = lambda command: gcode.run_script_from_command('G1 X-13 Y80')
+    park.on_call = lambda command: gcode.run_script_from_command('G1 X-13 Y285')
     original = actions.save_tip_state
     monkeypatch.setattr(actions, 'save_tip_state', lambda head, op: (False, 'injected tip-shape refusal'))
     with pytest.raises(FakeCommandError, match='injected tip-shape refusal'):

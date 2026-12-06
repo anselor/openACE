@@ -12,7 +12,8 @@
     "adopt_unit",
     "slot_position",
     "tip_profiles",
-    "step_message"
+    "step_message",
+    "preload"
   ],
   "heads": [
     {

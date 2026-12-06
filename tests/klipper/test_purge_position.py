@@ -1,7 +1,7 @@
 """PURGE-01: the ZR-Ultra purge position is read from `save_variables.purge_position` at use time.
 
 docs/design/2026-12-02-purge-position.md. The screen firmware writes `purge_position = [x, y]`
-(default [-13.0, 80.0]); openACE copies a valid value into `_OPENACE_ZRU_PARK`'s `park_x`/`park_y`
+(default [-13.0, 285.0]); openACE copies a valid value into `_OPENACE_ZRU_PARK`'s `park_x`/`park_y`
 right before every park and feed-position move, so a change needs no restart. An invalid value never
 fails anything: the default is used, logged once, and published in status.
 """
@@ -63,9 +63,9 @@ def test_no_saved_value_parks_at_the_default(make):
     r = make()
     seen = seen_at_park(r)
     park_ok(r)
-    assert seen == [(-13.0, 80.0)]
+    assert seen == [(-13.0, 285.0)]
     assert r["adapter"].target_status()["purge_position"] == {
-        "x": -13.0, "y": 80.0, "source": "default", "problem": ""}
+        "x": -13.0, "y": 285.0, "source": "default", "problem": ""}
 
 
 def test_no_save_variables_section_at_all_parks_at_the_default(make):
@@ -73,7 +73,7 @@ def test_no_save_variables_section_at_all_parks_at_the_default(make):
     del r["printer"].objects["save_variables"]
     seen = seen_at_park(r)
     park_ok(r)
-    assert seen == [(-13.0, 80.0)]
+    assert seen == [(-13.0, 285.0)]
 
 
 def test_a_change_takes_effect_on_the_next_park_without_a_restart(make):
@@ -82,9 +82,9 @@ def test_a_change_takes_effect_on_the_next_park_without_a_restart(make):
     park_ok(r, "op-1:park")
     save(r, [250, 60])
     park_ok(r, "op-2:park")
-    save(r, [-13.0, 80.0])
+    save(r, [-13.0, 285.0])
     park_ok(r, "op-3:park")
-    assert seen == [(-13.0, 80.0), (250.0, 60.0), (-13.0, 80.0)]
+    assert seen == [(-13.0, 285.0), (250.0, 60.0), (-13.0, 285.0)]
 
 
 def test_at_park_compares_with_where_park_actually_went(make):
@@ -96,7 +96,7 @@ def test_at_park_compares_with_where_park_actually_went(make):
     ok, why = r["adapter"].at_park("h0")
     assert ok, why
     # The screen changes the spot after the park: the tool is still where park left it.
-    save(r, [-13.0, 80.0])
+    save(r, [-13.0, 285.0])
     ok, why = r["adapter"].at_park("h0")
     assert ok, why
 
@@ -121,9 +121,9 @@ def test_an_invalid_value_parks_at_the_default_and_fails_nothing(make, value, fr
     save(r, value)
     seen = seen_at_park(r)
     park_ok(r)
-    assert seen == [(-13.0, 80.0)]
+    assert seen == [(-13.0, 285.0)]
     status = r["adapter"].target_status()["purge_position"]
-    assert (status["x"], status["y"], status["source"]) == (-13.0, 80.0, "default")
+    assert (status["x"], status["y"], status["source"]) == (-13.0, 285.0, "default")
     assert fragment in status["problem"]
     assert status["problem"].startswith("purge_position ")
 
@@ -145,7 +145,7 @@ def test_the_limits_apply_in_the_machine_frame_of_the_mounted_tool(make):
     save(r, [296.0, 80.0])
     seen = seen_at_park(r)
     park_ok(r)
-    assert seen == [(-13.0, 80.0)]
+    assert seen == [(-13.0, 285.0)]
     assert "X 296 is outside the travel limits -25..295" in r["adapter"].target_status()["purge_position"]["problem"]
 
 
@@ -158,7 +158,7 @@ def test_unreadable_limits_skip_the_range_check_only(make):
     assert seen == [(1000.0, 80.0)]
     save(r, [float("nan"), 80.0])
     park_ok(r, "op-2:park")
-    assert seen[-1] == (-13.0, 80.0)
+    assert seen[-1] == (-13.0, 285.0)
 
 
 def test_an_invalid_value_is_logged_once_not_on_every_park(make, caplog):
@@ -170,7 +170,7 @@ def test_an_invalid_value_is_logged_once_not_on_every_park(make, caplog):
         park_ok(r, "op-3:park")
     lines = [rec.getMessage() for rec in caplog.records if "purge_position" in rec.getMessage()]
     assert len(lines) == 1
-    assert "using the default X-13 Y80" in lines[0]
+    assert "using the default X-13 Y285" in lines[0]
     # A DIFFERENT bad value is news, and is logged.
     save(r, [998.0, 80.0])
     with caplog.at_level(logging.WARNING):
@@ -253,7 +253,7 @@ def test_a_huge_int_or_long_value_is_described_safely(make):
     save(r, [10 ** 5000, 80])
     park_ok(r)
     status = r["adapter"].target_status()["purge_position"]
-    assert (status["x"], status["y"], status["source"]) == (-13.0, 80.0, "default")
+    assert (status["x"], status["y"], status["source"]) == (-13.0, 285.0, "default")
     assert status["problem"] == "purge_position <unprintable list>: X is not finite"
     save(r, list(range(1000)))
     park_ok(r, "op-2:park")
@@ -273,7 +273,7 @@ def test_a_status_read_error_never_fails_the_park(make):
     r["printer"].objects["save_variables"] = Broken()
     seen = seen_at_park(r)
     park_ok(r)
-    assert seen == [(-13.0, 80.0)]
+    assert seen == [(-13.0, 285.0)]
     assert "could not be read" in r["adapter"].target_status()["purge_position"]["problem"]
 
 
@@ -281,11 +281,11 @@ def test_the_default_is_finite_and_matches_the_shipped_config():
     import os
     from tests.klipper.loader import load_extra
     module = load_extra("openace_printer_zr_ultra")
-    assert module.DEFAULT_PURGE_POSITION == (-13.0, 80.0)
+    assert module.DEFAULT_PURGE_POSITION == (-13.0, 285.0)
     assert all(math.isfinite(v) for v in module.DEFAULT_PURGE_POSITION)
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     text = open(os.path.join(root, "config", "openace-zr_ultra.cfg")).read()
-    assert "variable_park_x: -13\n" in text and "variable_park_y: 80\n" in text
+    assert "variable_park_x: -13\n" in text and "variable_park_y: 285\n" in text
 
 
 # ------------------------------------------------------------------ published through printer.openace
@@ -301,7 +301,7 @@ def test_the_booted_extra_publishes_the_purge_position_it_used(rig):
     assert r.obj.printer_actions.park("h0", "op-1:park").ok
     status = r.obj.get_status(r.printer.get_reactor().monotonic())
     published = status["printer_target"]["purge_position"]
-    assert (published["x"], published["y"], published["source"]) == (-13.0, 80.0, "default")
+    assert (published["x"], published["y"], published["source"]) == (-13.0, 285.0, "default")
     assert "X 500 is outside the travel limits" in published["problem"]
     json.dumps(status["printer_target"], allow_nan=False)
 

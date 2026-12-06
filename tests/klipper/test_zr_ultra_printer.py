@@ -47,7 +47,7 @@ gcode: RESPOND MSG="tip shaped"
 # fake; tests that need a body drive it through `on_call`).
 [gcode_macro _OPENACE_ZRU_PARK]
 variable_park_x: -13
-variable_park_y: 80
+variable_park_y: 285
 gcode: RESPOND MSG="parked"
 
 [gcode_macro _OPENACE_ZRU_EXTRUDE]

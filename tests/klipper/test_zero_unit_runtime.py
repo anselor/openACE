@@ -134,7 +134,7 @@ def manual_printer(tmp_path, monkeypatch):
 
         printer.lookup_object("gcode_macro _CHANGE_TOOL").on_call = mount
         printer.lookup_object("gcode_macro _OPENACE_ZRU_PARK").on_call = (
-            lambda command: gcode.run("G0 X-13 Y80 F6000"))
+            lambda command: gcode.run("G0 X-13 Y285 F6000"))
         module = load_extra()
         transport = MemTransport()
         monkeypatch.setattr(module.OpenACE, "_make_transport", lambda host: transport)

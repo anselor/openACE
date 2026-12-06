@@ -94,8 +94,10 @@ class Progress:
                           "head": head, "source": source, "tool": tool, "phases": [],
                           "attempt": 1, "of": 1, "result": None, "message": ""}
         if origin:
-            # Present only when openACE started this operation itself (contract v1, optional):
-            # "runout_auto_load" is the reload after a runout with a replacement already in the slot.
+            # Present only on an operation started automatically, not by a person's or the print's
+            # request (contract v1, optional): "runout_auto_load" is the reload after a runout with a
+            # replacement already in the slot; "preload" (PRELOAD-01) is the screen's load of a hand-fed
+            # head it gripped after an insertion.
             self.operation["origin"] = str(origin)
         self._tell("begin")
         return self.operation["id"]
