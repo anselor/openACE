@@ -665,9 +665,10 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         return ("head %s reads no filament at its sensor. The filament may have slipped out, or the sensor "
                 "may not be reporting. Insert it until the head grips it, then try again" % head)
 
-    def _purge_tail(self, head, op, total_mm, temp, stop_on_clear, step_mm=10):
+    def _purge_tail(self, head, op, total_mm, temp, stop_on_clear, step_mm=10, check_park=False):
         """Push `total_mm` through `head` in `step_mm` extruder steps at `temp` (the head is at the
-        purge position already). `stop_on_clear`: stop at the head sensor's clear edge. Returns
+        purge position already). `stop_on_clear`: stop at the head sensor's clear edge. `check_park`
+        (UNLOAD-01): confirm the head is still at the purge spot before every step. Returns
         (pushed_mm, cleared, reason)."""
         if total_mm and temp and not self.motion_executor.heater_ready(
                 head, temp, op + ":tail_heat", self.config.heat_timeout_s, self.config.ready_band_c).ok:
@@ -677,14 +678,20 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         while pushed < total_mm and not self._closed(op) and not self._aborting(op):
             if stop_on_clear and self._presence(head, caps) is False:
                 return pushed, True, ""
+            if check_park:
+                why = self._purge_spot_problem(head)
+                if why:
+                    return pushed, False, ("head %s left the purge spot after %d mm of purge (%s); the purge "
+                                           "stopped; %s" % (head, pushed, why, retry_words(self)))
             mm = min(int(step_mm), int(total_mm) - pushed)
             result = self._action("extrude", head, op, lambda sub, mm=mm: self.printer.extrude(head, mm, sub),
                                   sub="%s:tail:%d:%d" % (op, int(total_mm), pushed))
             if not result.ok:
-                return pushed, False, result.reason or "the extruder refused the move"
+                return pushed, False, "%s; %s" % (result.reason or "the extruder refused the move",
+                                                  retry_words(self))
             pushed += mm
         if self._closed(op) or self._aborting(op):
-            return pushed, False, "tail purge aborted"
+            return pushed, False, "tail purge aborted; %s" % retry_words(self)
         return pushed, self._presence(head, caps) is False, ""
 
     @staticmethod
@@ -707,6 +714,8 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         `retained`, an unreadable head sensor `sensor_unreadable`, anything else `unload`."""
         from .typed_failure import OutcomeClass
         classes = getattr(why, "classes", ())
+        if (getattr(why, "detail", None) or {}).get("held"):
+            return "held"                  # UNLOAD-01 case (c): nothing was pushed forward
         if OutcomeClass.RETAINED in classes and OutcomeClass.INSPECT in classes:
             return "retained"
         if OutcomeClass.SENSOR_UNREADABLE in classes:
@@ -720,7 +729,111 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
                 "them, then press Resume" % (head, self._label(source) if source is not None and
                                               not source.is_direct else "its filament", purged, head, head))
 
-    def _purge_retained(self, head, op, source, temp, broken, recipe=None):
+    def _purge_spot_problem(self, head):
+        """'' when the head is at the target's purge position, else why not."""
+        at_park = getattr(self.printer, "at_park", None)
+        if at_park is None:
+            return "the printer cannot report the purge position"
+        ok, why = at_park(head)
+        return "" if ok else (why or "not at the purge position")
+
+    def _settle_retained(self, head, op, source, temp, why, recipe, purge_recipe=None):
+        """UNLOAD-01 (owner OD1): an unload that ended with the head sensor still reading filament.
+        (a) the slot reads empty: purge to clear plus `runout_purge_mm`, bounded by the slot's distance
+        to the head; (b) the encoder says the strand end should have cleared: the same purge, capped at
+        RETAINED_PURGE_MAX_MM; (c) anything else: pause before any forward motion. Pairs mode keeps
+        today's purge (out of scope). Returns (failure or '', purged)."""
+        case = self._retained_case(recipe, why)
+        if case == "c":
+            logging.info("openace: unload of %s held, not purged: %s", source, why)
+            return self._held_failure(head, source), False
+        alert = self._purge_retained(head, op, source, temp, broken=not why.detail.get("released"),
+                                     recipe=purge_recipe, case=case)
+        failure = alert and self._retained_failure(alert, str(why))
+        return failure, not failure
+
+    def _retained_case(self, recipe, why):
+        from .unload import UNLOAD_SLACK_MM
+        if (recipe or {}).get("mode") != "rollback_assist":
+            return None                    # pairs mode keeps today's purge (UNLOAD-01 scope)
+        if why.detail.get("released"):
+            return "a"
+        totals = self.unload_status.setdefault("totals", {"tries": 0, "ext_commanded_mm": 0,
+                                                          "ext_completed_mm": 0, "ace_encoder_mm": 0.0,
+                                                          "unmeasured_tries": 0})
+        loose = 0.0
+        try:
+            loose = float(recipe["recipe"]["remainders"].get(recipe["tip"]["profile"].name) or 0.0)
+        except (KeyError, TypeError, AttributeError):
+            loose = 0.0
+        totals["loose_mm"], totals["slack_mm"] = loose, UNLOAD_SLACK_MM
+        # The largest single try, never the sum: buffer slack re-taken on every try against a held
+        # strand would add up past the threshold. The total stays for the report.
+        if loose > 0 and float(totals.get("ace_encoder_max_mm") or 0.0) >= loose + UNLOAD_SLACK_MM:
+            return "b"
+        return "c"
+
+    def _held_failure(self, head, source):
+        """UNLOAD-01 case (c): the evidence, the possible causes, nothing pushed (stage `held`)."""
+        totals = self.unload_status.get("totals") or {}
+        tries = int(totals.get("tries") or 0)
+        unmeasured = int(totals.get("unmeasured_tries") or 0)
+        label = self._label(source)
+        def n(count):
+            return "%d %s" % (count, "try" if count == 1 else "tries")
+        if tries and unmeasured >= tries:
+            encoder = "%s's encoder gave no reading on %s" % (label, n(unmeasured))
+        elif unmeasured:
+            encoder = "%s's encoder measured %.0f mm and gave no reading on %s" % (
+                label, float(totals.get("ace_encoder_mm") or 0.0), n(unmeasured))
+        else:
+            encoder = "%s's encoder measured %.0f mm" % (label, float(totals.get("ace_encoder_mm") or 0.0))
+        text = ("head %s could not unload %s: the filament did not come back. The extruder pulled back %g mm "
+                "over %s, %s, and head %s's filament sensor read filament the whole time. Possible causes: "
+                "filament held at the nozzle (a blob or swollen tip), filament held in the tube between %s "
+                "and head %s, the extruder slipping on the filament, or head %s's filament sensor. Nothing "
+                "was pushed forward. Check head %s and %s's tube, then %s"
+                % (head, label, totals.get("ext_completed_mm", 0), n(tries), encoder, head, label, head, head,
+                   head, label, retry_words(self)))
+        self.unload_status["held"] = True
+        return TypedFailure({FC.INSPECT}, text, {"held": True})
+
+    def _retained_bound(self, source, case):
+        """(search_mm, words): how far the clear-edge search may push. (a): the slot's own distance to
+        the head (learned, else configured); (b) and the fallback: RETAINED_PURGE_MAX_MM less the
+        past-clear purge; legacy (pairs mode): `runout_purge_mm`, as before."""
+        from .unload import RETAINED_PURGE_MAX_MM
+        past = int(self.config.runout_purge_mm)
+        if case is None:
+            return past, ""
+        if case == "a" and source is not None and not source.is_direct:
+            head_mm = self._distances(source)[1]
+            if head_mm is None:
+                head_mm = self.config.path_clear_mm.get("%s:%d" % (source.unit, source.slot))
+            if head_mm:
+                # The head distance runs from the ACE's resting position, which sits well past the
+                # feeder grip, and a configured path_clear_mm is a clearance withdrawal: a tail can be
+                # longer than either. One more `runout_purge_mm`, and never less than the fallback.
+                search = max(int(math.ceil(float(head_mm))) + past, RETAINED_PURGE_MAX_MM - past)
+                return search, ", %s's full distance to head %s," % (self._label(source), source.head)
+        return max(1, RETAINED_PURGE_MAX_MM - past), ""
+
+    def _retained_cap_text(self, head, source, case, pushed, words):
+        label = self._label(source) if source is not None and not source.is_direct else "its filament"
+        if case == "a":
+            seen = "%s reads empty: its spool has run out or let go" % label
+            causes = "filament the purge did not push out of head %s, or head %s's filament sensor" % (head, head)
+        else:
+            totals = self.unload_status.get("totals") or {}
+            seen = ("%s's encoder measured %.0f mm coming back on one try (%.0f mm would have cleared the head, "
+                    "allowing for slack)" % (label, float(totals.get("ace_encoder_max_mm") or 0.0),
+                                   float(totals.get("loose_mm") or 0.0) + float(totals.get("slack_mm") or 0.0)))
+            causes = ("a broken piece of filament in head %s that the purge did not push out, or head %s's "
+                      "filament sensor" % (head, head))
+        return ("head %s still reads filament after purging %d mm%s at the purge spot. %s. Possible causes: %s. "
+                "Check head %s, then %s" % (head, pushed, words, seen, causes, head, retry_words(self)))
+
+    def _purge_retained(self, head, op, source, temp, broken, recipe=None, case=None):
         """RB-28 P2: filament the slot does not pull back. Purge `runout_purge_mm` watching the head
         sensor; if it clears, purge one more `runout_purge_mm` (the tail between sensor and nozzle) and
         record the head empty. `broken` (the pull-back trigger, where `source` still grips the
@@ -730,19 +843,37 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         if self.buffer_owners.get(head) is not None and not self._stop_buffer(head):
             return "the feed assist on head %s could not be confirmed off before the purge; %s" % (
                 head, retry_words(self))
-        pushed, cleared, reason = self._purge_tail(head, op, total, temp, stop_on_clear=True)
+        search, words = self._retained_bound(source, case)
+        checked = case is not None
+        if checked and self._purge_spot_problem(head):
+            # UNLOAD-01: forward purges happen only at the purge spot.
+            park = self._park(head, op)
+            if not park.ok or self._purge_spot_problem(head):
+                return ("head %s still reads filament and could not reach the purge spot, so nothing was "
+                        "pushed forward; %s" % (head, retry_words(self)))
+        pushed, cleared, reason = self._purge_tail(head, op, search, temp, stop_on_clear=True,
+                                                   check_park=checked)
+        if checked:
+            self.unload_status["purge"] = {"case": case, "purged_mm": pushed,
+                                           "cleared_at_mm": pushed if cleared else None}
         if reason:
             return reason
         if not cleared:
+            if checked:
+                return self._retained_cap_text(head, source, case, pushed, words)
             return self._retained_text(head, source, pushed)
-        more, _cleared, reason = self._purge_tail(head, op, total, temp, stop_on_clear=False)
+        more, _cleared, reason = self._purge_tail(head, op, total, temp, stop_on_clear=False,
+                                                  check_park=checked)
+        if checked:
+            self.unload_status["purge"]["purged_mm"] = pushed + more
         if reason:
             return reason
         self.loaded.set(head, HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
         self._head_tool.pop(head, None)
+        label = self._label(source) if source is not None and not source.is_direct else ""
         self.last_note = (self.last_note + "; " if self.last_note else "") + (
-            "head %s: filament %s did not pull back was purged (%d mm)" % (
-                head, self._label(source) if source is not None and not source.is_direct else "", pushed + more))
+            ("head %s: purged %d mm of %s's filament" % (head, pushed + more, label)) if case is not None and label
+            else "head %s: filament %s did not pull back was purged (%d mm)" % (head, label, pushed + more))
         if broken and source is not None and not source.is_direct:
             # The spool-side piece is still gripped by its slot, its tip anywhere below the hub: find it
             # forward (the head is empty, so its sensor stops it) and take it home before another slot
@@ -1810,7 +1941,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
             retry_reasons = []
             while why and self._unload_retryable(why, old.unit) and len(retry_reasons) < self.config.unload_retries \
                     and not self._aborting(op) and not self._closed(op) \
-                    and not self.stop_deferred() \
+                    and not self.stop_deferred() and not self._unload_stalled() \
                     and (self._unload_needs_reseat(old) or self._selection_unload_recipe.get("adaptive")):
                 # (a held stop waits for ONE pull-back, never for a retry: a retry re-seats the filament
                 # forward and can run for minutes; review 2026-11-29)
@@ -1833,10 +1964,9 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
             if retained and not self._aborting(op) and not self._closed(op):
                 # RB-28 P2: the pull-back left filament the slot does not pull back. Purge it; the
                 # change carries on with an empty head, or pauses with the alert.
-                alert = self._purge_retained(d.head, op, old, unload_temp,
-                                             broken=not why.detail.get("released"),
-                                             recipe=self._selection_unload_recipe)
-                why = alert and self._retained_failure(alert, str(why))
+                why, _purged = self._settle_retained(d.head, op, old, unload_temp, why,
+                                                     self._selection_unload_recipe,
+                                                     purge_recipe=self._selection_unload_recipe)
             elif not why:
                 self._record_withdrawal(self._selection_unload_recipe)
             # The unload is over: nothing more can be held for it. Taken once, here, for every way

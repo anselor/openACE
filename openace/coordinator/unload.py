@@ -1,4 +1,5 @@
 """Qualified automatic reverse recipe. Commanded distances never establish slot arrival."""
+import json
 import math
 import logging
 from .wording import retry_words
@@ -8,7 +9,7 @@ from .typed_failure import (OutcomeClass, TypedFailure, telemetry_values, slot_r
                             SLOT_UNREADABLE_CAUSES, TELEMETRY_CAUSES)
 from ..model.lane_data import identity_key
 from .unit_caps import holds_filament_when_idle, measures_travel
-from .assist_state import ASSIST_DROPPED, ASSIST_UNCERTAIN
+from .assist_state import ASSIST_DROPPED, ASSIST_ENABLED, ASSIST_UNCERTAIN
 from .assist import DROP_WORD
 
 
@@ -24,6 +25,12 @@ UnloadClass = OutcomeClass
 # retry cannot change (a cold head refuses the extruder retract every time). They pause, and RESUME
 # starts the unload again from a sensor reading. Widen only with a bounded retract.
 UNLOAD_RETRYABLE = frozenset((UnloadClass.NO_PROGRESS, UnloadClass.NOT_SUBMITTED))
+
+# UNLOAD-01 (docs/design/2026-12-06-unload01-measure-dont-repeat.md). Dev-time constants, not settings.
+UNLOAD_PROGRESS_MM = 5.0        # ACE encoder travel (about 4 quanta) that counts as a try that moved
+UNLOAD_SLACK_MM = 30.0          # max(30, gap measured on a good unload): buffer spring travel; never lower
+RETAINED_PURGE_MAX_MM = 500     # case (b): everything one purge of a broken strand may push
+UNLOAD_STALL_TRIES = 2          # owner OD2: stop after this many no-progress tries in a row
 
 
 class UnloadFailure(TypedFailure):
@@ -201,15 +208,33 @@ class AutoUnloadMixin:
     def _unload_travel(self):
         """What this unload has reversed so far, for the operator (00-evidence §9): the extruder and ACE
         commands that completed, and the ACE encoder's measurement where the unit measured it."""
-        attempts = (getattr(self, "unload_status", None) or {}).get("attempts", [])
+        status = getattr(self, "unload_status", None) or {}
+        attempts = status.get("attempts", [])
         finished = [a for a in attempts if a.get("outcome") in ("done", "stopped")]
         ext = sum(a.get("mm", 0) for a in finished if a.get("motor") == "ext")
         ace = sum(a.get("mm", 0) for a in finished if a.get("motor") == "ace")
         measured = [abs(a["telemetry"]["travel_mm"]) for a in finished if a.get("motor") == "ace"
                     and isinstance(a.get("telemetry"), dict)
                     and isinstance(a["telemetry"].get("travel_mm"), (int, float))]
-        return "extruder %g mm, ACE %g mm commanded%s" % (
+        text = "extruder %g mm, ACE %g mm commanded%s" % (
             ext, ace, ", %.0f mm measured by the ACE encoder" % sum(measured) if measured else "")
+        totals = status.get("totals")
+        if totals and totals.get("tries"):
+            # UNLOAD-01: the assisted reverse gives the ACE no length; what it measured is the evidence.
+            text += self._assisted_travel_words(totals)
+        return text
+
+    @staticmethod
+    def _assisted_travel_words(totals):
+        tries = int(totals.get("tries") or 0)
+        unmeasured = int(totals.get("unmeasured_tries") or 0)
+        words = "; over %d %s of the assisted reverse the extruder completed %g mm" % (
+            tries, "try" if tries == 1 else "tries", totals.get("ext_completed_mm", 0))
+        if unmeasured < tries:
+            words += " and the ACE encoder measured %.0f mm coming back" % float(totals.get("ace_encoder_mm") or 0.0)
+        if unmeasured:
+            words += " (no ACE encoder reading on %d %s)" % (unmeasured, "try" if unmeasured == 1 else "tries")
+        return words
 
     def _unload_attempt(self, sub, motor, mm):
         record = {"id": sub, "motor": motor, "mm": mm, "outcome": "uncertain"}
@@ -415,12 +440,19 @@ class AutoUnloadMixin:
     def _automatic_unload_steps(self, recipe, op, retry, clearance_only):
         self._unload_in_progress = None
         old = recipe["source"]
-        self.unload_status = {"source": "%s:%d" % (old.unit, old.slot), "attempts": [],
+        earlier = getattr(self, "unload_status", None) or {}
+        carried = {}
+        if (retry or clearance_only) and earlier.get("op") == op:
+            # UNLOAD-01: a retry of the same operation keeps the running record; the per-try fields
+            # below start fresh, so no try reports an edge or flag of an earlier one.
+            carried = {k: earlier[k] for k in ("attempts", "tries", "totals") if k in earlier}
+        self.unload_status = {"source": "%s:%d" % (old.unit, old.slot), "attempts": [], "op": op,
                               "path_clear_mm": recipe["path_clear_mm"], "mode": recipe["mode"], "state": "tip_shape",
                               # U12 (track 1): which phase runs. The tip macro's rollback-assist hook is
                               # mode-independent; `mode` selects only the clearing phase.
                               "phase": "clearing" if retry or clearance_only else "tip_shape",
                               "tip_rollback_assist_armed": False, "inlet_clear_edge_phase": None}
+        self.unload_status.update(carried)
         why = self._auto_guard(recipe, op)
         if why:
             return why
@@ -589,7 +621,7 @@ class AutoUnloadMixin:
                                         self._unload_travel(),
                                         "filament retained at the head, or the head sensor" if present is not False
                                         else "a missed sensor edge, or the head sensor"),
-                                     {"retained": present is True})
+                                     {"retained": present is True, "verdict": self._last_try_verdict()})
             # A rollback assist armed for the tip-shape pulls must not outlive the reverse.
             if old.head in self.buffer_owners and not self._stop_buffer(old.head):
                 return UnloadFailure({C.STOP_UNCONFIRMED},
@@ -937,7 +969,11 @@ class AutoUnloadMixin:
         return owner.warning
 
     def _auto_assisted_reverse(self, recipe, op, target, bound, caps):
-        """Assist only spans monotonic reverse moves, never mixed vendor tip shaping."""
+        """Assist only spans monotonic reverse moves, never mixed vendor tip shaping.
+
+        UNLOAD-01: every try is measured. The order is fixed: assist on, the rollback counter window
+        opened and its baseline accepted, the extruder reverse, the assist stopped (confirmed), and
+        only then the window finished, so its reading includes the end of the stop."""
         old = recipe["source"]
         if self._presence(old.head, caps) is False:
             return ""  # tip macro supplied the fresh edge; do not arm a free strand
@@ -948,11 +984,19 @@ class AutoUnloadMixin:
         if why:
             return UnloadFailure({C.DEVICE_ERROR}, why)
         error = ""
+        window = {"window": None}
+        sensor_before = edge_before = slot_before = None
+        commanded = completed = 0
+        clean_exit = False
         # With the ACE pulling in step, the extruder simply reverses until the inlet clears; the
         # inlet-edge callback stops the assist the moment it does, so a move is at most
         # assisted_reverse_step_mm (one inlet-to-nip) beyond the edge -- not 5 mm pairs.
         step = max(recipe["step"], min(int(self.config.assisted_reverse_step_mm), bound))
         try:
+            sensor_before = self._presence(old.head, caps)
+            edge_before = self.unload_status.get("inlet_clear_edge_phase")
+            slot_before = self._slot_words(old)
+            self._open_rollback_window(old, op, window)
             for i, mm in enumerate(self.capture_steps(bound, step)):
                 why = self._auto_guard(recipe, op)
                 if why:
@@ -968,16 +1012,210 @@ class AutoUnloadMixin:
                 # the callback may already have stopped assist. Do not retract against idle ACE.
                 if self._presence(old.head, caps) is False:
                     break
+                commanded += mm
                 why = self._auto_extruder_retract(old, op, op + ":rollback:%d:ext" % i, mm)
                 if why:
                     error = why
                     break
+                completed += mm
+            clean_exit = not error
         finally:
             # Every retract action has completed its barrier (or retains printer:motion).
             # An uncertain assist stop always prevents subsequent bounded mode-1 commands.
-            if not self._stop_buffer(old.head):
-                error = UnloadFailure({C.STOP_UNCONFIRMED}, "rollback assist stop unconfirmed; recovery required")
+            # The evidence steps never mask what ended the reverse: each is contained and logged.
+            try:
+                if not self._stop_buffer(old.head):
+                    error = UnloadFailure({C.STOP_UNCONFIRMED}, "rollback assist stop unconfirmed; recovery required")
+                    clean_exit = False
+            finally:
+                result = None
+                try:
+                    result = self._finish_rollback_window(window, finish=clean_exit)
+                except Exception:
+                    logging.exception("openace: finishing the unload try's counter window failed")
+                    self._cancel_rollback_window(window, "finishing raised")
+                try:
+                    self._record_try(old, caps, result, commanded, completed, sensor_before, edge_before,
+                                     slot_before)
+                except Exception:
+                    logging.exception("openace: recording the unload try failed")
         return error
+
+    def _slot_words(self, old):
+        """The source slot's own words (UNLOAD-01 evidence, for the log)."""
+        try:
+            slot = self.units[old.unit].snapshot().slots[old.slot]
+        except (IndexError, KeyError, TypeError, AttributeError):
+            return None
+        return {"present": slot.present, "motion": slot.motion, "motion_word": slot.motion_word,
+                "filament_word": slot.filament_word}
+
+    def _open_rollback_window(self, old, op, context):
+        """Open the rollback-direction assist counter window on this try's assist and wait for its
+        baseline. `context` is the caller's: the window is recorded in it the moment it is opened, so
+        the caller's `finally` cancels it whatever happens next. `window` ends None when no usable
+        reading can come of it, with `reason` saying why."""
+        unit = self.units[old.unit]
+        snap = unit.snapshot()
+        context.update({"unit": unit, "unit_id": old.unit, "slot": old.slot, "window": None, "reason": "",
+                        "session": snap.session, "device": self._unit_identity(unit), "assist_op_id": None})
+        caps = unit.capabilities().counter_sampling
+        owner = self.buffer_owners.get(old.head)
+        if not caps.assist_bursts:
+            context["reason"] = "the unit has no assist counter sampling"
+            return context
+        if owner is None or owner.direction != "rollback" or owner.state != ASSIST_ENABLED:
+            context["reason"] = "the rollback assist is not running"
+            return context
+        tries = len(self.unload_status.get("tries") or [])
+        window = "%s:unload-reverse:%d" % (op, tries + 1)
+        context["assist_op_id"] = owner.owner_id + ":start"
+        answered = []
+        def ready(ok, reason):
+            context["ready"] = bool(ok)
+            context["reason"] = str(reason or "")
+            answered.append(True)
+        try:
+            reply = unit.begin_assist_window(old.slot, context["assist_op_id"], window, "rollback",
+                                             caps.min_interval_s, ready)
+        except Exception as exc:
+            # No halting errors: a failed measurement leaves this try unmeasured ("unknown"); the
+            # reverse itself still runs.
+            logging.exception("openace: opening the unload try's counter window raised")
+            context["reason"] = "sampling start raised: %s" % exc
+            return context
+        if not reply.ok:
+            context["reason"] = "sampling start refused: " + (reply.reason or "unknown reason")
+            return context
+        context["window"] = window
+        deadline = self.clock.now() + min(5.0, self.config.action_timeout_s)
+        while not answered and self.clock.now() < deadline:
+            self.config.pump()
+        if not answered or not context.get("ready"):
+            self._cancel_rollback_window(context, context["reason"] or "baseline was not accepted")
+            context["reason"] = context["reason"] or "baseline was not accepted in time"
+        return context
+
+    @staticmethod
+    def _cancel_rollback_window(context, reason):
+        window, context["window"] = context.get("window"), None
+        if window is None:
+            return
+        try:
+            context["unit"].cancel_assist_window(window, reason)
+        except Exception:
+            logging.exception("openace: cancelling the unload try's counter window failed")
+
+    def _finish_rollback_window(self, context, finish=True):
+        """Finish (after the confirmed stop) or cancel the try's window. Returns the correlated,
+        clean `BurstWindowResult`, or None with `context["reason"]` saying why there is no reading."""
+        window = context.get("window")
+        if window is None:
+            return None
+        unit = context["unit"]
+        if not finish:
+            self._cancel_rollback_window(context, "the reverse ended early")
+            context["reason"] = "the reverse ended early"
+            return None
+        caps = unit.capabilities().counter_sampling
+        completed = []
+        reply = unit.finish_assist_window(window, min(.5, caps.max_interval_s), 0.0, completed.append)
+        if not reply.ok:
+            self._cancel_rollback_window(context, reply.reason or "the window could not close")
+            context["reason"] = reply.reason or "the window could not close"
+            return None
+        context["window"] = None                  # the unit closes it from here
+        deadline = self.clock.now() + min(5.0, self.config.action_timeout_s)
+        while not completed and self.clock.now() < deadline:
+            self.config.pump()
+        if not completed:
+            context["window"] = window
+            self._cancel_rollback_window(context, "the window did not settle")
+            context["reason"] = "the window did not settle"
+            return None
+        result = completed[0]
+        snap = unit.snapshot()
+        self._log_try_samples(result)
+        # Correlated as load verification correlates its window (select.py `_finish_load_verification`).
+        if (result.window_id != window or result.unit != context["unit_id"] or result.slot != context["slot"]
+                or result.session != context["session"] or result.device != context["device"]
+                or result.assist_op_id != context["assist_op_id"] or result.direction != "rollback"
+                or not snap.connected or snap.session != context["session"]):
+            context["reason"] = "the reading does not belong to this try's window, unit or session"
+            return None
+        if result.reason:
+            context["reason"] = result.reason
+            return None
+        context["result"] = result
+        return result
+
+    @staticmethod
+    def _log_try_samples(result):
+        """Raw samples to the log only (status keeps the lean set), capped at 64 as load verification
+        caps them."""
+        try:
+            raw = result.status()
+            samples = raw.get("samples", [])
+            raw["samples"] = samples[:64]
+            raw["samples_omitted"] = max(0, len(samples) - 64)
+            logging.info("openace: unload try samples %s",
+                         json.dumps(raw, sort_keys=True, separators=(",", ":"), default=str))
+        except Exception:
+            logging.exception("openace: logging the unload try's samples failed")
+
+    def _record_try(self, old, caps, result, commanded, completed, sensor_before, edge_before, slot_before):
+        """One try's evidence and verdict (UNLOAD-01 §2.2), the running totals, and a log line."""
+        status = self.unload_status
+        sensor_after = self._presence(old.head, caps)
+        edge = edge_before is None and status.get("inlet_clear_edge_phase") is not None
+        # A change counts only between two readings that say something: present -> unreadable is not one.
+        readable = sensor_before in (True, False) and sensor_after in (True, False)
+        changed = (edge and sensor_after is not None) or (readable and sensor_after != sensor_before)
+        clean = result is not None and not result.gaps     # its baseline was accepted at open
+        encoder = float(result.decoder_lower_bound_mm) if clean else None
+        if changed or (encoder is not None and encoder >= UNLOAD_PROGRESS_MM):
+            verdict = "moved"
+        elif clean and sensor_before is True and sensor_after is True:
+            verdict = "none"
+        else:
+            verdict = "unknown"
+        tries = status.setdefault("tries", [])
+        row = {"try": len(tries) + 1, "verdict": verdict, "ext_mm": completed,
+               "ace_encoder_mm": encoder,
+               "sensor": {True: "present", False: "clear", None: "unreadable"}[sensor_after]}
+        tries.append(row)
+        del tries[:-20]
+        totals = status.setdefault("totals", {"tries": 0, "ext_commanded_mm": 0, "ext_completed_mm": 0,
+                                              "ace_encoder_mm": 0.0, "unmeasured_tries": 0})
+        totals["tries"] += 1
+        totals["ext_commanded_mm"] += commanded
+        totals["ext_completed_mm"] += completed
+        if encoder is None:
+            totals["unmeasured_tries"] += 1
+        else:
+            totals["ace_encoder_mm"] = round(totals["ace_encoder_mm"] + encoder, 1)
+            totals["ace_encoder_max_mm"] = round(max(float(totals.get("ace_encoder_max_mm") or 0.0), encoder), 1)
+        logging.info("openace: unload try %d of %s on %s: %s; extruder %g mm commanded, %g mm completed; "
+                     "encoder %s, motor %s, sampler %s; head sensor %r -> %r%s; slot %s -> %s",
+                     row["try"], self._slot_text(old.unit, old.slot), old.head, verdict, commanded, completed,
+                     "%.1f mm" % encoder if encoder is not None else "no reading",
+                     "%.1f mm" % result.length_lower_bound_mm if result is not None else "-",
+                     "%s, %d gaps, %d samples%s" % (result.verdict, result.gaps, len(result.samples),
+                                                    ", " + result.reason if result.reason else "")
+                     if result is not None else "none",
+                     sensor_before, sensor_after, ", clear edge seen" if edge else "",
+                     slot_before, self._slot_words(old))
+        return row
+
+    def _last_try_verdict(self):
+        tries = (getattr(self, "unload_status", None) or {}).get("tries") or []
+        return tries[-1]["verdict"] if tries else None
+
+    def _unload_stalled(self):
+        """Owner OD2: the last UNLOAD_STALL_TRIES tries of this operation all moved nothing."""
+        tries = (getattr(self, "unload_status", None) or {}).get("tries") or []
+        tail = tries[-UNLOAD_STALL_TRIES:]
+        return len(tail) == UNLOAD_STALL_TRIES and all(t["verdict"] == "none" for t in tail)
 
     def _adaptive_retract_source(self, recipe, op, sub, mm, deadline=None):
         """One bounded, observed source withdrawal. Observation is not evidence of an empty hub."""

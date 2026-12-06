@@ -31,7 +31,7 @@ _OPERATION = (
 ATTENTION_CODES = {
     "feed": "feed_failed", "capture": "feed_failed", "assist": "feed_failed", "finish_load": "feed_failed",
     "unload": "unload_stuck", "runout": "runout", "tangle": "tangle", "slot_empty": "slot_empty", "printer": "printer_error", "internal": "operation_failed", "identify": "unknown_filament", "heat": "heater_not_ready",
-    "hand_loaded": "hand_loaded", "retained": "unload_stuck", "sensor_unreadable": "unload_stuck",
+    "hand_loaded": "hand_loaded", "retained": "unload_stuck", "sensor_unreadable": "unload_stuck", "held": "unload_stuck",
     "park": "toolhead_not_ready", "select_head": "toolhead_not_ready", "persist": "storage_failed",
     "head_empty": "head_empty",
 }
@@ -384,8 +384,9 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
                 slot_text = " from %s" % slot_label(letters, unit_id, int(slot))
             attention["detail"] = detail
             # Keyed on the pause stage the coordinator chose from the failure's class, never the text.
-            if stage == "sensor_unreadable":
-                detail = detail if detail.endswith(".") else detail + "."      # RB-28 P5's alert
+            if stage in ("sensor_unreadable", "held"):
+                # RB-28 P5's alert; UNLOAD-01's held pause (the evidence, nothing pushed forward)
+                detail = detail if detail.endswith(".") else detail + "."
             elif stage == "retained":
                 # RB-28 P2's alert: openACE pulled it back and purged; what is left is physical.
                 alert, _sep, evidence = detail.partition(" (what openACE saw: ")

@@ -151,7 +151,7 @@ class UnloadOnlyMixin:
             why = why or self._automatic_unload(recipe, op)
             retry_reasons = []
             while why and self._unload_retryable(why, old.unit) and len(retry_reasons) < self.config.unload_retries \
-                    and not self._aborting(op) and not self._closed(op) \
+                    and not self._aborting(op) and not self._closed(op) and not self._unload_stalled() \
                     and (self._unload_needs_reseat(old) or recipe.get("adaptive")):
                 retry_reasons.append(str(why))
                 if self._unload_needs_reseat(old):
@@ -167,10 +167,7 @@ class UnloadOnlyMixin:
             purged = False
             if why and self._is_retained(why) and not self._aborting(op) and not self._closed(op):
                 # RB-28 P2: filament the slot does not pull back is purged; the head ends empty.
-                alert = self._purge_retained(head, op, old, unload_temp,
-                                             broken=not why.detail.get("released"))
-                why = alert and self._retained_failure(alert, str(why))
-                purged = not why
+                why, purged = self._settle_retained(head, op, old, unload_temp, why, recipe)
             if why:
                 pause_stage = self._unload_pause_stage(why)
                 why = str(why)                     # status and pause carry plain JSON text

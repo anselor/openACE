@@ -237,3 +237,22 @@ def test_a_slot_waiting_at_the_hub_says_so(ui_rig):
     assert {s["label"]: s["position"] for s in scene(ui_rig)["units"][0]["slots"]}["A1"] == "unknown"
     loaded.clear_parked(G)
     assert all(s["position"] == "rest" for s in scene(ui_rig)["units"][0]["slots"])
+
+
+def test_the_held_unload_text_is_the_screen_message(ui_rig):
+    """UNLOAD-01 case (c): nothing was pushed forward; the coordinator's evidence text is the message,
+    under the same `unload_stuck` code, worded with labels, never the generic spool-can-turn line."""
+    ui_rig["store"].loaded.mark_in_transit("h1", G, GREEN, outgoing=True)
+    reason = ("head h1 could not unload ace0:1: the filament did not come back. The extruder pulled back 70 mm "
+              "over 2 tries, ace0:1's encoder measured 0 mm, and head h1's filament sensor read filament the "
+              "whole time. Possible causes: filament held at the nozzle (a blob or swollen tip), filament held "
+              "in the tube between ace0:1 and head h1, the extruder slipping on the filament, or head h1's "
+              "filament sensor. Nothing was pushed forward. Check head h1 and ace0:1's tube, then press "
+              "Resume to try again")
+    doc = scene(ui_rig, job_active=True, job_tools={2: T},
+                paused={"tool": 2, "stage": "held", "head": "h1", "reason": reason})
+    m = doc["attention"]["message"]
+    assert doc["attention"]["code"] == "unload_stuck"
+    assert m.startswith("Head 2 could not unload A2: the filament did not come back."), m
+    assert "Nothing was pushed forward" in m and m.endswith("press Resume to try again."), m
+    assert "spool can turn" not in m and "ace0" not in m and "h1" not in m, m
