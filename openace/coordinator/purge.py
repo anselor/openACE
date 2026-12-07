@@ -8,7 +8,7 @@ import math
 from dataclasses import dataclass
 from typing import Optional
 
-from ..domain.purge_rule import normalise_colour, purge_rule
+from ..domain.purge_rule import material_base, normalise_colour, purge_rule
 
 
 @dataclass(frozen=True)
@@ -20,10 +20,10 @@ class PurgePlan:
 
 
 def _same_filament(a, b) -> bool:
-    """Material (case-insensitive) and colour (normalised) both known and equal."""
-    ma, mb = (str(x.get("material") or "").strip().lower() for x in (a, b))
+    """Base material type (PURGE-04: "PLA Matte" is PLA) and colour (normalised) both known and equal."""
+    ma, mb = material_base(a.get("material")), material_base(b.get("material"))
     ca, cb = normalise_colour(a.get("color")), normalise_colour(b.get("color"))
-    return bool(ma) and ma == mb and ca is not None and ca == cb
+    return ma is not None and ma == mb and ca is not None and ca == cb
 
 
 def _number(value) -> Optional[float]:
@@ -51,27 +51,23 @@ class PurgeMixin:
 
     def resolve_purge(self, head: str, identity, in_print: bool, tool=None, t_new: float = 0.0) -> PurgePlan:
         """§B: the purge for loading `identity` into `head`, from the filament last through it. In a print:
-        the slicer's own purge (its table from the head's filament to `tool` x its flush multiplier) when
-        the file has that entry; otherwise openACE's colour/material rule x openACE's purge multiplier.
-        Never below the minimum prime."""
+        the same filament again is the minimum prime (PURGE-03 D1); else the slicer's own purge, its
+        table entry as written, from the head's filament to the filament sliced `tool` selects, in that
+        filament's extruder block; otherwise openACE's colour/material rule x openACE's purge
+        multiplier. Never below the minimum prime."""
         old = self.loaded.last_through(head)
         new = {"material": getattr(identity, "material", None) or None,
                "color": normalise_colour(getattr(identity, "color", None)), "additional_colors": []}
         minimum = float(self.config.purge_minimum_mm3)
-        volume, words, multiplier = None, "", 1.0
+        volume, words, multiplier, why = None, "", 1.0, None
         if in_print and old is not None and tool is not None:
-            # The slicer's own purge, as the file computes it: its table x its flush multiplier.
-            exps = self.expectations
-            entries = [exps.purge_volume(i, tool) for i, f in enumerate(exps.print_filaments)
-                       if _same_filament(old, f)]
-            entries = [e for e in entries if e is not None]
-            if entries:
-                try:
-                    index = self.topology.heads[head].extruder_index
-                except Exception:
-                    index = 0
-                volume, words = max(entries), "print flush table"
-                multiplier = exps.flush_multiplier(index)
+            if _same_filament(old, new):
+                # PURGE-03 D1: the same filament again; Orca's diagonal is 0.
+                volume, words = 0.0, "same filament"
+            else:
+                volume, why = self._slicer_entry(old, tool)
+                if volume is not None:
+                    words = "print flush table"
         if volume is None:
             # openACE's own purge, scaled by openACE's multiplier (never the slicer's).
             found = purge_rule(old, new, self.config.min_flush_vol_mm3, minimum)
@@ -83,6 +79,8 @@ class PurgeMixin:
                 after = new["material"] or "unknown"
                 words = "colour formula, %s" % ("same %s" % after if found["material_mm3"] == 0
                                                  else "%s to %s" % (before, after))
+            if why:
+                words += " (%s)" % why
             multiplier = self._openace_multiplier(head)
         if multiplier != 1.0:
             words += " x%g" % multiplier
@@ -96,6 +94,27 @@ class PurgeMixin:
         if t_old is None and t_new:
             words += "; last temperature unknown, purging at %.0f" % t_new
         return PurgePlan(mm3, t_high, t_new, words)
+
+    def _slicer_entry(self, old: dict, tool: int):
+        """PURGE-03: (mm3, None) from the print's table, as written: the block of the extruder Orca gave
+        the filament sliced `tool` selects, rows = every print filament like the head's (largest
+        counts). (None, why) when the table has no such entry."""
+        exps = self.expectations
+        table = exps.flush_table
+        if table is None:
+            return None, None
+        found, why = table.destination(tool)
+        if found is None:
+            return None, why
+        filament, block = found
+        filaments = exps.print_filaments
+        if len(filaments) != table.filaments:
+            return None, "the print's filament list does not match its purge table"
+        entries = [table.entry(block, i, filament) for i, f in enumerate(filaments) if _same_filament(old, f)]
+        entries = [e for e in entries if e is not None]
+        if not entries:
+            return None, None
+        return max(entries), None
 
     def _openace_multiplier(self, head: str) -> float:
         scale = self.config.purge_multiplier

@@ -5,7 +5,7 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
-from ..model.expectations import ExpectationSet, ToolExpectation
+from ..model.expectations import ExpectationSet, FlushTable, ToolExpectation
 
 MAX_MAP_TEXT = 4096
 MAX_SLICER_TOOLS = 256
@@ -108,35 +108,83 @@ class SlicerExpectations:
         self.num_slicer_tools = None
 
 
-def parse_orca_flush_header(text: str):
-    """Orca/Bambu Studio write the purge matrix into the gcode's settings block:
-    `; flush_volumes_matrix = v0,v1,...` (N*N values, [from][to], mm^3) and
-    `; flush_multiplier = m0,m1,...` (one per physical extruder). Returns (matrix, multipliers) with
-    matrix as [from][to] lists and a zero diagonal (None when the header carries no readable matrix) and
-    the multipliers (None when absent or unreadable).
-    """
+def _header_line(text: str, key: str) -> Optional[str]:
     import re
-    multipliers = None
-    mm = re.search(r"^;\s*flush_multiplier\s*=\s*([0-9eE+.,\s-]+)$", text, re.M)
-    if mm:
-        try:
-            multipliers = [float(x) for x in mm.group(1).replace(" ", "").split(",") if x != ""]
-            if any(not math.isfinite(v) or v < 0 for v in multipliers):
-                multipliers = None
-        except ValueError:
-            multipliers = None
-    m = re.search(r"^;\s*flush_volumes_matrix\s*=\s*([0-9eE+.,\s-]+)$", text, re.M)
-    if not m:
-        return None, multipliers
+    found = re.search(r"^;\s*%s\s*=[ \t]*(.*?)\s*$" % re.escape(key), text, re.M)
+    return found.group(1) if found else None
+
+
+def _header_list(text: str, key: str, sep: str = ","):
+    """The line's items (None when the line is absent)."""
+    line = _header_line(text, key)
+    if line is None:
+        return None
+    return [item.strip() for item in line.split(sep) if item.strip() != ""]
+
+
+def parse_orca_flush_header(text: str):
+    """PURGE-03: Orca's `flush_volumes_matrix` -> (FlushTable, None), or (None, why) when the header
+    has a matrix openACE cannot use, or (None, None) when it has none.
+
+    Orca writes one F x F block per extruder, [from*F + to] by filament id, each block already scaled
+    by that extruder's flush multiplier (GCode::append_full_config). F is `len(filament_map)`, else
+    `len(filament_colour)`; the block count n / F^2 must be `len(flush_multiplier)`,
+    `len(nozzle_diameter)` (Fast purge mode splits by a multiplier list the header leaves out) or 1
+    (one block shared by every extruder); more than one block needs `filament_map`. Filament f is on
+    extruder `filament_map[f] - 1` (0 past the list) and is selected by `T<f>`, or with filament
+    mapping on by the physical tool
+    `physical_extruder_map[extruder]` (the extruder itself past that list)."""
+    raw = _header_list(text, "flush_volumes_matrix")
+    if raw is None:
+        return None, None
     try:
-        values = [float(x) for x in m.group(1).replace(" ", "").split(",") if x != ""]
+        values = [float(v) for v in raw]
     except ValueError:
-        return None, multipliers
-    n = int(round(math.sqrt(len(values))))
-    if n < 1 or n * n != len(values) or any(not math.isfinite(v) or v < 0 for v in values):
-        return None, multipliers
-    matrix = [[values[r * n + c] if r != c else 0.0 for c in range(n)] for r in range(n)]
-    return matrix, multipliers
+        return None, "the purge table has a value that is not a number"
+    if not values:
+        return None, "the purge table is empty"
+    if any(not math.isfinite(v) or v < 0 for v in values):
+        return None, "the purge table has a negative or non-finite value"
+    try:
+        fmap = _header_list(text, "filament_map")
+        fmap = None if fmap is None else [int(v) for v in fmap]
+        physical = [int(v) for v in (_header_list(text, "physical_extruder_map") or [])]
+        multipliers = _header_list(text, "flush_multiplier") or []
+        nozzles = _header_list(text, "nozzle_diameter") or []
+        mapping = (_header_line(text, "enable_filament_mapping") or "0").strip() == "1"
+        semm = (_header_line(text, "single_extruder_multi_material") or "0").strip() == "1"
+    except ValueError:
+        return None, "the filament map is not a list of numbers"
+    colours = _header_list(text, "filament_colour", ";")
+    if fmap:
+        f = len(fmap)
+    elif colours:
+        f = len(colours)
+    else:
+        return None, "the header has no filament list"
+    if f > MAX_SLICER_TOOLS:
+        return None, "%d filaments is more than %d" % (f, MAX_SLICER_TOOLS)
+    n = len(values)
+    blocks = n // (f * f)
+    if n % (f * f):
+        return None, "%d values do not split into whole %dx%d tables for %d filaments" % (n, f, f, f)
+    if blocks not in {len(multipliers), len(nozzles), 1}:
+        return None, ("%d values make %d tables of %dx%d, matching neither flush_multiplier (%d) nor "
+                      "nozzle_diameter (%d)" % (n, blocks, f, f, len(multipliers), len(nozzles)))
+    if blocks > 1 and not fmap:
+        # Without filament_map every filament would read block 0, which may be all zero.
+        return None, "%d tables but no filament_map to say which extruder each filament uses" % blocks
+    if fmap and any(v < 1 for v in fmap):
+        return None, "the filament map has an extruder below 1"
+    size = f * f
+    table = tuple(tuple(tuple(0.0 if r == c else values[b * size + r * f + c] for c in range(f))
+                        for r in range(f)) for b in range(blocks))
+    extruder_of = tuple((fmap[i] - 1) if fmap else 0 for i in range(f))
+    if mapping and len(nozzles) >= 2 and not semm:
+        tool_of = tuple(physical[e] if e < len(physical) else e for e in extruder_of)
+    else:
+        tool_of = tuple(range(f))
+    return FlushTable(table, extruder_of, tool_of), None
 
 
 def parse_orca_filaments(text: str):

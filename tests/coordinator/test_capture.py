@@ -382,7 +382,9 @@ def test_a_purge_volume_that_is_not_a_finite_non_negative_number_is_refused(rig,
     coord.config.print_active = lambda: True                             # PURGE-02: the print's table
     coord.expectations.set_print_filaments([{"material": "PLA", "color": "000000"},
                                             {"material": "PLA", "color": "280000"}])
-    monkeypatch.setattr(coord.expectations, "purge_volume", lambda a, b: float("nan"))
+    from openace.model.expectations import FlushTable                  # PURGE-03: the table's entry
+    coord.expectations.set_purge_volumes([[0, 1], [1, 0]])
+    monkeypatch.setattr(FlushTable, "entry", lambda self, block, a, b: float("nan"))
     rig["printer"].calls.clear(); rig["unit"].calls.clear()
     out = coord.select_tool(1)                                           # same-head swap, table by filament
     assert_refused_before_selection(rig, out, "purge volume nan for head h0")

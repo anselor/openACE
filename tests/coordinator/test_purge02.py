@@ -15,12 +15,12 @@ def rule(old, new):
     return purge_rule(old, new)["purge_mm3"]
 
 
-def in_print(rig, matrix=None, filaments=None, multipliers=None):
+def in_print(rig, matrix=None, filaments=None):
     coord = rig["coord"]
     coord.config.print_active = lambda: True
     exps = ExpectationSet()
     if matrix is not None:
-        exps.set_purge_volumes(matrix, multipliers)
+        exps.set_purge_volumes(matrix)
     if filaments is not None:
         exps.set_print_filaments(filaments)
     coord.set_job(None, exps)
@@ -73,12 +73,13 @@ def test_last_through_is_set_by_the_load_commit(rig):
 # ------------------------------------------------------------------ §B in a print
 
 
-def test_in_a_print_the_flush_table_by_the_heads_filament_times_the_multiplier(rig):
+def test_in_a_print_the_flush_table_by_the_heads_filament_as_written(rig):
+    """PURGE-03: the table's values already carry the slicer's multiplier; nothing scales them."""
     coord = rig["coord"]
     assert coord.select_tool(0).ok                      # outside: h0 now holds black PLA
-    in_print(rig, matrix=[[0, 400], [300, 0]], filaments=[BLACK, DARK_RED], multipliers=[0.5])
+    in_print(rig, matrix=[[0, 400], [300, 0]], filaments=[BLACK, DARK_RED])
     assert coord.select_tool(1).ok
-    assert rig["printer"].last_purge_mm3 == 200.0
+    assert rig["printer"].last_purge_mm3 == 400.0
 
 
 def test_two_print_filaments_alike_the_largest_entry_counts(rig):
@@ -106,9 +107,7 @@ def test_in_a_print_without_a_table_entry_openace_computes_with_its_own_multipli
     """Owner (2026-12-05): the slicer's multiplier belongs to the slicer's table only."""
     coord = rig["coord"]
     assert coord.select_tool(0).ok
-    exps = in_print(rig, matrix=matrix, filaments=filaments, multipliers=[2.0])
-    if matrix is None:
-        exps.set_purge_volumes(None, [2.0])
+    in_print(rig, matrix=matrix, filaments=filaments)
     coord.config.purge_multiplier = lambda head: 1.5
     assert coord.select_tool(1).ok
     assert rig["printer"].last_purge_mm3 == 1.5 * rule(BLACK, DARK_RED)
@@ -117,10 +116,10 @@ def test_in_a_print_without_a_table_entry_openace_computes_with_its_own_multipli
 def test_in_a_print_the_table_purge_is_not_scaled_by_openaces_multiplier(rig):
     coord = rig["coord"]
     assert coord.select_tool(0).ok
-    in_print(rig, matrix=[[0, 400], [300, 0]], filaments=[BLACK, DARK_RED], multipliers=[0.5])
+    in_print(rig, matrix=[[0, 400], [300, 0]], filaments=[BLACK, DARK_RED])
     coord.config.purge_multiplier = lambda head: 3.0
     assert coord.select_tool(1).ok
-    assert rig["printer"].last_purge_mm3 == 200.0
+    assert rig["printer"].last_purge_mm3 == 400.0
 
 
 def test_outside_a_print_openaces_multiplier_scales_the_rule_then_the_minimum(rig):
@@ -136,20 +135,20 @@ def test_outside_a_print_openaces_multiplier_scales_the_rule_then_the_minimum(ri
 def test_the_minimum_prime_holds_after_scaling(rig):
     coord = rig["coord"]
     assert coord.select_tool(0).ok
-    in_print(rig, matrix=[[0, 10], [10, 0]], filaments=[BLACK, DARK_RED], multipliers=[0.5])
+    in_print(rig, matrix=[[0, 10], [10, 0]], filaments=[BLACK, DARK_RED])
     assert coord.select_tool(1).ok
     assert rig["printer"].last_purge_mm3 == 15
 
 
-def test_the_multiplier_does_not_outlive_its_job(rig):
+def test_the_table_does_not_outlive_its_job(rig):
     coord = rig["coord"]
     assert coord.select_tool(0).ok
-    in_print(rig, matrix=[[0, 400], [300, 0]], filaments=[BLACK, DARK_RED], multipliers=[0.5])
+    in_print(rig, matrix=[[0, 400], [300, 0]], filaments=[BLACK, DARK_RED])
     coord.set_job(None, ExpectationSet())                 # the next job declares nothing
     assert coord.select_tool(1).ok
     assert rig["printer"].last_purge_mm3 == rule(BLACK, DARK_RED)    # rule x 1.0
     coord.clear_job()
-    assert coord.expectations.flush_multipliers == []
+    assert coord.expectations.flush_table is None
 
 
 def test_preflight_and_the_load_use_the_same_volume(rig, monkeypatch):

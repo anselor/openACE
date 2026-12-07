@@ -4,7 +4,7 @@ The colour part is a port of OrcaSlicer src/libslic3r/FlushVolCalc.cpp
 (FlushVolCalculator::calc_flush_vol / calc_flush_vol_rgb, formula path only) with RGB2HSV from
 src/slic3r/Utils/ColorSpaceConvert.cpp, at OrcaSlicer commit 45a1499. Orca's measured lookup tables,
 its x1.3 dataset factor and alpha are not ported. The material term is openACE's own. The fixture is
-docs/contracts/purge-rule-v1/vectors.json. Printer-neutral: the printer's own numbers
+docs/contracts/purge-rule-v2/vectors.json. Printer-neutral: the printer's own numbers
 (`min_flush_vol`, the minimum prime) are arguments.
 """
 import math
@@ -88,9 +88,20 @@ def _colours(filament):
     return None if any(c is None for c in rgbs) else rgbs
 
 
+def material_base(material):
+    """PURGE-04: the material's base type, for purge comparisons only: upper case, split on whitespace
+    and '+', the first word ("PLA Matte", "PLA+", "PLA Silk" -> "PLA"; "PLA-CF" stays "PLA-CF").
+    None when empty or "Unknown". Recorded and displayed materials are never changed."""
+    if not isinstance(material, str):
+        return None
+    words = material.upper().replace("+", " ").split()
+    if not words or words[0] == "UNKNOWN":
+        return None
+    return words[0]
+
+
 def _material(filament):
-    m = None if filament is None else filament.get("material")
-    return m.strip().lower() if isinstance(m, str) and m.strip() else None
+    return None if filament is None else material_base(filament.get("material"))
 
 
 def purge_rule(old, new, min_flush_vol=0, minimum_prime=15):

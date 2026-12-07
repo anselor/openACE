@@ -569,11 +569,12 @@ class Lifecycle:
     def _purge_matrix_from_file(self):
         """Operator (2026-09-20): a print that declares no PURGE_VOLUMES still carries Orca's
         `flush_volumes_matrix` in its gcode header. Read it (from the file's tail, where the settings
-        block lives), with its flush multipliers and the print's filaments (PURGE-02: the coordinator
-        finds the head's last filament among them and scales by the purging extruder's multiplier)."""
+        block lives), with the print's filaments (PURGE-02: the coordinator finds the head's last
+        filament among them). PURGE-03: one block per extruder, values as written; a matrix that
+        cannot be used posts one console line and the print goes on with openACE's colour rule."""
         holder = getattr(self.host, "expectations", None)
         exps = getattr(holder, "exps", holder)          # SlicerExpectations wraps the ExpectationSet
-        if exps is None or not hasattr(exps, "set_purge_volumes"):
+        if exps is None or not hasattr(exps, "set_flush_table"):
             logging.info("openace: purge matrix: no expectation set to fill")
             return
         if getattr(exps, "_purge", None) is not None:
@@ -605,19 +606,36 @@ class Lifecycle:
         except OSError as exc:
             logging.warning("openace: could not read %s for its flush matrix: %s", path, exc)
             return
-        matrix, multipliers = parse_orca_flush_header(text)
+        try:
+            table, why = parse_orca_flush_header(text)
+        except Exception as exc:                        # never halt a print over its header
+            logging.exception("openace: purge matrix: header parse failed")
+            table, why = None, "unexpected header (%s)" % exc
         filaments = parse_orca_filaments(text)
-        # PURGE-02: the multipliers and the print's filaments belong to this job's expectations, so a
-        # later job never inherits them; the table is read by the head's filament (coordinator).
-        exps.set_purge_volumes(matrix, multipliers or [])
+        # PURGE-02: the table and the print's filaments belong to this job's expectations, so a later
+        # job never inherits them; the table is read by the head's filament (coordinator).
+        exps.set_flush_table(table)
         if filaments is not None:
             exps.set_print_filaments(filaments)
-        if matrix is None:
-            logging.info("openace: purge matrix: %s has no readable flush_volumes_matrix; loads use the "
-                         "colour/material rule", os.path.basename(path))
+        if table is None:
+            name = os.path.basename(path)
+            if why is None:
+                logging.info("openace: purge matrix: %s has no flush_volumes_matrix; loads use the "
+                             "colour/material rule", name)
+                return
+            note = ("openACE: this print's purge table could not be read (%s); tool changes use "
+                    "openACE's colour rule." % why)
+            logging.warning("openace: purge matrix: %s: %s", name, why)
+            gcode = getattr(self.host, "gcode", None)
+            if gcode is not None:
+                try:
+                    gcode.respond_info(note)
+                except Exception:
+                    logging.exception("openace: purge matrix: console note failed")
             return
-        logging.info("openace: purge matrix (%dx%d) read from %s; multipliers %s; filaments %s",
-                     len(matrix), len(matrix), os.path.basename(path), multipliers, filaments)
+        logging.info("openace: purge matrix: %d block(s) of %dx%d read from %s; extruders %s; tools %s; "
+                     "filaments %s", len(table.blocks), table.filaments, table.filaments,
+                     os.path.basename(path), list(table.extruder_of), list(table.tool_of), filaments)
 
     def _install_lifecycle_hooks(self):
         """Wrap every start command, M23, M24 and CANCEL_PRINT, then arm the continuous

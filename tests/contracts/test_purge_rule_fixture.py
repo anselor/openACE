@@ -1,4 +1,4 @@
-"""PURGE-02 §D: the colour/material rule against its fixture, and the fixture against its generator."""
+"""PURGE-02 §D / PURGE-04: the colour/material rule against its fixture (purge-rule-v2), and the fixture against its generator."""
 import json
 import os
 import subprocess
@@ -9,7 +9,7 @@ import pytest
 from openace.domain import purge_rule as pr
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-HERE = os.path.join(ROOT, "docs", "contracts", "purge-rule-v1")
+HERE = os.path.join(ROOT, "docs", "contracts", "purge-rule-v2")
 FIXTURE = os.path.join(HERE, "vectors.json")
 VECTORS = json.load(open(FIXTURE))["vectors"]
 
