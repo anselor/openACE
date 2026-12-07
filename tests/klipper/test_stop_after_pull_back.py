@@ -98,3 +98,58 @@ def test_the_finished_operation_no_longer_says_stopping(pulling_back):
     host.stop_operation("change-1", "stop pressed", "stop")
     host.progress.finish("stopped", "stopped by the operator")
     assert "stopping" not in host.progress.content()["operation"]
+
+
+def test_a_pause_during_the_tip_is_held_then_stops_before_any_pull_back(rig):
+    """UX-07 (owner, 2026-12-07; hardware int-13: a Pause 5 s into "Shaping the tip" ran the tip, then a
+    40 s pull-back, and paused 87 s after the press). The tip finishes; nothing is pulled back."""
+    from openace.protocol.v2 import FEED_MODE_ROLLBACK
+    from tests.klipper.klipper_helpers import booted
+    from tests.klipper.test_tip_independence import swap
+    r = booted(rig, extra='[openace_path ace0:0]\npath_clear_mm: 75\n')
+    host = r.obj
+    adapter = host.coordinator.printer
+    webhooks = r.printer.lookup_object("webhooks")
+    seen = {}
+    real_segment = adapter.run_tip_segment
+    real_retract = adapter.retract
+    retracts = []
+
+    def segment(head, moves, op_id):
+        if "answer" not in seen and host.progress.running():
+            op = host.progress.operation["id"]
+            seen["answer"] = webhooks.call("openace/abort", {"id": op, "reason": "pause", "intent": "pause"})
+            seen["stopping"] = host.progress.content()["operation"].get("stopping")
+            seen["step"] = host.progress.content()["operation"].get("step")
+        return real_segment(head, moves, op_id)
+
+    def retract(head, mm, op_id):
+        retracts.append((head, mm, op_id))
+        return real_retract(head, mm, op_id)
+    moves_at_second = {}
+    pauses = []
+    real_pause = host.coordinator._pause
+
+    def pause(*args, **kwargs):
+        out = real_pause(*args, **kwargs)
+        pauses.append(dict(host.coordinator.paused or {}))
+        return out
+    host.coordinator._pause = pause
+
+    def arm():
+        adapter.run_tip_segment = segment
+        adapter.retract = retract
+        moves_at_second["n"] = len(r.device.moves)
+    try:
+        swap(r, before_second=arm)
+    except Exception:
+        pass                                               # the selection ends stopped
+    assert seen["answer"] == {"aborting": True, "reason": "pause", "deferred": True}
+    assert seen["stopping"] is True and seen["step"] == "tip_shape"
+    row = host.progress.content()["operation"]
+    assert row["result"] == "stopped" and "stopping" not in row
+    assert pauses and pauses[-1]["stage"] == "stopped" and pauses[-1]["reason"] == host.PAUSED_IN_CHANGE_TEXT
+    assert retracts == []                                  # no extruder reverse
+    after = r.device.moves[moves_at_second["n"]:]
+    assert not [m for m in after if m[2] == FEED_MODE_ROLLBACK and m[0] == 0 and m[1] > 5], after
+    assert host.coordinator.loaded.get("h0").destination.slot == 0      # still in the head

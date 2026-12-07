@@ -40,6 +40,35 @@ class UnloadFailure(TypedFailure):
         return self.eligible(UNLOAD_RETRYABLE)
 
 
+# UX-07 (owner, 2026-12-07): how far the head's E may sit forward of where the tip shape left it and the
+# shaped tip still be trusted. Further forward, something pushed the filament back down (a prime line,
+# a console G1 E, the screen's Extrude) and the tip is shaped again.
+TIP_MEMORY_FORWARD_MM = 1.0
+
+
+class StoppedAtTip(UnloadFailure):
+    """UX-07: a held stop taken at the tip, not a failure. `shaped` True: the tip finished and nothing
+    was pulled back; False: it was taken before the first segment (the tip heat), nothing was shaped.
+    The selection reads it first, before any retry, settle or fault wording."""
+    def __new__(cls, reason, shaped):
+        self = UnloadFailure.__new__(cls, {UnloadClass.OPERATOR_ABORT}, reason, {"shaped": bool(shaped)})
+        return self
+
+    def __reduce__(self):
+        return (type(self), (str(self), self.detail.get("shaped", False)))
+
+    def amended(self, reason, *extra):
+        """A new reason: still the stop taken at the tip, unless classes are added, which makes it an
+        ordinary unload failure (the base class's `amended` would call this constructor wrongly)."""
+        if extra:
+            return UnloadFailure(self.classes | set(extra), reason, self.detail)
+        return StoppedAtTip(reason, self.shaped)
+
+    @property
+    def shaped(self):
+        return bool(self.detail.get("shaped"))
+
+
 C = UnloadClass
 
 # I5: one re-read of an unreadable slot flag after this settle (spec: bounded, <= 1 s).
@@ -419,23 +448,45 @@ class AutoUnloadMixin:
         Returns "" or an `UnloadFailure`; an untyped reason is an internal error (fail closed)."""
         old = recipe["source"]
         shaped = self.__dict__.setdefault("_tip_shaped", {})
-        remembered = shaped.get(old.head)
-        if not retry and not clearance_only and remembered is not None and remembered[0] == old:
-            # An earlier attempt on this head shaped this filament's tip and was then interrupted (a
-            # dropped link, a pause). Shaping again starts by pushing the shaped tip back into the hot
-            # end (owner on hardware, 2026-11-28: "it seems to have pushed the filament forward into
-            # the head"). Pick up where it stopped: only the pull runs.
-            recipe["reverse_target"] = remembered[1]
-            retry = True
+        if not retry and not clearance_only:
+            target = self._shaped_tip_target(old)
+            if target is not None:
+                # An earlier attempt on this head shaped this filament's tip and was then interrupted (a
+                # dropped link, a pause). Shaping again starts by pushing the shaped tip back into the
+                # hot end (owner on hardware, 2026-11-28: "it seems to have pushed the filament forward
+                # into the head"). Pick up where it stopped: only the pull runs.
+                recipe["reverse_target"] = target
+                retry = True
         why = self._automatic_unload_steps(recipe, op, retry, clearance_only)
         if not why:
             shaped.pop(old.head, None)
         if why and not isinstance(why, UnloadFailure):
             why = (UnloadFailure(why.classes, why, why.detail) if isinstance(why, TypedFailure)
                    else UnloadFailure({C.INTERNAL_ERROR}, why))
-        if why:
+        if why and not isinstance(why, StoppedAtTip):
+            # A stop taken at the tip is not a failure (UX-07 R4): no classes, no reason.
             self.unload_status["failure_classes"] = sorted(why.classes)
         return why
+
+    def _shaped_tip_target(self, old):
+        """The frozen reverse target of a tip already shaped on `old` and still there, else None (UX-07
+        R3). Trusted only when this filament's record carries the extruder position the shape left and
+        the head's E now is no further forward than TIP_MEMORY_FORWARD_MM: a forward push since (a prime
+        line, a console G1 E, the screen's Extrude) undid the shape. Unreadable: shaped again (a few mm
+        of filament, never a skipped tip). A memory found stale is dropped."""
+        shaped = self.__dict__.setdefault("_tip_shaped", {})
+        remembered = shaped.get(old.head)
+        if remembered is None or remembered[0] != old:
+            return None
+        e_after = remembered[2] if len(remembered) > 2 else None
+        now = self._extruder_position(old.head)
+        if e_after is None or now is None or now > e_after + TIP_MEMORY_FORWARD_MM:
+            shaped.pop(old.head, None)
+            logging.info("openace: the shaped tip on %s is not trusted (extruder at %s, %s after the shape); "
+                         "it is shaped again", old.head, "unknown" if now is None else "%.1f" % now,
+                         "unknown" if e_after is None else "%.1f" % e_after)
+            return None
+        return remembered[1]
 
     def _automatic_unload_steps(self, recipe, op, retry, clearance_only):
         self._unload_in_progress = None
@@ -540,6 +591,10 @@ class AutoUnloadMixin:
                 finally:
                     self._unload_in_progress = None
                     self.unload_status["phase"] = "clearing"
+                if isinstance(why, StoppedAtTip):
+                    # UX-07 R1: a held stop taken during the tip heat; nothing was shaped.
+                    self.unload_status.update(state="stopped_before_tip", phase="tip_shape")
+                    return why
                 if why:
                     return why
                 target = recipe["reverse_target"]
@@ -551,8 +606,24 @@ class AutoUnloadMixin:
                 # Floor conservatively: never command more than the frozen maximum recipe.
                 bound = int(remainder)
                 # Remembered until this filament is out of the head, so a later attempt does not
-                # shape it a second time. In memory only: after a restart the tip is shaped again.
-                self.__dict__.setdefault("_tip_shaped", {})[old.head] = (old, target)
+                # shape it a second time. In memory only: after a restart the tip is shaped again. The
+                # extruder position the shape left is kept with it (UX-07 R3): a later forward push
+                # invalidates it.
+                self.__dict__.setdefault("_tip_shaped", {})[old.head] = (
+                    old, target, self._extruder_position(old.head))
+                if getattr(self, "_tip_window", None) == op:
+                    # UX-07: the checkpoint between the tip window and the pull-back window. One step,
+                    # no yield: a stop requested before it is taken here, one after it is a pull-back stop.
+                    holding = self._tip_hold(op)
+                    self._tip_window = None
+                    if holding:
+                        if edge_stop["error"]:
+                            # R2: the tip cleared the inlet and its edge stop was not accepted. That is a
+                            # fault (an unresolved stop), reported as such before the stop is taken.
+                            return UnloadFailure({C.STOP_UNCONFIRMED}, edge_stop["error"])
+                        held = self._take_tip_stop(op)
+                        self.unload_status["state"] = "tip_shaped"
+                        return StoppedAtTip(held, True)
             self.unload_status.update(state="reverse", reverse_limit_mm=bound, target=target)
             self._progress("step", ("pull_back", "%s:%d" % (old.unit, old.slot)))
             if edge.result == "event" and self._presence(old.head, caps) is not False:

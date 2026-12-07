@@ -20,7 +20,7 @@ from ..model.tip_profiles import TipProfileBook, material_known, unload_temperat
 # A cold idle head with no material and no print target: the recipe's default unload temperature.
 COLD_FALLBACK_TARGET_C = 250.0
 from .typed_failure import OutcomeClass as C
-from .unload import UnloadFailure
+from .unload import StoppedAtTip, UnloadFailure
 
 
 def default_tip_book() -> TipProfileBook:
@@ -138,6 +138,10 @@ class TipShapingMixin:
                 if self._aborting(op) or self._closed(op):
                     failure = self._tip_stop(op)
                     break
+                if n == 0 and self._tip_hold(op):
+                    # UX-07 R1: a stop held before the first segment: nothing to finish, nothing shaped.
+                    failure = StoppedAtTip(self._take_tip_stop(op), False)
+                    break
                 if segment.arm and not armed:
                     why = self.rollback_assist_on()
                     if why:
@@ -202,11 +206,15 @@ class TipShapingMixin:
             return UnloadFailure({C.TARGET_ACTION_FAILED}, "the printer target cannot heat for tip shaping")
         self.unload_status["tip_heat"] = {"target_c": temp, "timeout_s": timeout}
         result = self._action("tip_heat", old.head, op,
-                              lambda s: heat(old.head, temp, s, abort_check=lambda: self._aborting(op),
+                              lambda s: heat(old.head, temp, s,
+                                             abort_check=lambda: self._aborting(op) or self._tip_hold(op),
                                              timeout_s=timeout),
                               sub=op + ":tip:heat", timeout_s=timeout + self.config.action_timeout_s)
         if result.ok:
             return ""
+        if not self._aborting(op) and not self._closed(op) and self._tip_hold(op):
+            # UX-07 R1: the heat (or cool) ended for a held stop: the change stops before the tip.
+            return StoppedAtTip(self._take_tip_stop(op), False)
         if self._aborting(op) or self._closed(op) or (result.data or {}).get("stopped"):
             return self._tip_stop(op)
         return UnloadFailure({C.TARGET_ACTION_FAILED}, "tip shaping heat failed: %s" % result.reason,

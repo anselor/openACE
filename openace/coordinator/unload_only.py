@@ -27,7 +27,7 @@ class UnloadOnlyMixin:
         from .select import Outcome
         op = self._op("unload")
         self.operation_manager.request_abort("", ())
-        self._stop_window = self._deferred_stop = None   # a stop here is never held (owner: unchanged)
+        self._stop_window = self._deferred_stop = self._tip_window = None   # a stop here is never held (owner: unchanged)
         # An earlier failed change is a record, not a gate (see `select_destination`).
         self._supersede_pause("unloading %s" % head)
         stop_refusal = self._settle_stops(*self.units)

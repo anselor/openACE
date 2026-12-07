@@ -572,6 +572,7 @@ def test_raw_samples_are_logged_capped_at_64(rig, caplog):
 def test_resume_after_held_runs_only_the_measured_reverse_and_completes(rig):
     """Review 8: the next press picks up where it stopped: no second tip shaping."""
     c, u, p, opened = measured(rig, travel_per_try=(0,))
+    p.extruder_position = lambda head: 0.0                     # UX-07 R3: the shaped tip's E is checked
     out = c.unload_head('h0')
     assert not out.ok and c.paused['stage'] == 'held'
     segments = []

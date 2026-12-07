@@ -23,7 +23,7 @@ from ..model.maps import DefaultToolMap, JobMap, resolve
 from ..model.topology import Destination, Topology
 from .edge_feed import (CaptureFeedPlan, CaptureFeedPorts, EdgeFeedPlan, EdgeFeedPorts,
                         edge_feed, capture_feed)
-from .unload import AutoUnloadMixin, UnloadFailure
+from .unload import AutoUnloadMixin, StoppedAtTip, UnloadFailure
 from .typed_failure import OutcomeClass as FC, TypedFailure, classes_of, shortfall, no_arrival_text
 from .unload_only import UnloadOnlyMixin
 from .tip_shaping import TipShapingMixin, default_tip_book
@@ -319,6 +319,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         self._head_tool = {}
         if not same:
             self.paused = None
+            self._tip_shaped = {}       # UX-07 R3: a shaped tip is remembered within one job only
 
     def clear_job(self) -> None:
         self.job = None
@@ -326,6 +327,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         self.preheated = {}
         self._head_tool = {}
         self.paused = None          # a pause belongs to the job that ended
+        self._tip_shaped = {}       # UX-07 R3: and so does a remembered shaped tip
 
     @property
     def active_head(self) -> Optional[str]:
@@ -1067,7 +1069,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
     def _select_destination_once(self, selection: "Selection") -> Outcome:
         op = self._op("select")
         self.operation_manager.request_abort("", ())
-        self._stop_window = self._deferred_stop = None   # a held stop never outlives its operation
+        self._stop_window = self._deferred_stop = self._tip_window = None   # a held stop never outlives its operation
         tool, d = selection.tool, selection.destination
         self.expectations = selection.expectations
         paused = getattr(self, "paused", None)
@@ -1937,7 +1939,22 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
             # The pull-back begins: a stop that asks to let it finish (`request_stop`) is held from
             # here until this one unload attempt ends, one way or the other.
             self._stop_window = op
-            why = why or self._unload_and_withdraw(self._selection_unload_recipe, op)
+            recipe = self._selection_unload_recipe
+            if not why and recipe is not None and self._shaped_tip_target(old) is None:
+                # UX-07 (owner, 2026-12-07): this unload shapes a tip first. A stop held during the tip
+                # lets the tip finish, then stops before the pull-back (the checkpoint after
+                # `run_tip_shape`). The step says so from here, so the stop is worded "after the tip".
+                self._tip_window = op
+                self._progress("step", ("tip_shape", None))
+            why = why or self._unload_and_withdraw(recipe, op)
+            self._tip_window = None
+            if isinstance(why, StoppedAtTip):
+                # The stop taken at the tip (or before it, during the tip heat). Not a failure: no
+                # retry, no settle, no fault wording. The outgoing filament stays in the head on its
+                # in-transit record; Resume pulls it back (without shaping it again) and finishes.
+                self._take_deferred_stop(op)
+                self._pause(tool, d, "stopped", str(why), stopped=True)
+                return self._fail("stopped", str(why), op, d.head)
             retry_reasons = []
             while why and self._unload_retryable(why, old.unit) and len(retry_reasons) < self.config.unload_retries \
                     and not self._aborting(op) and not self._closed(op) \
@@ -3267,6 +3284,22 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         self.request_abort(reason)
         return False
 
+    def _tip_hold(self, op_id: str) -> bool:
+        """UX-07: a stop is held for `op_id` while its tip window is open (the tip finishes, then the
+        change stops before the pull-back)."""
+        held = getattr(self, "_deferred_stop", None)
+        return (getattr(self, "_tip_window", None) == op_id and held is not None and held[0] == op_id
+                and self.stop_deferred())
+
+    def _take_tip_stop(self, op_id: str) -> str:
+        """Take the stop held for `op_id`'s tip window; its reason. The tip window closes with it."""
+        held = getattr(self, "_deferred_stop", None)
+        self._tip_window = None
+        if held is None or held[0] != op_id:
+            return "stopped by the operator"
+        self._deferred_stop = None
+        return held[1]
+
     def stop_deferred(self) -> bool:
         """Whether a stop is being held until the running change's pull-back finishes. Not once any
         abort has been raised over it: that one is immediate, and the pull-back is no longer waited for."""
@@ -3278,6 +3311,8 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         """End the unload's stop window for `op_id`; the held stop's reason if there was one."""
         if getattr(self, "_stop_window", None) == op_id:
             self._stop_window = None
+        if getattr(self, "_tip_window", None) == op_id:
+            self._tip_window = None
         held = getattr(self, "_deferred_stop", None)
         if held is None or held[0] != op_id:
             return None

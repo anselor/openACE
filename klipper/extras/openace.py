@@ -7206,7 +7206,7 @@ class OpenACE:
             gcmd.respond_info("openace: %s" % self._relabel(line))
 
     def stop_deferred(self):
-        """Whether a requested stop is waiting for the running change's pull-back to finish."""
+        """Whether a requested stop is waiting for the running change's tip (UX-07) or pull-back to finish."""
         try:
             return bool(self.coordinator.stop_deferred())
         except AttributeError:

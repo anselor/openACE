@@ -200,10 +200,12 @@ def test_an_unload_interrupted_after_tip_shaping_remembers_that_the_tip_is_shape
     c.config.path_clear_mm['ace0:0'] = 125
     shapes = _count_tip_shaping(rig)
     c._clearance_retract = lambda recipe, op: U.UnloadFailure({U.C.INSPECT}, 'link dropped during the pull')
+    rig['printer'].extruder_position = lambda head: -12.5
     out = c.unload_head('h0')
     assert not out.ok and shapes == ['h0']
-    old, target = c._tip_shaped['h0']
+    old, target, e_after = c._tip_shaped['h0']
     assert (old.unit, old.slot) == ('ace0', 0) and target > 0
+    assert e_after == -12.5                                   # UX-07 R3: where the shape left the extruder
 
 
 def test_a_retried_unload_after_an_interruption_does_not_shape_the_tip_again(rig):
@@ -213,7 +215,8 @@ def test_a_retried_unload_after_an_interruption_does_not_shape_the_tip_again(rig
     c = loaded(rig)
     c.config.path_clear_mm['ace0:0'] = 125
     old = rig['loaded'].get('h0').destination
-    c._tip_shaped = {'h0': (old, 210.0)}                      # what the interrupted attempt left
+    c._tip_shaped = {'h0': (old, 210.0, 0.0)}                 # what the interrupted attempt left
+    rig['printer'].extruder_position = lambda head: 0.0       # nothing pushed it forward since
     shapes = _count_tip_shaping(rig)
     out = c.unload_head('h0')
     assert shapes == [], 'the tip was shaped a second time'
@@ -226,6 +229,7 @@ def test_a_shaped_tip_remembered_for_another_filament_is_ignored(rig):
     from openace.model.topology import Destination
     c = loaded(rig)
     c.config.path_clear_mm['ace0:0'] = 125
-    c._tip_shaped = {'h0': (Destination('h0', 'ace0', 1), 210.0)}
+    c._tip_shaped = {'h0': (Destination('h0', 'ace0', 1), 210.0, 0.0)}
+    rig['printer'].extruder_position = lambda head: 0.0
     shapes = _count_tip_shaping(rig)
     assert c.unload_head('h0').ok and shapes == ['h0']         # a different filament: shaped as usual

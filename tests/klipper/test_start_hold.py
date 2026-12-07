@@ -910,3 +910,74 @@ def test_an_error_that_abandons_the_hold_clears_its_pause_as_one_unit(rig, tmp_p
     assert held(r) is None
     assert not ns.pr.is_paused and not ns.pr.pause_command_sent and not ns.vsd.must_pause_work
     assert ns.ps.state != "paused" and r.obj.native_suspension.ticket is None
+
+
+def test_a_pause_during_the_tip_of_a_start_up_change_holds_and_resume_finishes_without_reshaping(rig, tmp_path):
+    """UX-07 R5c: START_PRINT's T0 changes h0 from A2 to A1. A Pause during the tip lets the tip finish,
+    nothing is pulled back, and the change ends in the RB-14 hold with the pause wording. The hold's
+    Resume pulls A2 back without shaping its tip again and START_PRINT continues once."""
+    from openace.model.loaded import Evidence, FilamentIdentity, HeadLoad
+    from openace.model.topology import Destination
+    from openace.protocol.v2 import FEED_MODE_ROLLBACK
+    r = rig(extra='[openace_path ace0:0]\npath_clear_mm: 75\n[openace_path ace0:1]\npath_clear_mm: 75\n')
+    r.setup_map()
+    r.device.insert(1, material="PLA")
+    assert r.wait(lambda: r.obj.units["ace0"].driver.snapshot().slots[1].present is True)
+    r.run("OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=1 MATERIAL=PLA TEMP=210")
+    ns = hold_printer(r, tmp_path)
+    sensor = r.printer.lookup_object("filament_switch_sensor filament0")
+    r.obj.store.loaded.set("h0", HeadLoad.loaded(Destination("h0", "ace0", 1),
+                                                 FilamentIdentity("PLA", "", 210, 60), Evidence.TOOLHEAD_SENSOR))
+    sensor.set(True)
+    original = r.device._start_move
+
+    def motion(fields):
+        out = original(fields)
+        if r.device.slots[1].state == "rollback":
+            sensor.set(False)
+        return out
+    r.device._start_move = motion
+    class MotionReport:                                    # the head's E where the tip left it (R3)
+        def get_status(self, eventtime):
+            return {"live_position": [0.0, 0.0, 0.0, -40.0]}
+    r.printer.add_object("motion_report", MotionReport())
+    adapter = r.obj.coordinator.printer
+    real_segment, real_retract = adapter.run_tip_segment, adapter.retract
+    seen = {"segments": 0, "retracts_before_hold": None}
+    retracts = []
+
+    def segment(head, moves, op_id):
+        seen["segments"] += 1
+        op = r.obj.progress.operation
+        if "answer" not in seen and op and op["result"] is None:
+            seen["answer"] = ns.webhooks.call("openace/abort", {"id": op["id"], "intent": "pause"})
+        return real_segment(head, moves, op_id)
+
+    def retract(head, mm, op_id):
+        retracts.append(op_id)
+        return real_retract(head, mm, op_id)
+    adapter.run_tip_segment, adapter.retract = segment, retract
+    moves_before = len(r.device.moves)
+
+    def holding(e):
+        h = held(r)
+        if h is None or h.state != "holding":
+            return e + 0.1
+        seen["ps"] = ns.ps.state
+        seen["retracts_before_hold"] = list(retracts)
+        seen["rollbacks_before_hold"] = [m for m in r.device.moves[moves_before:]
+                                         if m[0] == 1 and m[2] == FEED_MODE_ROLLBACK and m[1] > 5]
+        seen["segments_before_hold"] = seen["segments"]
+        seen["in_head"] = r.obj.coordinator.loaded.get("h0").destination
+        ns.webhooks.call("openace/hold", {"id": h.op_id, "action": "resume"})
+        return r.printer.get_reactor().NEVER
+    at(r, 0.1, holding)
+    start_from_file(r)
+    assert seen["answer"]["aborting"] is True and seen["answer"]["deferred"] is True
+    assert seen["ps"] == "paused"
+    assert any("paused during a filament change at start-up" in m for m in ns.gcode.responses)
+    assert seen["retracts_before_hold"] == [] and seen["rollbacks_before_hold"] == []
+    assert seen["in_head"] == Destination("h0", "ace0", 1)
+    assert seen["segments"] == seen["segments_before_hold"] == 2       # Resume did not shape it again
+    assert held(r) is None and "start_macro_done" in ns.events and g28_count(ns) == 1
+    assert r.obj.store.loaded.get("h0").destination == Destination("h0", "ace0", 0)
