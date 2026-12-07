@@ -189,7 +189,7 @@ def test_an_inlet_edge_during_the_pulls_is_not_stopped_twice_by_the_off_hook(rig
         p.set_sensor('h0', False)                               # the edge arrives mid-pull
         p.set_sensor('h0', False)                               # repeated clear is not another stop
         owner = next(iter(c.buffer_owners.values()), None)
-        seen['edge_stop'] = bool(owner and owner.get('edge_stop'))
+        seen['edge_stop'] = bool(owner and owner.edge_stop_issued)
         seen['stops_before'] = len([x for x in u.calls if x[0] in ('stop', 'assist_off')])
     on_segments(p, during)
     after_tip(p, lambda: seen.__setitem__('extra_stops', len(
@@ -235,7 +235,7 @@ def test_a_slow_inlet_edge_stop_is_waited_for_not_stopped_over(rig):
     later = [x for x in u.calls[edge_at + 1:]
              if x[0] in ('stop', 'assist_off') and x[1] == 0 and 'buffer-off' in x[-1]]
     assert later == []                                          # nothing was sent over the edge stop
-    assert all(o['slot'] != 0 for o in c.buffer_owners.values())  # the old slot's assist is released
+    assert all(o.slot != 0 for o in c.buffer_owners.values())  # the old slot's assist is released
 
 
 def test_removing_an_owner_cancels_its_edge_stop_ticket(rig):
@@ -256,8 +256,8 @@ def test_published_buffer_status_is_plain_data_whatever_an_owner_carries(rig):
     """Status goes through Klipper's JSON encoder; anything else there is a SHUTDOWN."""
     import json
     c, u, p = configured(rig)
-    c.buffer_owners['h0'] = {'id': 'x', 'unit': 'ace0', 'slot': 0, 'head': 'h0', 'state': 'enabled',
-                             'destination': object(), 'waiter': object(), 'nested': {'ok': 1, 'bad': object()}}
+    from openace.coordinator.assist_state import AssistOwner
+    c.buffer_owners['h0'] = AssistOwner('x', 'h0', 'ace0', 0, 0, 'enabled', '', object())
     out = c.buffer_status()
     json.dumps(out)
     assert out['h0']['state'] == 'enabled' and 'waiter' not in out['h0'] and 'nested' not in out['h0']

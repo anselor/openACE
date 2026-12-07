@@ -553,7 +553,7 @@ class ZrUltraPrinter(KlipperPrinterBase):
         index = self.heads.get(head).physical_index
         name = "resume_temperature%d" % index
         if name not in variables:
-            return  # native/older handlers without this WM contract remain untouched
+            return  # a RESUME without this WM+ contract (native, or another macro) is left untouched
         saved = _number(variables[name], None)
         if saved is not None and saved > 0:
             return

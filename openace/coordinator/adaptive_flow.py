@@ -69,8 +69,7 @@ class AdaptiveFlowMixin:
         return ids[0] if len(ids) == 1 else tuple(ids)
 
     def _adaptive_fingerprint(self, d):
-        # 2026-09-24 deliberately changed this to a per-head layout, invalidating the older global
-        # fingerprints once. Keep this layout stable from here on: persisted clearances hash the tuple.
+        # Per-head layout. Keep it stable: persisted clearances hash the tuple.
         value = tuple(v for _k, v in self._adaptive_fingerprint_parts(d))
         return hashlib.sha256(repr(value).encode("utf-8")).hexdigest()
 

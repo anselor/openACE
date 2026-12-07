@@ -18,7 +18,7 @@ def assisted(rig):
 def test_confirmed_assist_off_releases_owner_preserves_loaded_and_allows_edit(assisted):
     c = assisted['coord']
     before = assisted['loaded'].get('h0')
-    owner = c.buffer_owners['h0']['id']
+    owner = c.buffer_owners['h0'].owner_id
     assert 'ace0' in c.busy_resources()['units']
     assert c.assist_off('h0') == ''
     assert assisted['loaded'].get('h0') == before
@@ -39,13 +39,13 @@ def test_same_loaded_selection_restarts_assist_without_filament_feed(assisted):
     after = assisted['unit'].calls[len(before):]
     assert len([x for x in after if x[0] == 'assist_on']) == 1
     assert not any(x[0] in ('feed', 'retract') for x in after)
-    assert c.buffer_owners['h0']['state'] == 'enabled'
+    assert c.buffer_owners['h0'].state == 'enabled'
 
 
 @pytest.mark.parametrize('kind', ['reject', 'silent', 'raise', 'disconnected'])
 def test_unconfirmed_assist_off_retains_owner_obligations_and_reservation(assisted, kind):
     c = assisted['coord']
-    owner = c.buffer_owners['h0']['id']
+    owner = c.buffer_owners['h0'].owner_id
     if kind == 'disconnected':
         assisted['unit'].disconnect()
     else:
@@ -55,7 +55,7 @@ def test_unconfirmed_assist_off_retains_owner_obligations_and_reservation(assist
             return OpResult(kind == 'silent', op, 'refused')
         assisted['unit'].assist = stop
     assert 'try again' in c.assist_off('h0')
-    assert c.buffer_owners['h0']['state'] == 'uncertain'
+    assert c.buffer_owners['h0'].state == 'uncertain'
     assert c.stop_pending['ace0']
     obligation = next(x for x in c.operation_manager.recovery_obligations()
                       if x.op_id == owner)
@@ -87,7 +87,7 @@ def test_no_interruption_of_another_operation(assisted, busy):
     before = list(assisted['unit'].calls)
     assert 'in progress' in c.assist_off('h0')
     assert assisted['unit'].calls == before
-    assert c.buffer_owners['h0']['state'] == 'enabled'
+    assert c.buffer_owners['h0'].state == 'enabled'
 
 
 def test_stop_does_not_need_heater_mount_or_printer_motion(assisted):

@@ -90,22 +90,7 @@
         "requested": "<bool>",
         "scopes": []
       },
-      "adaptive_swap": {
-        "attempts": [
-          {
-            "contact": "<bool>",
-            "kind": "<str>",
-            "source": "<str>",
-            "travel_mm": "<float>"
-          }
-        ],
-        "learned": null,
-        "reason": "<str>",
-        "source": "<str>",
-        "state": "<str>"
-      },
       "identity_persistence": "<str>",
-      "load_verify": null,
       "paused": null,
       "sensors": {
         "action": "<str>",

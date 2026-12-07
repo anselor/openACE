@@ -23,8 +23,6 @@ class Waiter:
         self.correlation_id = correlation_id
         self.operation_id = operation_id or correlation_id
         self.purpose = purpose
-        # Compatibility until every workflow distinguishes its operation from its submission id.
-        self.op_id = correlation_id
         self.result = None  # type: Optional[str]
         self.event = None   # type: Optional[Event]
         self._scheduler = scheduler

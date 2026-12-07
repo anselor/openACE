@@ -48,7 +48,7 @@ def test_waiter_keeps_correlation_operation_and_purpose_separate():
                                 WaitPurpose.STOP)
     assert waiter.correlation_id == "select-1:stop"
     assert waiter.operation_id == "select-1"
-    assert waiter.op_id == "select-1:stop"
+    assert not hasattr(waiter, "op_id")        # RB-29: no pre-release alias of correlation_id
     assert waiter.purpose == WaitPurpose.STOP
 
 

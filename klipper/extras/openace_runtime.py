@@ -665,7 +665,7 @@ class UnitRuntime:
                 "connected": connected,
                 "assist_mode": self.driver_config.assist_mode,
                 "assist_regulation": ("device buffer; no finite length/time bound; USB-loss stop unverified"
-                                      if self.driver_config.assist_mode == "buffer" else "disabled or legacy"),
+                                      if self.driver_config.assist_mode == "buffer" else "disabled"),
                 # D7: the words behind the presence bools, so a "no spool present" refusal can be
                 # checked against what the device actually reported.
                 "rollback_assist_supported": bool(self.driver is not None and self.driver.capabilities().assist.rollback),

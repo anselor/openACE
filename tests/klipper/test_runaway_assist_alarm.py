@@ -29,7 +29,7 @@ def assisted(rig):
     r.setup_map()
     r.obj.coordinator.config.print_active = lambda: True   # loaded assist exists only while a print is active
     r.run('OPENACE_SELECT TOOL=0')
-    assert r.obj.coordinator.buffer_owners['h0']['state'] == 'enabled'
+    assert r.obj.coordinator.buffer_owners['h0'].state == 'enabled'
     # These tests are about what is said; the wait has its own test. Set after the selection: the
     # alert timer (REL-04 F3) runs while a selection pumps the reactor, and the selection's own
     # momentarily unconfirmed stops are exactly what the wait exists to keep off the console.
@@ -52,7 +52,7 @@ def unconfirmed_assist_off(r):
     with pytest.raises(FakeCommandError, match='try again'):
         r.run('OPENACE_ASSIST_OFF HEAD=h0')
     del c._confirmed_stop
-    assert c.buffer_owners['h0']['state'] == 'uncertain'
+    assert c.buffer_owners['h0'].state == 'uncertain'
 
 
 def test_an_unconfirmed_assist_stop_outside_a_print_is_one_critical_alert_logged_once(rig):

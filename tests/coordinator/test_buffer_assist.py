@@ -1,5 +1,6 @@
 from openace.interfaces.types import ASSIST_BUFFER, AssistCaps
 """Persistent assist is device-regulated, never a fabricated length/disconnect bound."""
+import copy
 from types import SimpleNamespace
 from dataclasses import replace
 import pytest
@@ -23,14 +24,14 @@ def test_ack_precedes_finish_and_owner_survives_time_and_selection(buffer):
     r = buffer
     original = r['printer'].finish_load
     def finish(*args, **kwargs):
-        assert r['coord'].buffer_owners['h0']['state'] == 'enabled'
+        assert r['coord'].buffer_owners['h0'].state == 'enabled'
         return original(*args, **kwargs)
     r['printer'].finish_load = finish
     load(r)
-    owner = dict(r['coord'].buffer_owners['h0'])
+    owner = copy.copy(r['coord'].buffer_owners['h0'])
     r['clock'].advance(1000)
-    assert dict(r['coord'].buffer_owners['h0']) == owner
-    assert r['coord'].operation_manager.reservations.holder('unit:ace0') == owner['id']
+    assert r['coord'].buffer_owners['h0'] == owner
+    assert r['coord'].operation_manager.reservations.holder('unit:ace0') == owner.owner_id
     assert r['coord'].operation_manager.reservations.holder('printer:motion') is None
     starts = [x for x in r['unit'].calls if x[0] == 'assist_on']
     load(r)
@@ -77,7 +78,7 @@ def test_failed_stop_keeps_owner_and_refuses_motion_and_edits(buffer):
     r['unit'].assist = lambda slot, on, op, **_kw: OpResult(False, op, 'stop rejected')
     r['printer'].select_head = lambda *a: pytest.fail('selected before stopped')
     assert not r['coord'].select_tool(2).ok
-    assert r['coord'].buffer_owners['h0']['state'] == 'uncertain'
+    assert r['coord'].buffer_owners['h0'].state == 'uncertain'
     assert r['coord'].stop_pending['ace0']
     assert 'ace0' in r['coord'].busy_resources()['units']
 
@@ -94,7 +95,7 @@ def test_disconnect_keeps_a_historical_load_until_recovery_without_auto_restart(
     load_after = r['loaded'].get('h0')
     assert load_after.state == 'loaded' and load_after.evidence.value == 'persisted'
     assert load_after.destination.slot == 0
-    assert r['coord'].buffer_owners['h0']['state'] == 'uncertain'
+    assert r['coord'].buffer_owners['h0'].state == 'uncertain'
     starts = len([x for x in r['unit'].calls if x[0] == 'assist_on'])
     r['unit'].reconnect()
     r['coord'].recover()
@@ -141,9 +142,9 @@ def test_stale_start_fault_does_not_demote_a_new_owner(buffer):
     r = buffer; c = r['coord']
     load(r)
     owner = c.buffer_owners['h0']
-    c._on_buffer_event(Event(EventKind.MOTION_FAULT, 'ace0', owner['session'] - 1, 1000,
-                            owner['id'] + ':start', {'reason': 'old'}))
-    assert owner['state'] == 'enabled'
+    c._on_buffer_event(Event(EventKind.MOTION_FAULT, 'ace0', owner.session - 1, 1000,
+                            owner.owner_id + ':start', {'reason': 'old'}))
+    assert owner.state == 'enabled'
     assert r['loaded'].get('h0').state == 'loaded'
 
 
@@ -189,9 +190,9 @@ def test_shutdown_invalidates_unsent_assist_start_by_its_owner_parent(buffer):
     cancelled = []
     r['unit'].cancel_pending = cancelled.append
     c.stop_buffers('shutdown', uncertain=True)
-    assert cancelled == [owner['id']]
-    assert owner['state'] == 'uncertain' and c.stop_pending['ace0']
-    assert c.operation_manager.reservations.holder('unit:ace0') == owner['id']
+    assert cancelled == [owner.owner_id]
+    assert owner.state == 'uncertain' and c.stop_pending['ace0']
+    assert c.operation_manager.reservations.holder('unit:ace0') == owner.owner_id
 
 
 
@@ -232,9 +233,9 @@ def test_run_with_assist_validates_the_owner_and_settles_motion(buffer):
     from openace.model.topology import Destination
     r = buffer; c = r['coord']; load(r)
     d = Destination('h0', 'ace0', 0)
-    c.buffer_owners['h0']['state'] = 'uncertain'
+    c.buffer_owners['h0'].state = 'uncertain'
     assert 'try again' in c.run_with_assist(d, lambda: None)
-    c.buffer_owners['h0']['state'] = 'enabled'
+    c.buffer_owners['h0'].state = 'enabled'
     ran = []
     assert c.run_with_assist(d, lambda: ran.append(True)) == ''
     assert ran == [True] and c.loaded.get('h0').state == 'loaded'
@@ -280,10 +281,10 @@ def test_run_with_assist_rejects_a_rollback_or_stale_session_owner(buffer):
     from openace.model.topology import Destination
     r = buffer; c = r['coord']; load(r)
     d = Destination('h0', 'ace0', 0)
-    c.buffer_owners['h0']['direction'] = 'rollback'
+    c.buffer_owners['h0'].direction = 'rollback'
     assert 'still busy' in c.run_with_assist(d, lambda: None)
-    c.buffer_owners['h0']['direction'] = 'feed'
-    c.buffer_owners['h0']['session'] -= 1
+    c.buffer_owners['h0'].direction = 'feed'
+    c.buffer_owners['h0'].session -= 1
     assert 'try again' in c.run_with_assist(d, lambda: None)
 
 

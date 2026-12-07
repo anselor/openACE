@@ -121,7 +121,7 @@ def test_a_selection_feeds_to_the_sensor_and_records_both_kinds_of_evidence(runt
     assert load.evidence == Evidence.BOTH                  # sensor observation + a confirmed stop
     assert ("finish_load", "h0") in [(c[0], c[1]) for c in rig["printer"].calls]
     assert rig["driver"].snapshot().slots[0].motion == "assisting"  # loaded ACE2 keeps buffer assist
-    assert rig["coordinator"].buffer_owners["h0"]["state"] == "enabled"
+    assert rig["coordinator"].buffer_owners["h0"].state == "enabled"
 
 
 def test_new_firmware_keeps_finite_travel_and_loads_through_feed_probe(runtime_rig):

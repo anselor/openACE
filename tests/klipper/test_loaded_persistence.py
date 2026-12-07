@@ -82,9 +82,7 @@ def test_learned_paths_command_reports_fingerprint_inputs(rig):
 
 
 def test_openace_unload_command_empties_the_head_and_persists_it(rig):
-    from tests.klipper.test_full_extra import Rig
-    r = booted(rig, extra='[openace_path ace0:0]\npath_clear_mm: 75\n',
-               verified=Rig.VERIFIED + ', tip_shape:h0:pla, unload_reverse:h0:5, path_clear:ace0:0')
+    r = booted(rig, extra='[openace_path ace0:0]\npath_clear_mm: 75\n')
     r.run('OPENACE_SELECT TOOL=0')
     assert r.obj.store.loaded.get('h0').verified
     sensor = r.printer.lookup_object('filament_switch_sensor filament0')
@@ -377,9 +375,7 @@ def test_public_commands_appear_as_macro_objects_for_the_front_ends(rig):
 def test_vendor_unload_macro_routes_through_openace_on_an_ace_head(rig):
     """Operator (2026-09-20): the screen's UNLOAD_FILAMENT T=0 must unload through openACE on an
     ACE-fed head; a head openACE does not feed keeps the vendor handler."""
-    from tests.klipper.test_full_extra import Rig
-    r = booted(rig, extra='[openace_path ace0:0]\npath_clear_mm: 75\n',
-               verified=Rig.VERIFIED + ', tip_shape:h0:pla, unload_reverse:h0:5, path_clear:ace0:0')
+    r = booted(rig, extra='[openace_path ace0:0]\npath_clear_mm: 75\n')
     gcode = r.printer.lookup_object('gcode')
     vendor = []
     gcode.register_command('UNLOAD_FILAMENT', lambda g: vendor.append(g.get_int('T', 0)))

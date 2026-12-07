@@ -81,15 +81,7 @@
         "requested": "<bool>",
         "scopes": []
       },
-      "adaptive_swap": {
-        "attempts": [],
-        "learned": null,
-        "reason": "<str>",
-        "source": null,
-        "state": "<str>"
-      },
       "identity_persistence": "<str>",
-      "load_verify": null,
       "paused": null,
       "sensors": {
         "action": "<str>",

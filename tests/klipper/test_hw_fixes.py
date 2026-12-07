@@ -28,8 +28,6 @@ from openace.model.topology import Destination
 from tests.klipper.fake_klippy import FakeCommandError
 from tests.klipper.test_full_extra import rig                          # noqa: F401  (pytest fixture)
 
-UNQUALIFIED = "change_tool, park, unload_prep, purge, wipe, purge_units, heat_while_docked"
-
 
 def _set_sensor(r, head, name):
     """Re-declare one head's `toolhead_sensor:`, the way a different printer.cfg would."""
@@ -401,7 +399,7 @@ def test_an_unreadable_unqualified_sensor_reports_unavailable_never_stale_data(r
     An unqualified reading is never evidence, which is exactly why a stale one is so corrosive here: it
     is the only thing the operator has to act on, and nothing downstream would catch it being wrong.
     """
-    r = rig(verified=UNQUALIFIED)
+    r = rig()
     r.setup_map()
     r.obj.store.loaded.mark_unknown("h0")
     _present(r)                                                   # cache primed, sensor now reads True

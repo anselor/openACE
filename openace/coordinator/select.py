@@ -59,8 +59,7 @@ class CoordinatorConfig:
     adaptive_clearance_mm: int = 3000
     adaptive_progress_mm: int = 50
     adaptive_probe_mode: str = 'assist'
-    # Stage-1 contracts: outer verified-load attempts replace the legacy inner retry fields only when
-    # the atomic consumer migration lands.  Until then these values are parsed and carried, unused.
+    # The verified-load retry loop (`load_attempts`, `load_verify_fraction`) and the unload's.
     load_attempts: int = 5
     load_verify_fraction: float = 0.3
     unload_attempts: int = 5
@@ -364,7 +363,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
             return Outcome(True, "done", "skipped: no active head known", op)
         if d.head == active:
             return Outcome(True, "done", "skipped: same head; active temperature unchanged", op)
-        if not self.printer.capabilities().heads[d.head].heat_while_docked:
+        if not self.printer.capabilities().heads[d.head].heat_while_parked:
             return Outcome(True, "done", "skipped: head %s cannot heat while docked" % d.head, op)
         holder = self.operation_manager.holder("head:%s" % d.head)
         if holder is not None:
@@ -803,7 +802,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
     def _retained_bound(self, source, case):
         """(search_mm, words): how far the clear-edge search may push. (a): the slot's own distance to
         the head (learned, else configured); (b) and the fallback: RETAINED_PURGE_MAX_MM less the
-        past-clear purge; legacy (pairs mode): `runout_purge_mm`, as before."""
+        past-clear purge; pairs mode: `runout_purge_mm`."""
         from .unload import RETAINED_PURGE_MAX_MM
         past = int(self.config.runout_purge_mm)
         if case is None:
@@ -3205,10 +3204,6 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
     def _confirmed_stop(self, unit: FilamentUnit, slot: int, sub: str, assist: bool = False) -> bool:
         return self.motion_executor.stop(
             unit, slot, sub, assist, self.config.stop_confirm_s).confirmed
-
-    def _arm_stop(self, unit, token, snap, timeout_s):
-        """Compatibility forwarding surface; stop correlation lives in MotionExecutor."""
-        return self.motion_executor.arm_stop(unit, token, snap, timeout_s)
 
     def _assist_expire(self, token) -> None:
         unit_id, slot, op = token

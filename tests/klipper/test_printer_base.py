@@ -105,7 +105,7 @@ def build(tmp_path):
 
 
 def test_the_base_module_names_no_printer():
-    source = open(BASE_PATH).read().replace("heat_while_docked", "")   # the token name is kept for config compatibility
+    source = open(BASE_PATH).read()
     for word in ("ZRU", "zr_ultra", "ZR-Ultra", "custom_hall", "docked", "hall", "_TIP_SHAPE", "2.405",
                  "delayed_pause", "Wondermaker", "box_modify", "NET_RETRACT", "_CHANGE_TOOL", "U1", "Snapmaker"):
         assert word not in source, word

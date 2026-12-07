@@ -16,7 +16,7 @@ def test_completed_select_handoff_failure_does_not_leave_unleased_live_assist(bu
     assert caught.value is failure
     owner = c.buffer_owners.get('h0')
     assert unit.snapshot().slots[0].motion != 'assisting', (
-        dict(owner) if owner is not None else None,
+        owner.status().as_dict() if owner is not None else None,
         c.operation_manager.reservations.held_by(owner.owner_id) if owner is not None else None,
         c.operation_manager.active_statuses())
 

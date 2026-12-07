@@ -64,9 +64,9 @@ def test_successful_swap_releases_selection_but_keeps_distinct_assist_lease(rig,
     assert second.ok, second.reason
     assert operation_footprint(c, first.op_id) == EMPTY_FOOTPRINT
     owner = c.buffer_owners["h0"]
-    assert owner["id"] not in (first.op_id, second.op_id)
+    assert owner.owner_id not in (first.op_id, second.op_id)
     assert owner.abort_scope is None
-    assert c.operation_manager.reservations.holder("unit:ace0") == owner["id"]
+    assert c.operation_manager.reservations.holder("unit:ace0") == owner.owner_id
     _assert_balanced(counts)
     assert operation_footprint(c, second.op_id) == EMPTY_FOOTPRINT
 
@@ -141,10 +141,10 @@ def test_failed_persistent_assist_stop_keeps_uncertain_owner_lease_and_obligatio
     # tip shape keeps the paired steps these fixtures model.
     pairs_unload(c)
     assert c.select_tool(0).ok
-    owner = c.buffer_owners["h0"]["id"]
+    owner = c.buffer_owners["h0"].owner_id
     monkeypatch.setattr(unit, "assist", lambda slot, enabled, op: OpResult(False, op, "refused"))
     assert "try again" in c.assist_off("h0")
-    assert c.buffer_owners["h0"]["state"] == "uncertain"
+    assert c.buffer_owners["h0"].state == "uncertain"
     assert c.operation_manager.reservations.holder("unit:ace0") == owner
     assert c.operation_manager.unresolved_status()[owner] == {"ace0"}
     assert c.stop_pending["ace0"]

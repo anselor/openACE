@@ -63,8 +63,7 @@ ASSIST_BOUNDED = "bounded"    # the unit's own assist ends by itself after a bou
 class AssistUse:
     """Why an assist session exists.
 
-    Stage 1 only defines the vocabulary.  Driver and caller enforcement lands atomically with the
-    observation migration, so adding these values cannot change an existing motion decision.
+    The caller names the use on `assist(...)`; telemetry classifies the session's observations by it.
     """
     UNLOADED_PROBE = "unloaded_probe"
     REGULATED_PULL = "regulated_pull"
@@ -352,10 +351,10 @@ class HeadCapabilities:
     #: verified evidence (a sensor-terminated feed, `Evidence.TOOLHEAD_SENSOR`).
     toolhead_sensor: bool
     tip_shaping: bool
-    heat_while_docked: bool      # the target tolerates heating a head that is parked / not mounted (token name kept for config compatibility)
+    heat_while_parked: bool      # the target tolerates heating a head that is parked / not mounted
     nozzle: float
-    #: Which of the four states above applies. Left empty by a caller that predates the distinction,
-    #: and then derived from `toolhead_sensor` so nothing changes meaning underneath it.
+    #: Which of the four states above applies. Empty = derived from `toolhead_sensor` (qualified or
+    #: none), for a Printer that has no unqualified or motion sensors to report.
     sensor_state: str = ""
     #: The configured object's name, so a refusal can say which sensor it is talking about.
     sensor_name: str = ""

@@ -63,7 +63,7 @@ def user_text(text, unit_ids, head_ids, unit_letters=None) -> str:
     their real ids; a `SLOT=1` inside the text is a command argument and is left alone.
 
     `unit_letters` is the store's unit id -> letter mapping. A unit without a letter (or a caller
-    that passes none) keeps the older "ace0 slot 2" wording."""
+    that passes none) keeps the plain "ace0 slot 2" wording."""
     text = str(text or "")
     letters = dict(unit_letters or {})
     heads = {h: i + 1 for i, h in enumerate(sorted(head_ids))}

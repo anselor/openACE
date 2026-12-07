@@ -21,7 +21,7 @@ def paused_job(rig, tmp_path, validate_tool=False):
     r.obj._current_tool = 0
     gcode = r.printer.lookup_object("gcode")
     gcmd = gcode.create_gcode_command("PAUSE", "PAUSE", {})
-    assert r.obj._verified_pause(gcmd, native_first=True)
+    assert r.obj._verified_pause(gcmd)
     r.obj.coordinator.recover = lambda head=None: SimpleNamespace(ok=True, applied=[], waiting=[])
     r.obj.routing.select = lambda tool, destination: SimpleNamespace(ok=True, stage="done", reason="")
     if not validate_tool:

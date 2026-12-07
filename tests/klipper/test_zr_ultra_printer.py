@@ -7,11 +7,6 @@ from openace.interfaces.printer import PrinterHead, PrinterHeads
 from tests.klipper.fake_klippy import FakeFilamentSwitchSensor, FakeHall, make_printer
 from tests.klipper.loader import load_extra
 
-ALL_ACTIONS = ("change_tool", "park", "unload_prep", "purge", "wipe", "purge_units",
-               "toolhead_sensor:h0", "toolhead_sensor:h1", "heat_while_docked") + tuple(
-    "tip_shape:%s:%s" % (head, cls) for head in ("h0", "h1")
-    for cls in ("pla", "petg", "abs", "soft"))
-
 CONFIG = """
 [save_variables]
 filename: {sv}
@@ -116,7 +111,7 @@ class Host:
         return 0.4
 
 
-def build_rig(tmp_path, notify=True, verified=ALL_ACTIONS, docked=(False, False), fallback_poll_hz=0.0,
+def build_rig(tmp_path, notify=True, docked=(False, False), fallback_poll_hz=0.0,
               hall=4000, capture_mm=None, hot=True, capture_step_mm=None):
     """`docked` is the ZR-Ultra's own polarity (D3): True = the tool is IN ITS DOCK. Both heads start
     on the carriage as far as their switches say, the hall reads inside the vendor's band, and the
@@ -463,15 +458,15 @@ def test_preflight_names_everything_missing_before_a_change_begins(rig_factory):
 
 def test_capabilities_are_live_facts(rig_factory):
     """Operator 2026-09-22: capabilities come from what is configured and present, never from tokens.
-    `heat_while_docked` is the ZR-Ultra target's own fact, gated only by a working heater primitive."""
+    `heat_while_parked` is the ZR-Ultra target's own fact, gated only by a working heater primitive."""
     rig = rig_factory()
     caps = rig["adapter"].capabilities()
     assert caps.heads["h0"].toolhead_sensor and caps.heads["h0"].tip_shaping
-    assert caps.heads["h0"].heat_while_docked
+    assert caps.heads["h0"].heat_while_parked
     rig["adapter"].macros["unload_prep"] = "NO_SUCH_MACRO"        # TIP-01: no macro is involved any more
     assert rig["adapter"].capabilities().heads["h0"].tip_shaping
     rig["host"].heater_primitive = None
-    assert rig["adapter"].capabilities().heads["h0"].heat_while_docked is False
+    assert rig["adapter"].capabilities().heads["h0"].heat_while_parked is False
 
 
 def test_the_sensor_hook_is_restored_only_when_ours_is_still_on_top(rig):

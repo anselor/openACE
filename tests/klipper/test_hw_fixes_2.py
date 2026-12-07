@@ -32,7 +32,7 @@ from openace.interfaces.types import EventKind
 from tests.klipper.fake_klippy import FakeCommandError, FakeDelayedGcode
 from tests.klipper.loader import ROOT
 from tests.klipper.test_full_extra import Rig, rig                     # noqa: F401  (pytest fixture)
-from tests.klipper.test_zr_ultra_printer import ALL_ACTIONS, build_rig, kinds
+from tests.klipper.test_zr_ultra_printer import build_rig, kinds
 
 TEMPLATE = os.path.join(ROOT, "config", "openace-zr_ultra.cfg")
 
@@ -796,14 +796,14 @@ def test_the_template_names_match_what_the_adapter_calls(make):
 
 
 def test_capabilities_carry_capture_mm_step_and_the_qualified_step(make):
-    r = make(verified=tuple(ALL_ACTIONS) + ("capture:h0:5",), capture_mm={"h0": 23, "h1": 0},
+    r = make(capture_mm={"h0": 23, "h1": 0},
              capture_step_mm={"h0": 4})
     heads = r["adapter"].capabilities().heads
 
 
 def test_the_head_options_reach_the_adapter_through_the_extra(rig):
     """`[openace_head] capture_mm` / `capture_step_mm` are parsed by the extra (no getattr bridge left)
-    and the gate token in `verified_actions` becomes the qualified step."""
+    and become the qualified step."""
     r = rig()
     adapter = r.obj.printer_actions
     assert adapter.capture_mm == {"h0": 10, "h1": 10}
@@ -815,9 +815,9 @@ def test_the_head_options_reach_the_adapter_through_the_extra(rig):
 def test_a_bad_capture_option_is_a_config_error_at_load(tmp_path):
     from tests.klipper.fake_klippy import FakeConfigError, make_printer
     from tests.klipper.loader import load_extra
-    from tests.klipper.test_full_extra import CFG, Rig
+    from tests.klipper.test_full_extra import CFG
     text = CFG.format(sv=tmp_path / "vars.cfg", motion="true", generation="ace2", assist_mode="disabled", serial="SN1",
-                      unit_id="ace0", extra="", verified=Rig.VERIFIED)
+                      unit_id="ace0", extra="")
     bad = text.replace("capture_mm: 10\n\n[openace_head h1]", "capture_mm: 10\ncapture_step_mm: 12\n\n[openace_head h1]")
     assert bad != text
     _printer, config = make_printer(bad, extruders=("extruder", "extruder1"))

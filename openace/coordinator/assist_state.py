@@ -1,7 +1,7 @@
 """Typed ownership for device-managed filament assist sessions."""
 from collections.abc import MutableMapping
 from dataclasses import dataclass
-from typing import Dict, Iterator, Mapping, Optional
+from typing import Dict, Optional
 
 from ..model.topology import Destination
 
@@ -43,8 +43,8 @@ class AssistOwnerStatus:
 
 
 @dataclass
-class AssistOwner(MutableMapping):
-    """One assist session. Compatibility mapping methods are test/migration-only."""
+class AssistOwner:
+    """One assist session."""
     owner_id: str
     head: str
     unit: str
@@ -76,53 +76,11 @@ class AssistOwner(MutableMapping):
     # The tip-shaping thread's clear is in flight: no other path stops or settles this owner (M2).
     clearing: bool = False
 
-    _LEGACY = {
-        "id": "owner_id", "edge_stop": "edge_stop_issued", "parent": "abort_scope",
-    }
-
-    def _attr(self, key):
-        return self._LEGACY.get(key, key)
-
-    def __getitem__(self, key):
-        attr = self._attr(key)
-        if not hasattr(self, attr):
-            raise KeyError(key)
-        return getattr(self, attr)
-
-    def __setitem__(self, key, value):
-        attr = self._attr(key)
-        if not hasattr(self, attr):
-            raise KeyError(key)
-        setattr(self, attr, value)
-
-    def __delitem__(self, key):
-        raise TypeError("AssistOwner fields cannot be deleted")
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(("id", "head", "unit", "slot", "session", "state", "reason",
-                     "destination", "mode", "direction", "regulation",
-                     "edge_stop", "parent"))
-
-    def __len__(self):
-        return 13
-
     def status(self) -> AssistOwnerStatus:
         return AssistOwnerStatus(
             self.owner_id, self.head, self.unit, self.slot, self.session, self.state,
             self.reason, self.mode, self.direction, self.regulation,
             self.edge_stop_issued,
-        )
-
-    @classmethod
-    def from_mapping(cls, value: Mapping):
-        return cls(
-            owner_id=value["id"], head=value["head"], unit=value["unit"],
-            slot=value["slot"], session=value.get("session", 0),
-            state=value.get("state", ASSIST_STARTING), reason=value.get("reason", ""),
-            destination=value.get("destination"),
-            mode=value.get("mode", "buffer"), direction=value.get("direction", "feed"),
-            regulation=value.get("regulation", "device buffer; no length bound or USB-loss guarantee"),
-            edge_stop_issued=value.get("edge_stop", False), abort_scope=value.get("parent"),
         )
 
 
@@ -136,7 +94,7 @@ class AssistOwners(MutableMapping):
 
     def __setitem__(self, head, owner):
         if not isinstance(owner, AssistOwner):
-            owner = AssistOwner.from_mapping(owner)
+            raise TypeError("assist owners are AssistOwner records, not %s" % type(owner).__name__)
         if owner.head != head:
             raise ValueError("assist owner head does not match registry key")
         self._owners[head] = owner

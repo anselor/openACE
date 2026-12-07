@@ -1,8 +1,7 @@
 """Typed execution results and the shared correlation/waiting service.
 
-The coordinator wrappers remain temporarily while workflows migrate, but submission, correlation,
-abort/guard settling and heater waits already have one implementation here.  Stop confirmation is
-deliberately excluded until the step-3 hardware gate approves moving that path intact.
+Submission, correlation, abort/guard settling, stop confirmation and heater waits have one
+implementation here; the coordinator's `_motion` and `_confirmed_stop` are thin calls into it.
 """
 import logging
 import os

@@ -149,7 +149,7 @@ class AutoUnloadMixin:
                 "printer_session": self.printer.snapshot().session, "recipe": recipe, "tip": tip,
                 "adaptive": adaptive, "clearance_observed_mm": 0.0}, []
 
-    def _auto_guard(self, recipe, op, target=None, require_clear=False):
+    def _auto_guard(self, recipe, op, require_clear=False):
         old = recipe["source"]
         why = self._closed(op)      # I4: a finished operation issues nothing, not even a barrier
         if why:
@@ -230,8 +230,7 @@ class AutoUnloadMixin:
         # temperature ... retracting with ACE pullback is a just in case measure in case a little is
         # still gripped by the extruder. But it should be above the hotend." A retried pull refused
         # with "heater target is 220, not the frozen 250" on filament that only needed pulling.
-        # `target` is still accepted so callers need not change; Klipper's own cold-extrude limit is
-        # the only thermal rule on the short extruder retract.
+        # Klipper's own cold-extrude limit is the only thermal rule on the short extruder retract.
         return ""
 
     def _unload_travel(self):
@@ -655,7 +654,7 @@ class AutoUnloadMixin:
                             "than a normal load; inspect the head before any further motion (%s; possible causes: "
                             "filament retained at the head, or the head sensor)"
                             % (old.head, reversed_mm, clear_limit, self._unload_travel()))
-                    why = self._auto_guard(recipe, op, target)
+                    why = self._auto_guard(recipe, op)
                     if why:
                         return why
                     sub = op + ":reverse:%d" % i
@@ -1048,7 +1047,7 @@ class AutoUnloadMixin:
         old = recipe["source"]
         if self._presence(old.head, caps) is False:
             return ""  # tip macro supplied the fresh edge; do not arm a free strand
-        why = self._auto_guard(recipe, op, target)
+        why = self._auto_guard(recipe, op)
         if why:
             return why
         why = self._start_buffer(old, op, direction="rollback")
@@ -1075,7 +1074,7 @@ class AutoUnloadMixin:
                     break
                 if self._presence(old.head, caps) is False:
                     break
-                why = self._auto_guard(recipe, op, target)
+                why = self._auto_guard(recipe, op)
                 if why:
                     error = why
                     break

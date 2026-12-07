@@ -585,7 +585,7 @@ class KlipperPrinterBase:
             heads[head_id] = HeadCapabilities(
                 toolhead_sensor=(state == SENSOR_QUALIFIED),
                 tip_shaping=True,           # openACE's own tip shaping (TIP-01) runs on any Klipper target
-                heat_while_docked=(self.host.heater_primitive is not None and self.HEAT_WHILE_PARKED),
+                heat_while_parked=(self.host.heater_primitive is not None and self.HEAT_WHILE_PARKED),
                 nozzle=self.host.head_nozzle(head_id),
                 sensor_state=state, sensor_name=head.toolhead_sensor or "",
                 capture_mm=int(self.capture_mm.get(head_id, 0) or 0),
@@ -1057,7 +1057,7 @@ class KlipperPrinterBase:
         openACE's own purge macro (it declares `openace_push_mm`) is called twice: `PUSH=<push_mm>
         PURGE=0`, then `PUSH=0 PURGE=<purge_mm3>`; with `step_down_c`, the heater is then set to it and
         waited for, and `PUSH=0 PURGE=<prime_mm3>` primes at that temperature. `push_mm` None pushes
-        the macro's `load_mm`. Any other macro gets one call as before (`PURGE=` only: it pushes its own
+        the macro's `load_mm`. Any other macro (a custom `purge_macro`) gets one call (`PURGE=` only: it pushes its own
         `load_mm`), at the current temperature, with no step-down. `on_step(key)` says "push" and
         "purge" as each starts. The reported extrusion is the sum of the calls; `pushed_mm` is the push
         once it completed, else 0."""
@@ -1082,14 +1082,14 @@ class KlipperPrinterBase:
                 self.gcode.run_script_from_command(
                     "SET_GCODE_VARIABLE MACRO=%s VARIABLE=openace_extruded_mm VALUE=-1" % purge_name)
             except Exception:
-                # Evidence is optional during the transition. A stale or older installed macro must
+                # Evidence is optional: a custom purge macro (`purge_macro`) that does not report must
                 # degrade verification to unsupported, never turn a valid load into an action error.
                 return False
             return True
 
         def current(motion="stopped"):
             value = self._macro_variables(purge_object).get("openace_extruded_mm") if report_supported else None
-            # An older installed macro has no reporting variable. Loading remains supported and the
+            # A custom purge macro may have no reporting variable. Loading remains supported and the
             # later verifier sees `unsupported`; an uncertain barrier cannot prove queued extrusion.
             return float(value) if _finite(value) and value >= 0 and motion == "stopped" else None
 
@@ -1165,7 +1165,7 @@ class KlipperPrinterBase:
                             {"op": "finish_load", "head": head, "step_down": step_note}, **result))
                         return OpResult(True, op_id)
         else:
-            self._say_once("legacy:%s" % name, "openace: purge macro %s takes no PUSH; the push and the purge "
+            self._say_once("single-call:%s" % name, "openace: purge macro %s takes no PUSH; the push and the purge "
                            "run as one call with its load_mm, with no step-down to the new temperature" % name)
             if not call("%s PURGE=%.1f" % (name, purge_mm3), "purge"):
                 return OpResult(True, op_id)

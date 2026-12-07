@@ -1,5 +1,5 @@
 import pytest
-from tests.klipper.test_full_extra import Rig, rig  # noqa: F401
+from tests.klipper.test_full_extra import rig  # noqa: F401
 from tests.klipper.klipper_helpers import booted
 from tests.klipper.fake_klippy import FakeCommandError
 from openace.protocol.v2 import FEED_MODE_FEED, FEED_MODE_ROLLBACK
@@ -18,8 +18,7 @@ def assist_arrival(r, sensor):
 
 
 def test_auto_unload_real_codec_source_config_and_barriers(rig):
-    r = booted(rig, extra='[openace_path ace0:0]\npath_clear_mm: 75\n',
-               verified=Rig.VERIFIED + ', tip_shape:h0:pla, unload_reverse:h0:5, path_clear:ace0:0')
+    r = booted(rig, extra='[openace_path ace0:0]\npath_clear_mm: 75\n')
     r.device.insert(1, material='PLA')
     assert r.wait(lambda: r.obj.coordinator.units['ace0'].snapshot().slots[1].present is True)
     r.run('OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=1 MATERIAL=PLA TEMP=210')
@@ -55,9 +54,7 @@ def test_source_unload_mode_reaches_runtime_and_status(rig):
 
 def test_rollback_assist_inlet_edge_confirms_raw_stop_before_real_clearance(rig):
     from openace.protocol.v2 import FEED_MODE_ROLLBACK_ASSIST
-    r = booted(rig, extra='[openace_path ace0:0]\npath_clear_mm: 75\nunload_mode: rollback_assist\n',
-               verified=Rig.VERIFIED + ', tip_shape:h0:pla, path_clear:ace0:0, '
-               'stop_race:ace0, rollback_assist:ace0:0')
+    r = booted(rig, extra='[openace_path ace0:0]\npath_clear_mm: 75\nunload_mode: rollback_assist\n')
     r.device.insert(1, material='PLA')
     assert r.wait(lambda: r.obj.coordinator.units['ace0'].snapshot().slots[1].present is True)
     r.run('OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=1 MATERIAL=PLA TEMP=210')
@@ -81,4 +78,4 @@ def test_rollback_assist_inlet_edge_confirms_raw_stop_before_real_clearance(rig)
     # one for the tip shape's pulls (TIP-01: openACE arms it), one for the reverse to the inlet edge
     assert len([m for m in moves if m[2] == FEED_MODE_ROLLBACK_ASSIST]) == 2
     assert r.obj.get_status(0)['unload']['state'] == 'recipe_complete'
-    assert r.obj.coordinator.buffer_owners['h0']['slot'] == 1
+    assert r.obj.coordinator.buffer_owners['h0'].slot == 1

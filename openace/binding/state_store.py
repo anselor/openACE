@@ -25,7 +25,9 @@ class StateStore:
     def __init__(self, topology: Topology, max_tools: int, registration_overrides=None,
                  source_overrides=None) -> None:
         self.topology = topology
-        self._legacy_units = dict(topology.units) if registration_overrides is None else {}
+        # A store built from a topology alone (core callers without a binding, and tests) takes the
+        # topology's units as its registrations; the Klipper binding always passes its units as overrides.
+        self._topology_units = dict(topology.units) if registration_overrides is None else {}
         self.registration_overrides = validated_registrations(
             {} if registration_overrides is None else registration_overrides)
         self.source_overrides = validated_sources({} if source_overrides is None else source_overrides)
@@ -52,7 +54,7 @@ class StateStore:
 
     def _registrations_with_overrides(self, records):
         effective = {}
-        for uid, unit in self._legacy_units.items():
+        for uid, unit in self._topology_units.items():
             kind, value = unit.binding.split(":", 1)
             effective[uid] = {"generation": unit.generation, "slots": unit.slots, kind: value}
         for uid, values in records.items():
@@ -112,7 +114,7 @@ class StateStore:
         by item with `is`, means unchanged settings. A cache keyed on this must hold the tuple itself:
         holding the objects keeps their ids from being reused."""
         return (self.registrations, self.source_settings, self.registration_overrides,
-                self.source_overrides, self._legacy_units, self.topology, self.topology.units)
+                self.source_overrides, self._topology_units, self.topology, self.topology.units)
 
     def _config_topology(self, registrations, sources):
         effective = self._registrations_with_overrides(registrations)

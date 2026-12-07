@@ -91,7 +91,6 @@ from openace.coordinator.motion_executor import MotionExecutor                  
 
 STATE_KEY = "openace_state"
 # The option lists live in config_model so the installer can read them without klippy (REL-02).
-# Options that no longer do anything but are still accepted: an old config that sets one starts.
 UNBOUND_RETRY_S = 10.0   # how often a unit that was absent at start is looked for
 # Unit-is-its-UID 1.1: while a unit with a firmware UID is absent, ports held by no connected unit are
 # identified again this often (no motion), to find an ACE swapped behind an unchanged cable.
@@ -2473,8 +2472,6 @@ class OpenACE:
             "stop_pending": stop_pending,
             "abort": abort,
             "identity_persistence": self.identity_persistence,
-            "adaptive_swap": getattr(self.coordinator, "adaptive_status", None),
-            "load_verify": getattr(self.coordinator, "load_verify", None),
             "paused": getattr(self.coordinator, "paused", None),
         }
 
@@ -2533,8 +2530,7 @@ class OpenACE:
         status = self._build_status()
         status["devices"] = self._device_status()
         status["recovery"] = self.resume_transaction.status()
-        # Top-level for Moonraker subscriptions and UIs.  `_device_status()` retains the same field
-        # for compatibility with clients that already read `devices.adaptive_swap`.
+        # Top-level for Moonraker subscriptions and UIs.
         status["adaptive_swap"] = (getattr(self.coordinator, "adaptive_status", None)
                                    if self.coordinator is not None else None)
         status["load_verify"] = (getattr(self.coordinator, "load_verify", None)
@@ -2687,9 +2683,8 @@ class OpenACE:
         return self._say("Stopped. head %s was not %s." % (
             head, "unloaded" if (operation or {}).get("kind") == "unload" else "loaded"))
 
-    def _refresh_editor_revision(self, identities=None):
-        """`openace_editor.revision`, brought up to date; `openace_ui.editor_revision` is the same number.
-        (`identities` is accepted for the old callers and not needed.)"""
+    def _refresh_editor_revision(self):
+        """`openace_editor.revision`, brought up to date; `openace_ui.editor_revision` is the same number."""
         return self._editor_state()["revision"]
 
     def _editor_key(self):
@@ -5439,7 +5434,7 @@ class OpenACE:
             logging.error("openace: %s -- %s. Pausing and unwinding; the print may end. Declare the "
                           "macro in the target's VENDOR_START_MACROS to make this recoverable.",
                           message, d.why)
-            self._verified_pause(gcmd, native_first=True)
+            self._verified_pause(gcmd)
             exc = self.SelectionInterrupted(
                 "%s. This happened inside %s, which the target did not declare, so its remaining body "
                 "could not be allowed to run." % (message, ", ".join(d.unprotected)))
@@ -5651,13 +5646,12 @@ class OpenACE:
                                         desc="openACE-guarded %s (a filament fault inside it pauses the print)" % name)
             self._guarded_macros.add(name)
 
-    def _verified_pause(self, gcmd, native_first=False):
+    def _verified_pause(self, gcmd):
         """Pause the print stream and confirm it. The PAUSE macro runs the vendor's park and saves the
         vendor's resume state; Klipper's NATIVE handler (`pause_resume.cmd_PAUSE`) suspends the
         virtual_sdcard, saves PAUSE_STATE and sets `is_paused`, so a later RESUME works. Both are run;
-        Native capture always precedes vendor parking, including ordinary failed swaps. The retained
-        `native_first` argument is compatibility only: saving after a park would make native RESUME
-        return to the parked position. `is_paused` confirms it when the object exists -- unless the file is still
+        Native capture always precedes vendor parking, including ordinary failed swaps: saving after a
+        park would make native RESUME return to the parked position. `is_paused` confirms it when the object exists -- unless the file is still
         being read, which a stale flag cannot hide; a raise with no way to confirm counts as not paused."""
         pr = self.printer.lookup_object("pause_resume", None)
         vsd = self.printer.lookup_object("virtual_sdcard", None)
@@ -5924,7 +5918,7 @@ class OpenACE:
                     # replay is still recorded in case the stop does not end the print (R2-5).
                     paused = self._native_pause_only(gcmd)
                 else:
-                    paused = self._verified_pause(gcmd, native_first=True)
+                    paused = self._verified_pause(gcmd)
                 # Vendor parking can yield. A retired START must neither clear a
                 # replacement replay nor report its old pause result against that job.
                 if self.resume_transaction.command_scope_is_retired(pause_scope):

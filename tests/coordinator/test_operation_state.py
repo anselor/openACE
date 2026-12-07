@@ -80,7 +80,7 @@ def test_stop_and_recovery_primitives_assign_wait_purpose_centrally(rig, monkeyp
         return real_arm(*args, **kwargs)
     monkeypatch.setattr(coord, "_arm", arm)
     snap = unit.snapshot()
-    waiter = coord._arm_stop(unit, "stop-purpose", snap, 0.1)
+    waiter = coord.motion_executor.arm_stop(unit, "stop-purpose", snap, 0.1)
     waiter.cancel()
     assert seen == [WaitPurpose.STOP]
 

@@ -72,9 +72,7 @@ class OpenACEConfig:
     standby_temp: float = 0.0
     ready_band_c: float = 2.0
     job_poll_interval: float = 2.0
-    # DEPRECATED and ignored (operator 2026-09-22): both were development-time gates. Behaviour is
-    # decided by live checks (macros registered, sensors present, units connected, slots occupied).
-    # They are still parsed so an existing configuration boots; a warning names them once.
+    # Presence sampling rate for a head sensor whose object cannot report arrival as an event; 0 = off.
     sensor_fallback_hz: float = 0.0
     # How long a shutdown waits, in reactor steps, for its stops to reach the wire (R39).
     shutdown_stop_deadline: float = 1.0

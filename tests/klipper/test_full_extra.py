@@ -107,28 +107,18 @@ usb_serial: {serial}
 class Rig:
     """One booted extra with one emulated unit on a real pty."""
 
-    #: What a fully qualified install has recorded. A test that needs an UNqualified sensor -- the
-    #: state the ZR-Ultra was actually in on the machine -- passes its own `verified` instead.
     #: RB-14: a test module that exercises the start-macro REPLAY path (the U1, a target whose
     #: policy is replay, or the ZR-U before the hold) sets this to {} through `replay_start_policy`.
     #: None keeps the target's own policy (the ZR-U holds inside START_PRINT).
     START_HOLD_POLICY = None
 
-    VERIFIED = ("change_tool, park, unload_prep, purge, wipe, purge_units, toolhead_sensor:h0, "
-                "toolhead_sensor:h1, heat_while_docked, capture:h0:5, capture:h1:5, "
-                "assist_buffer:ace0:0, assist_buffer:ace0:1, assist_buffer:ace0:2, assist_buffer:ace0:3")
-
     def __init__(self, tmp_path, generation="ace2", motion="true", serial="SN1", extra="",
-                 verified=None, assist_mode=None, check_shipped_macros=False):
+                 assist_mode=None, check_shipped_macros=False):
         self.device = Ace2Device() if generation == "ace2" else Ace1Device()
         self.link = PtyLink(self.device)
         self.device.insert(0, material="PLA")
-        effective_verified = self.VERIFIED if verified is None else verified
-        if generation == "ace":
-            effective_verified = ",".join(t for t in effective_verified.split(",") if not t.strip().startswith("assist_buffer:"))
         text = CFG.format(sv=tmp_path / "vars.cfg", motion=motion, generation=generation, assist_mode=assist_mode or ("buffer" if generation == "ace2" else "disabled"),
-                          serial=serial, unit_id="ace0", extra=extra,
-                          verified=effective_verified)
+                          serial=serial, unit_id="ace0", extra=extra)
         self.printer, config = make_printer(text, extruders=("extruder", "extruder1"))
         self.printer.add_object("filament_switch_sensor filament0", FakeFilamentSwitchSensor(False))
         self.printer.add_object("filament_switch_sensor filament1", FakeFilamentSwitchSensor(False))

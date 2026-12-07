@@ -4,14 +4,12 @@ the hub before the requested slot feeds. Coordinator detail: tests/coordinator/t
 from openace.model.loaded import FilamentIdentity
 from openace.model.topology import Destination
 from openace.protocol.v2 import FEED_MODE_FEED, FEED_MODE_ROLLBACK
-from tests.klipper.test_full_extra import Rig, rig  # noqa: F401
+from tests.klipper.test_full_extra import rig  # noqa: F401
 from tests.klipper.klipper_helpers import booted
 
 
 def test_another_slots_stranded_feed_is_withdrawn_before_the_requested_slot_feeds(rig):
-    r = booted(rig, extra='[openace_path ace0:0]\npath_clear_mm: 75\n[openace_path ace0:1]\npath_clear_mm: 75\n',
-               verified=Rig.VERIFIED + ', tip_shape:h0:pla, unload_reverse:h0:5, path_clear:ace0:0, '
-                                       'path_clear:ace0:1')
+    r = booted(rig, extra='[openace_path ace0:0]\npath_clear_mm: 75\n[openace_path ace0:1]\npath_clear_mm: 75\n')
     r.device.insert(1, material='PLA')
     assert r.wait(lambda: r.obj.coordinator.units['ace0'].snapshot().slots[1].present is True)
     r.run('OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=1 MATERIAL=PLA TEMP=210')

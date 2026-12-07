@@ -45,7 +45,7 @@ def test_adaptive_status_is_top_level_live_and_retained_after_operation_end(rig)
                          'source': 'h0 <- ace0:1', 'learned': None, 'reason': ''}
     live = r.obj.get_status(0)
     assert live['adaptive_swap'] == c.adaptive_status
-    assert live['devices']['adaptive_swap'] == c.adaptive_status
+    assert 'adaptive_swap' not in live['devices'] and 'load_verify' not in live['devices']   # RB-29: top-level only
     c.operation_manager.ensure('status-test', 'h0')
     c.adaptive_status['state'] = 'failed'
     c.adaptive_status['reason'] = 'two sources meet at the merger'

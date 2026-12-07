@@ -73,7 +73,7 @@ def test_unknown_clear_discovers_then_real_capture_and_finish_load(rig):
                    ('probe',0)] + [('back',0,900)] + [('probe',1)]
     assert c.loaded.get('h0').verified and c.loaded.get('h0').destination.slot==1
     assert any(x[0]=='feed' and x[1]==1 for x in u.moves)  # real capture
-    assert c.buffer_owners['h0']['slot']==1
+    assert c.buffer_owners['h0'].slot==1
 
 
 def test_known_swap_without_clearance_learns_only_after_real_finish(rig):

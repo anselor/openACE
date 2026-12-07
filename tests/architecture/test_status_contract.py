@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from openace.coordinator.assist_state import AssistOwner
 from openace.interfaces.faults import OpenACEFault, UNIT_COMMUNICATION, RETRY_AFTER_FIX
 from openace.model.loaded import Evidence, FilamentIdentity, HeadLoad
 from openace.model.topology import Destination
@@ -48,12 +49,9 @@ def _loaded_and_assisting(r):
     d = Destination("h0", "ace0", 0)
     ident = FilamentIdentity("PLA", "#ffaa00", 210, 60)
     r.obj.store.loaded.set("h0", HeadLoad.loaded(d, ident, Evidence.BOTH))
-    r.obj.coordinator.buffer_owners["h0"] = {
-        "id": "buffer-1", "parent": "print", "head": "h0", "unit": "ace0", "slot": 0,
-        "session": r.obj.coordinator.units["ace0"].snapshot().session, "state": "enabled",
-        "reason": "", "destination": d, "mode": "buffer",
-        "direction": "feed", "regulation": "device buffer",
-    }
+    r.obj.coordinator.buffer_owners["h0"] = AssistOwner(
+        "buffer-1", "h0", "ace0", 0, r.obj.coordinator.units["ace0"].snapshot().session, "enabled", "", d,
+        mode="buffer", direction="feed", regulation="device buffer", abort_scope="print")
 
 
 def _held_for_recovery(r):
