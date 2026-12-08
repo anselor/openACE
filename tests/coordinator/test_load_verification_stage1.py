@@ -38,7 +38,8 @@ def test_current_adaptive_probe_observation_shape_is_pinned(rig):
     result = coordinator._adaptive_assist_probe(
         destination, trial.op, 0, time_s=.1,
         frozen=coordinator._adaptive_freeze(destination), require_park=False)
-    assert set(result) == {"arrived", "contact", "travel_mm", "reason", "sub", "telemetry"}
+    assert set(result) == {"arrived", "contact", "travel_mm", "high_mm", "decoder_usable", "reason", "sub",
+                           "telemetry"}          # RB-34: the larger count and the evidence flag
     assert result["reason"] == "" and result["travel_mm"] == 10.0
     observation = result["telemetry"]
     assert {k: observation[k] for k in ("unit", "session", "op_id", "status", "travel_mm")} == {

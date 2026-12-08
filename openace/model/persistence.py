@@ -42,7 +42,11 @@ SCHEMA_VERSION = 1
 # 12 (2026-12-07): RB-25C: a load record's optional `fed_mm` (in transit), `run_mm` and `start_back_mm`
 # (loaded); a slot distance entry's optional `clear_mm` and `reach_mm`; `back_mm` also on a `clear` parked
 # record. Optional and additive.
-FEATURE_LEVEL = 12
+# 13 (2026-12-08): RB-34: a load record's `counts` (2; without it run_mm/start_back_mm are dropped); a slot distance entry's optional `head_hi_mm` (the route by the larger ACE count; `head_mm`
+# is the smaller) and a parked record's optional `back_hi_mm` (the larger count of `back_mm`) and `counts` (2: its
+# counts follow RB-34's smaller/larger rule). Optional and additive. A parked record without `counts` was written on
+# decoder-only semantics: see `_parked_from`.
+FEATURE_LEVEL = 13
 
 _ROOT_KEYS = {"schema", "features", "layout", "wiring", "default_map", "identities", "loads",
               "units", "unit_identities", "registrations", "source_settings",
@@ -54,12 +58,18 @@ _DRYER_DERATED_KEYS = {"nominal", "cap"}
 _DEST_KEYS = {"head", "unit", "slot"}
 _IDENTITY_KEYS = {"material", "color", "nozzle_temp", "bed_temp", "name", "spool_id", "weight", "source",
                   "vendor", "line", "color_name"}
-_LOAD_KEYS = {"state", "destination", "identity", "evidence", "cause", "fed_mm", "run_mm", "start_back_mm"}
+_LOAD_KEYS = {"state", "destination", "identity", "evidence", "cause", "fed_mm", "run_mm", "start_back_mm", "counts"}
 _UNIT_KEYS = {"id", "name"}
 _UNIT_IDENTITY_KEYS = {"location", "adapter", "device", "awaiting_uid"}
-_SLOT_DISTANCE_KEYS = {"head", "unit", "slot", "hub_mm", "head_mm", "fingerprint", "clear_mm", "reach_mm"}
+_SLOT_DISTANCE_KEYS = {"head", "unit", "slot", "hub_mm", "head_mm", "fingerprint", "clear_mm", "reach_mm",
+                       "head_hi_mm", "counts"}
 _PARKED_KEYS = {"head", "unit", "slot", "out_mm", "exact", "low_mm", "approx", "clean", "back_mm", "from_mm", "from_hi_mm", "cmd_mm",
-                "clear", "unproven"}
+                "clear", "unproven", "back_hi_mm", "counts"}
+# RB-34: the `counts` marker a parked record written under the smaller/larger rule carries.
+PARKED_COUNTS_RULE = 2
+# RB-34 rev 3c (§6): the counting rule's factor f for a pre-RB-34 clear_mm, re-applied as ceil(clear_mm / f). Fixed by
+# the rule (the worst learn-time encoder under-read it covers), not the configurable rest_withdraw_fraction (RB-25).
+COUNTS_RULE_F = 0.90
 # Learned distances are whole millimetres within these bounds (RB-25).
 DISTANCE_MIN_MM = 20
 DISTANCE_MAX_MM = 5000
@@ -146,7 +156,13 @@ def _whole_distance(value, name):
 
 
 def validated_slot_distance(key, entry):
-    """A detached canonical slot-distance entry, or PersistenceError."""
+    """A detached canonical slot-distance entry, or PersistenceError.
+
+    RB-34 rev 3d (spec §6): an entry without `"counts": 2` was learned before RB-34 on the encoder count alone.
+    Only its hub-side `clear_mm` survives, as `ceil(clear_mm / f)` (f = `COUNTS_RULE_F`, 0.90, fixed by the rule:
+    re-applied by the smaller count it then withdraws at least what cleared, for any learn-time encoder ratio
+    >= f); `hub_mm`, `head_mm`, `reach_mm` (forward-learned or eject-side) are dropped. The result is marked, so
+    the adjustment happens once and every later write stores the adjusted value."""
     head, unit, slot = _route_fields(key, entry, "slot distance")
     hub, to_head = _whole_distance(entry.get("hub_mm"), "hub_mm"), _whole_distance(entry.get("head_mm"), "head_mm")
     if hub is not None and to_head is not None and not hub < to_head:
@@ -154,8 +170,11 @@ def validated_slot_distance(key, entry):
     fingerprint = entry.get("fingerprint")
     if not isinstance(fingerprint, str):
         raise PersistenceError("slot distance fingerprint must be a string")
+    counts = entry.get("counts")
+    if counts is not None and (type(counts) is not int or counts != PARKED_COUNTS_RULE):
+        raise PersistenceError("slot distance counts must be %d" % PARKED_COUNTS_RULE)
     out = {"head": head, "unit": unit, "slot": slot, "hub_mm": hub, "head_mm": to_head,
-           "fingerprint": fingerprint}
+           "fingerprint": fingerprint, "counts": PARKED_COUNTS_RULE}
     # RB-25C: how far a retract from the head's sensor clears the hub (`clear_mm`, ACE reverse count, with
     # its margin) and the route's longest measured forward run to the sensor from behind a merge
     # (`reach_mm`). Written only when set, so an entry without them reads the same to an older build.
@@ -163,6 +182,25 @@ def validated_slot_distance(key, entry):
         value = _whole_distance(entry.get(name), name)
         if value is not None:
             out[name] = value
+    # RB-34 (N2): the route by the larger ACE count, read only by far-side uses; never below `head_mm`.
+    high = _whole_distance(entry.get("head_hi_mm"), "head_hi_mm")
+    if high is not None:
+        if to_head is None or high < to_head:
+            raise PersistenceError("slot distance head_hi_mm belongs with head_mm, at or above it")
+        out["head_hi_mm"] = high
+    if counts is None:
+        out = _counts_rule_distance(out)      # validated as written, then the pre-RB-34 rule (once; marked)
+    return out
+
+
+def _counts_rule_distance(entry):
+    """A validated entry learned before RB-34: only `ceil(clear_mm / f)` survives (see validated_slot_distance)."""
+    out = dict(entry, hub_mm=None, head_mm=None, counts=PARKED_COUNTS_RULE)
+    for name in ("reach_mm", "head_hi_mm"):
+        out.pop(name, None)
+    clear = entry.get("clear_mm")
+    if isinstance(clear, (int, float)) and not isinstance(clear, bool) and math.isfinite(clear) and clear > 0:
+        out["clear_mm"] = int(math.ceil(float(clear) / COUNTS_RULE_F))
     return out
 
 
@@ -177,7 +215,8 @@ def validated_parked(key, entry):
       * exact, `out_mm` 0: at rest. `clean`: the ACE loaded a spool since openACE last moved it.
         `back_mm`/`from_mm` (and `cmd_mm`, what was commanded, for calibration): openACE brought it
         home with a measured withdrawal of `back_mm` (by the
-        ACE's count) from `from_mm` out (calibration of the reverse under-read; see slot_distances).
+        ACE's count) from `from_mm` out (calibration of the reverse reading; see slot_distances). RB-34: `back_mm` is the smaller
+        ACE count, `back_hi_mm` the larger (near-rest ends).
       * exact, `out_mm` > 0: measured there. `approx`: from a reverse reading; `low_mm` is then its
         nearest-rest estimate (`low_mm` <= `out_mm`).
       * not exact, `out_mm` set: somewhere between `low_mm` (0 when absent: an older, wide bound) and
@@ -202,6 +241,13 @@ def validated_parked(key, entry):
     start_hi = number(entry.get("from_hi_mm"), "from_hi_mm")
     # RB-28 P1: how far occupant identification has left this slot behind where it started, capped.
     net_back = number(entry.get("p1_net_back"), "p1_net_back")
+    # RB-34: the larger ACE count of `back_mm`, and the record's counting rule.
+    back_hi = number(entry.get("back_hi_mm"), "back_hi_mm")
+    if back_hi is not None and (back is None or back_hi < back):
+        raise PersistenceError("back_hi_mm belongs with back_mm, at or above it")
+    counts = entry.get("counts")
+    if counts is not None and (type(counts) is not int or counts != PARKED_COUNTS_RULE):
+        raise PersistenceError("parked counts must be %d" % PARKED_COUNTS_RULE)
     if start_hi is not None and (start is None or start_hi < start):
         raise PersistenceError("from_hi_mm belongs with from_mm, at or above it")
     if command is not None and not (exact_at_rest(entry, out) and back is not None):
@@ -235,12 +281,39 @@ def validated_parked(key, entry):
     record = {"head": head, "unit": unit, "slot": slot, "out_mm": out, "exact": exact}
     for name, value in (("low_mm", low), ("back_mm", back), ("from_mm", start), ("from_hi_mm", start_hi),
                         ("cmd_mm", command),
-                        ("p1_net_back", net_back)):
+                        ("p1_net_back", net_back), ("back_hi_mm", back_hi)):
         if value is not None:
             record[name] = value
     for name in ("approx", "clean", "clear", "unproven"):
         if flags[name]:
             record[name] = True
+    if counts is not None:
+        record["counts"] = counts
+    return record
+
+
+def counts_rule_record(record):
+    """RB-34 (N3): a parked record written before the smaller/larger counting rule (no `counts` marker), by its
+    kind. Only a record whose far end came from a reverse count changes:
+      * an exact record from a reverse reading (`approx`), a bounded one (not exact, `out_mm` set) and a near-rest
+        one with `back_mm` (its far end is `from - back x f`): an unknown position (located once, before any
+        other slot of its head moves);
+      * a `clear` record: kept (behind the hub was proven by passage), its count (`back_mm`) dropped;
+      * anything else (clean rest, a forward-only exact position, zero, an unknown position): kept as is.
+    A record with the marker is returned unchanged."""
+    if record.get("counts") == PARKED_COUNTS_RULE:
+        return record
+    head, unit, slot = record["head"], record["unit"], record["slot"]
+    out, exact = record.get("out_mm"), record.get("exact")
+    unknown = {"head": head, "unit": unit, "slot": slot, "out_mm": None, "exact": False}
+    if exact and record.get("approx"):
+        return unknown
+    if not exact and out is not None:
+        return unknown
+    if exact and out == 0.0 and record.get("back_mm") is not None:
+        return unknown
+    if record.get("clear"):
+        return dict((k, v) for k, v in record.items() if k not in ("back_mm", "back_hi_mm"))
     return record
 
 
@@ -262,7 +335,7 @@ def _parked_from(records):
     if isinstance(records, dict):
         for key, entry in records.items():
             try:
-                result[key] = validated_parked(key, entry)
+                result[key] = counts_rule_record(validated_parked(key, entry))
             except (PersistenceError, ValueError, OverflowError, TypeError):
                 try:
                     head, unit, slot = _route_fields(key, entry, "parked record")
@@ -387,6 +460,7 @@ def _load_to(l):
     for key in ("fed_mm", "run_mm", "start_back_mm"):
         if getattr(l, key, None) is not None:
             entry[key] = getattr(l, key)
+    entry["counts"] = PARKED_COUNTS_RULE      # RB-34 (M2): its distances follow the smaller/larger counting rule
     return entry
 
 
@@ -546,6 +620,9 @@ def from_document(doc: Dict[str, Any]) -> RuntimeState:
             cause = cause if cause in LOAD_CAUSES and evidence in (Evidence.IN_TRANSIT, Evidence.IN_TRANSIT_OUT) \
                 else None
             moving = evidence in (Evidence.IN_TRANSIT, Evidence.IN_TRANSIT_OUT)
+            # RB-34 (M2): a record written before the smaller/larger rule (no "counts": 2) learned run_mm and
+            # start_back_mm from the encoder alone: the record stands, those two eject-side bounds are dropped
+            counted = l.get("counts") == PARKED_COUNTS_RULE and type(l.get("counts")) is int
 
             def mm(key, allowed):
                 # RB-25C: a malformed distance, or one on a record kind this build never writes it on, is
@@ -559,9 +636,9 @@ def from_document(doc: Dict[str, Any]) -> RuntimeState:
                                 _dest_from(l["destination"]) if l.get("destination") else None,
                                 _ident_from(l["identity"]) if l.get("identity") else None,
                                 evidence, cause,
-                                mm("fed_mm", moving),
-                                mm("run_mm", l["state"] == "loaded" and not moving),
-                                mm("start_back_mm", l["state"] == "loaded" and not moving))
+                                mm("fed_mm", moving and counted),
+                                mm("run_mm", l["state"] == "loaded" and not moving and counted),
+                                mm("start_back_mm", l["state"] == "loaded" and not moving and counted))
         unit_names = {}
         for entry in doc.get("units", []):
             unit_names[entry["id"]] = str(entry.get("name", ""))

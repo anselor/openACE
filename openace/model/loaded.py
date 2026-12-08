@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, Optional
 
 from ..domain.identity import FilamentIdentity
-from ..domain.purge_rule import normalise_colour, status_colour
+from ..domain.purge_rule import is_clear, normalise_colour, status_colour
 from .topology import Destination
 
 
@@ -49,12 +49,14 @@ def last_through_record(identity: Optional[FilamentIdentity]) -> dict:
 
 
 def last_through_status(record: Optional[dict]) -> dict:
-    """`openace_ui.heads[].last_through`: JSON only; all null and `known: false` when unknown."""
+    """`openace_ui.heads[].last_through`: JSON only; all null and `known: false` when unknown. COLOR-01:
+    `color` is "#RRGGBB" and `transparent` says clear (false when the colour alone is unknown)."""
     if record is None:
-        return {"material": None, "color": None, "additional_colors": None, "appearance": None,
-                "nozzle_temp": None, "known": False}
+        return {"material": None, "color": None, "transparent": None, "additional_colors": None,
+                "appearance": None, "nozzle_temp": None, "known": False}
     return {"material": record.get("material"), "color": status_colour(record.get("color")),
-            "additional_colors": ["#" + c for c in record.get("additional_colors") or []],
+            "transparent": is_clear(record.get("color")),
+            "additional_colors": [status_colour(c) for c in record.get("additional_colors") or []],
             "appearance": record.get("appearance"), "nozzle_temp": record.get("nozzle_temp"), "known": True}
 
 
@@ -219,7 +221,8 @@ class LoadedRegistry:
                    low_mm: Optional[float] = None, approx: bool = False, clean: bool = False,
                    back_mm: Optional[float] = None, from_mm: Optional[float] = None, clear: bool = False,
                    cmd_mm: Optional[float] = None, p1_net_back: Optional[float] = None,
-                   from_hi_mm: Optional[float] = None, unproven: bool = False):
+                   from_hi_mm: Optional[float] = None, unproven: bool = False,
+                   back_hi_mm: Optional[float] = None):
         """Persisted at once (before the next motion). Returns the owner's answer, as `mark_unknown`:
         True saved, False refused, None when nothing could save it. See persistence.validated_parked."""
         if out_mm is not None:
@@ -252,6 +255,11 @@ class LoadedRegistry:
         if p1_net_back:
             # RB-28 P1: kept only by identification's own writes; any other move rewrites the record.
             entry["p1_net_back"] = max(0.0, float(p1_net_back))
+        if "back_mm" in entry and back_hi_mm is not None and float(back_hi_mm) > entry["back_mm"]:
+            # RB-34: the larger ACE count of the same withdrawal (near-rest and eject uses only)
+            entry["back_hi_mm"] = float(back_hi_mm)
+        # RB-34 (N3): written under the smaller/larger counting rule (see persistence.counts_rule_record)
+        entry["counts"] = 2
         key = destination_key(d)
         if self._parked.get(key) == entry:
             return None

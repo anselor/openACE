@@ -2,6 +2,7 @@
 from typing import Dict, Optional
 
 from .. import __version__
+from ..domain.purge_rule import is_clear, opaque_part
 from ..model.loaded import FilamentIdentity, HeadLoad
 from ..model.topology import Destination
 from .config_model import OpenACEConfig
@@ -18,7 +19,9 @@ def _dest(d: Optional[Destination]):
 def _ident(i: Optional[FilamentIdentity]):
     if i is None:
         return None
-    return {"material": i.material, "color": i.color, "nozzle_temp": i.nozzle_temp, "bed_temp": i.bed_temp,
+    # COLOR-01: `color` is "" or "#RRGGBB" (never the clear byte); `transparent` says clear filament.
+    return {"material": i.material, "color": opaque_part(i.color), "transparent": is_clear(i.color),
+            "nozzle_temp": i.nozzle_temp, "bed_temp": i.bed_temp,
             "name": i.display_name(), "vendor": i.vendor, "line": i.line, "color_name": i.color_name,
             "spool_id": i.spool_id, "weight": i.weight, "source": i.source}
 

@@ -112,7 +112,8 @@ def test_completed_backoff_uses_shared_guarded_idle_stop_confirmation(rig):
         return original(unit,slot,sub,assist=assist)
     c._confirmed_stop=confirmed
     out=live(c)._adaptive_backoff(d,'select-live',0,50)
-    assert out['reason']=='' and out['actual_mm']==50,out
+    # RB-34: credited by the smaller count (motor 48); the larger (decoder 50) is kept for the eject side
+    assert out['reason']=='' and out['actual_mm']==48 and out['high_mm']==50,out
     assert calls==[('ace0',1,'select-live:adaptive:0:backoff:stop',False)]
     assert not c.stop_pending.get('ace0')
 
@@ -516,7 +517,8 @@ def test_backoff_accepts_small_encoder_overshoot_on_long_rollback(rig):
     c,p,u,d=ready(rig)
     u.observed_reverse=dict(decoder_mm=-906,motor_length_mm=896,motor_steps=11073)
     out=live(c)._adaptive_backoff(d,'select-live',0,900,rollback=True)
-    assert out['reason']=='' and out['actual_mm']==906,out
+    # RB-34: accepted, credited by the smaller count (motor 896), the larger kept as high_mm
+    assert out['reason']=='' and out['actual_mm']==896 and out['high_mm']==906,out
 
 
 def test_fast_leg_feeds_most_of_the_remembered_route_in_one_command_then_hands_over(rig):

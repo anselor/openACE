@@ -13,7 +13,8 @@
         "name": "IC3D PLA Red",
         "spool_id": null,
         "temp": 220,
-        "vendor": "IC3D"
+        "vendor": "IC3D",
+        "transparent": false
       },
       "tools": [
         0
@@ -35,7 +36,8 @@
         "name": "Polymaker Matte PLA Charcoal Black",
         "spool_id": null,
         "temp": 220,
-        "vendor": "Polymaker"
+        "vendor": "Polymaker",
+        "transparent": false
       },
       "tools": [
         5
@@ -97,7 +99,8 @@
             "name": "eSUN PLA Green",
             "spool_id": null,
             "temp": 220,
-            "vendor": "eSUN"
+            "vendor": "eSUN",
+            "transparent": false
           },
           "head": "h1",
           "index": 0,
@@ -115,7 +118,8 @@
             "name": "ELEGOO PLA Teal",
             "spool_id": null,
             "temp": 220,
-            "vendor": "ELEGOO"
+            "vendor": "ELEGOO",
+            "transparent": false
           },
           "head": "h1",
           "index": 1,
@@ -133,7 +137,8 @@
             "name": "SUNLU PLA Grey",
             "spool_id": null,
             "temp": 220,
-            "vendor": "SUNLU"
+            "vendor": "SUNLU",
+            "transparent": false
           },
           "head": "h3",
           "index": 2,
@@ -142,7 +147,18 @@
           ]
         },
         {
-          "filament": null,
+          "filament": {
+            "bed": 0,
+            "color": "#FFFFFF",
+            "color_name": "Clear",
+            "line": "",
+            "material": "PLA",
+            "name": "Generic PLA Clear",
+            "spool_id": null,
+            "temp": 210,
+            "transparent": true,
+            "vendor": "Generic"
+          },
           "head": "h1",
           "index": 3,
           "tools": [

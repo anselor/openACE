@@ -206,7 +206,7 @@ def test_run_start_back_and_routes_survive_a_restart(rig):
 def test_rb25c_fields_validate(rig):
     from openace.model.persistence import PersistenceError, validated_slot_distance
     good = {"head": "h0", "unit": "ace0", "slot": 0, "hub_mm": None, "head_mm": None, "fingerprint": "x",
-            "clear_mm": 1200, "reach_mm": 1300}
+            "clear_mm": 1200, "reach_mm": 1300, "counts": 2}      # RB-34: as this build writes it
     assert validated_slot_distance("h0<-ace0:0", good)["clear_mm"] == 1200
     for bad in ({"clear_mm": 5}, {"reach_mm": "far"}, {"clear_mm": 1200.5}):
         with pytest.raises(PersistenceError):
@@ -235,8 +235,9 @@ def test_steps_past_the_plan_stop_at_092_of_a_bound_from_rest(rig):
     assert c._occupant_bound(A, recipe)[1] == "rest_run", c._occupant_bound(A, recipe)
     assert abs(recipe["rb25c_cap"] - 0.92 * load.run_mm) < 1, (recipe["rb25c_cap"], load.run_mm)
     assert withdrawn <= recipe["rb25c_cap"] + 1, withdrawn
-    # it got there (the steps ran to the 0.92 cap): without the share it would have gone further
-    assert withdrawn >= recipe["rb25c_cap"] - 105, (withdrawn, recipe["rb25c_cap"])
+    # it got there (the steps ran to the 0.92 cap): without the share it would have gone further. RB-34: U is
+    # judged on the larger count (here the motor), so it is that count that reaches the cap
+    assert float(recipe["rb25c_w_max"]) >= recipe["rb25c_cap"] - 105, (recipe["rb25c_w_max"], recipe["rb25c_cap"])
     assert tube.lowest[0] > -100 and 0 not in tube.out_of_unit, tube.lowest   # the occupant (A) stays in
 
 
@@ -311,11 +312,11 @@ def test_run_and_fed_survive_a_restart(rig):
     doc = ast.literal_eval(repr(to_document(store.snapshot())))
     doc["loads"] = {"h0": {"state": "loaded", "destination": {"head": "h0", "unit": "ace0", "slot": 1},
                            "identity": None, "evidence": "toolhead_sensor", "run_mm": 1070.0,
-                           "start_back_mm": 900.0}}
+                           "start_back_mm": 900.0, "counts": 2}}     # RB-34 M2: as this build writes it
     state = from_document(ast.literal_eval(repr(doc)))
     assert state.loads["h0"].run_mm == 1070.0 and state.loads["h0"].start_back_mm == 900.0
     doc["loads"] = {"h0": {"state": "unknown", "destination": {"head": "h0", "unit": "ace0", "slot": 1},
-                           "identity": None, "evidence": "in_transit", "fed_mm": 140.0}}
+                           "identity": None, "evidence": "in_transit", "fed_mm": 140.0, "counts": 2}}   # RB-34 rev 3c
     state = from_document(ast.literal_eval(repr(to_document(from_document(doc)))))
     assert state.loads["h0"].fed_mm == 140.0
 

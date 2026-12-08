@@ -8,7 +8,7 @@ import math
 from dataclasses import dataclass
 from typing import Optional
 
-from ..domain.purge_rule import material_base, normalise_colour, purge_rule
+from ..domain.purge_rule import is_clear, material_base, normalise_colour, purge_rule
 
 
 @dataclass(frozen=True)
@@ -77,8 +77,10 @@ class PurgeMixin:
             else:
                 before = (old or {}).get("material") or "unknown"
                 after = new["material"] or "unknown"
-                words = "colour formula, %s" % ("same %s" % after if found["material_mm3"] == 0
-                                                 else "%s to %s" % (before, after))
+                clear = is_clear((old or {}).get("color")) or is_clear(new["color"])
+                words = "colour formula, %s%s" % ("clear, " if clear else "",
+                                                   "same %s" % after if found["material_mm3"] == 0
+                                                   else "%s to %s" % (before, after))
             if why:
                 words += " (%s)" % why
             multiplier = self._openace_multiplier(head)

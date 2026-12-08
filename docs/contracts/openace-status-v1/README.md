@@ -19,6 +19,19 @@ No timestamps, counters or diagnostics. Temperatures are whole degrees C. Source
 `ace0:1` (unit id, slot index from 0) or `external:h0` (a hand-fed head). Never parse `message` text;
 branch on `code`. Absent optional keys mean "not applicable", not "unknown".
 
+### Colours (COLOR-01, 2026-12-08)
+
+Every filament `color` in every object is `""` (none) or `"#RRGGBB"`, never more digits; null where a
+field says so. Beside it, `transparent` (bool) says the filament is clear: Orca's alpha 0. `transparent` is
+false whenever the colour is empty or unknown; it is null only in a `last_through` whose `known` is false.
+For clear filament `color` is the recorded RGB (normally `#FFFFFF`): a screen that ignores `transparent`
+draws white. Draw a clear swatch (never solid white) and say "Clear" where text shows the colour.
+To record clear, send `COLOR=FFFFFF00` (the RGB plus `00`); any 6-digit `COLOR` records an opaque colour,
+so a screen that sends back the status `color` of a clear slot must add `00` while `transparent` is true.
+The same pair is in `printer.openace` `inventory` and `loaded[].identity` (`docs/commands.md`).
+Published `lane_data` (for Orca) carries `#RRGGBB00` for clear. Examples: slot A4 of `openace_ui.idle.json`
+(generated) and slot A4 of `openace_editor.live.json`.
+
 ### Labels: what a person sees
 
 People do not see `ace0` or `ace0:1`. Each registered unit has a display **letter** (`"A"`, `"B"`, ...)
@@ -44,9 +57,9 @@ the labels ("ACE A is disconnected", "Slot A2 is not feeding").
 | `features` | list of strings | What this build supports beyond the base contract: `"slot_position"` (`units[].slots[].position`), `"jog"` (`OPENACE_JOG`), `"unit_remove_unmap"` (`OPENACE_UNIT_REMOVE UNIT= UNMAP=1`), `"labels"` (unit letters and slot labels: `units[].label`, `units[].slots[].label`, `heads[].source_label`, and `label` on `openace_editor` units and candidates), `"feed_unit"` (a head's `feed` and `contents` say `unit`, not `ace`, and the maintenance commands are `OPENACE_UNIT_RETRACT` / `OPENACE_UNIT_FEED`; a screen built for this must not pair with a build that lacks it), `"adopt_unit"` (`tool_maps.adopt_unit`, `OPENACE_UNIT_ADOPT` and `slots` on `openace_editor.candidates[]`). `"tip_profiles"` (openACE shapes its own tips: `units[].slots[].tip_profile`, `heads[].tip_profile`, `printer.openace.tip_shaping` and the `OPENACE_TIP_*` commands; see "Tip shaping" below). `"step_message"` (a running `openace_progress.operation.message` is the current step in labels, with `step` its key; `""` = show the active phase's name). `"preload"` (PRELOAD-01, 2026-12-06: `OPENACE_LOAD_DIRECT HEAD= GRIPPED=<mm> [ID=] [ORIGIN=preload]` loads a hand-fed head the screen already gripped, reported in `openace_progress` with `kind` `load_direct`; a screen grips only when this is listed). Show a control only when its name is present; an absent key or name means not supported. |
 | `job` | object | `active`: a print owns routing. `paused_tool`: the tool RESUME will retry, or null. `resuming`: null, or where an accepted RESUME is: `"filament"` while openACE retries or re-selects filament, then `"printer"` while the printer's own resume heats and returns to the print; null again when the file is running or the resume failed (feature `job_resuming`). `tools`: the ACTIVE print's map (same row shape as `tools`), present only while a job is active; it can differ from the configured map. |
 | `units[]` | list | `id`, `label` (the unit's display letter, `"A"`), `name`, `connected`, `dryer` (has one), `unidentified` (bool: the unit has records but no recorded firmware UID, so it cannot tell whether an attached ACE is it; offer Remove), `error` (why the unit is not connected, in labels, e.g. `"waiting: another ACE is being identified on its USB connection"`; `null` when there is nothing to say), `slots[]`. |
-| `units[].slots[]` | list | `index`, `label` (`"A2"`: the unit's letter and the 1-based slot number), `present` (true / false / null = unknown or unit disconnected), `head` (the physical head this slot's tube goes to, or null; independent of any tool), `position` (feature `slot_position`, see below), `tip_profile` (feature `tip_profiles`: the tip profile chosen for this slot, or null), and the filament summary `material`, `color`, `name`, `vendor`, `temp`. |
+| `units[].slots[]` | list | `index`, `label` (`"A2"`: the unit's letter and the 1-based slot number), `present` (true / false / null = unknown or unit disconnected), `head` (the physical head this slot's tube goes to, or null; independent of any tool), `position` (feature `slot_position`, see below), `tip_profile` (feature `tip_profiles`: the tip profile chosen for this slot, or null), and the filament summary `material`, `color`, `transparent`, `name`, `vendor`, `temp` (see Colours below). |
 | `heads[]` | list | `id`, `feed` (`unit` when a filament unit slot is assigned to the head, `direct` when it is fed by hand; was `ace` before 2026-11-28), `state`, `source`, `source_label` (`"A2"` when `source` is a unit slot; null for a hand-fed head or no source), `sensor` (head filament sensor: true / false / null), `can`, and the filament summary of what it holds. |
-| `heads[].last_through` | object | PURGE-02 (2026-12-05): the filament last through this head's nozzle, which its next load purges from: `{material, color ("#RRGGBB"), additional_colors (list of "#RRGGBB"), appearance, nozzle_temp, known}`. Kept through an unload (the residue is still in the nozzle). Unknown (filament openACE did not load, a record that could not be saved, or none yet): every field null and `known` false. |
+| `heads[].last_through` | object | PURGE-02 (2026-12-05): the filament last through this head's nozzle, which its next load purges from: `{material, color ("#RRGGBB"), transparent, additional_colors (list of "#RRGGBB"), appearance, nozzle_temp, known}` (`transparent` is null only when `known` is false). Kept through an unload (the residue is still in the nozzle). Unknown (filament openACE did not load, a record that could not be saved, or none yet): every field null and `known` false. |
 | `heads[].state` | string | `loaded`, `empty`, `in_transit` (a change is under way or was interrupted; `source` names the only filament that can be in the head; a load of a measured (RB-25) slot that failed after pulling its filament back, with the head sensor reading clear and the slot's position known within a narrow range, leaves the head `empty`, 2026-12-02), `unknown`. |
 | `heads[].can` | list | Actions the backend will accept for this head now. `["load", "unload"]` for an ACE-fed `in_transit` head (a Load of the same slot feeds it on; a Load of any other slot of the head first brings the interrupted filament back and withdraws it clear of the hub, then loads; Unload withdraws it); `["unload"]` for a `loaded` one whose sensor does not read clear; else `[]`. An `empty` head accepts a load as before (not listed here). This is the admission fact for a screen: do not also gate on the legacy `openace.loaded[].verified`. A load remembered across a restart is corroborated against the head sensor by openACE when the operation starts. |
 | `tools` | object | The CONFIGURED map: tool number (string) to `{head, source}`, plus `blocked` when the route cannot be selected now. `blocked` is omitted when usable. |
@@ -61,7 +74,7 @@ the labels ("ACE A is disconnected", "Slot A2 is not feeding").
 
 `slot_empty` attention is a standing condition derived from state (a head `in_transit` whose sensor reads filament while its ACE slot reads empty); it is published whoever started the operation that found it, and clears when the state no longer matches. Fixture: `openace_ui.slot_empty.json`.
 
-Live captures from the printer (2026-11-27), not generated: `openace_dryer.live.json` (dryer holding at 45 C), `openace_editor.live.json`.
+Live captures from the printer (2026-11-27), not generated: `openace_dryer.live.json` (dryer holding at 45 C), `openace_editor.live.json` (COLOR-01, 2026-12-08: `transparent` added to every `filament` and a clear filament put in slot A4 by hand, matching what the code now publishes).
 
 Fixtures: `openace_ui.idle.json`, `openace_ui.running.json` (a select in progress, head `in_transit`),
 `openace_ui.paused.json` (feed failed after retries, RESUME available), `openace_ui.disconnected.json`
@@ -229,7 +242,7 @@ it once, and moves it once more when the link comes back. Revisions only increas
 | `units.<id>` | `label` (the unit's display letter), `name`, `generation`, `connected`, `usb_serial`, `usb_path`, `device` (the accepted device identity), `observed_device` (what is on the connection now, as text), `replacement` (true only when the observed device is not the accepted one: offer Accept only then), `slots[]`. |
 | `units.<id>.slots[]` | `index`, `head` (physical assignment or null), `tools` (configured tools that use this slot: the routes a removal or reassignment affects), `filament`. |
 | `heads.<id>` | `feed`, `tools` (configured hand-fed tools on this head), `filament` (for a hand-fed head; null for an ACE-fed one). |
-| `filament` | null, or `material`, `color`, `name`, `vendor`, `line`, `color_name`, `temp`, `bed`, `spool_id`. |
+| `filament` | null, or `material`, `color`, `transparent`, `name`, `vendor`, `line`, `color_name`, `temp`, `bed`, `spool_id`. |
 | `candidates[]` | Result of the last `OPENACE_UNIT_SCAN`: `device`, `generation`, `usb_serial`, `usb_path`, `claimed_by`, `label` (for an unclaimed row, the letter the unit WOULD get if adopted now, i.e. the lowest free one; for a claimed row, its unit's letter), `slots` (int: how many slots the unit has; for an unclaimed row, the count it will have once adopted, so an adoption page draws exactly that many slot rows with indexes `0..slots-1`). |
 | `tools` | The configured map, as in `openace_ui`. |
 
@@ -242,7 +255,7 @@ optional (a console omits them). `EXPECT_CONTEXT=` and `ID=` are accepted and no
 
 | Edit | Command |
 |---|---|
-| Source identity | `OPENACE_SET_FILAMENT UNIT=<u> SLOT=<n> MATERIAL= COLOR=<RRGGBB> TEMP= [BED=] [VENDOR=] [LINE=] [COLOR_NAME=] [NAME=] [SPOOL_ID=]` (a slot needs no HEAD), or `HEAD=<h>` alone for a hand-fed head. `NAME` and the vendor/line/colour-name parts are alternatives. `TEMP_MIN`/`TEMP_MAX` are not stored yet. |
+| Source identity | `OPENACE_SET_FILAMENT UNIT=<u> SLOT=<n> MATERIAL= COLOR=<RRGGBB or RRGGBB00 for clear> TEMP= [BED=] [VENDOR=] [LINE=] [COLOR_NAME=] [NAME=] [SPOOL_ID=]` (a slot needs no HEAD), or `HEAD=<h>` alone for a hand-fed head. `NAME` and the vendor/line/colour-name parts are alternatives. `TEMP_MIN`/`TEMP_MAX` are not stored yet. |
 | Unit name | `OPENACE_RENAME_UNIT UNIT= NAME=` |
 | Unit adoption | `openace_editor.candidates` refreshes by itself every 10 s (`OPENACE_UNIT_SCAN` forces it); show Adopt for a row with `claimed_by: null`, then `OPENACE_UNIT_ADD UNIT=<new id> USB_SERIAL=<candidate.usb_serial>` (or `USB_PATH=`). A candidate is named by its `usb_serial` (or `usb_path`) from `openace_editor.candidates[]`; openACE binds by that identity itself, so a candidate that has gone away simply does not connect. |
 | Unit removal | `OPENACE_UNIT_REMOVE UNIT=<id> UNMAP=1`: unassigns the unit's slots and removes it, one command, no tool numbers. Refused only while a print is active, an operation is running, or a head still holds that unit's filament (the message names the head). Show the person which slots and heads are affected from `units.<id>.slots[]` before they confirm; there is no preview call and no session or revision to pass. After it returns, the unit is gone from `openace_ui.units`; if it is still there with no slots assigned, the second half failed and pressing Remove again finishes it. |

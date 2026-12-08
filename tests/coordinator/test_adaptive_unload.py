@@ -124,15 +124,16 @@ def test_cached_adaptive_clearance_uses_configured_adaptive_deadline(rig):
 def test_reverse_over_read_is_accepted_and_credited(rig):
     """Live 2026-09-20: a 1094 mm clearance read a few mm over, a 3 mm band rejected it, nothing was
     credited and the retry re-ran the whole clearance, pulling the filament out of the ACE. Operator
-    rule: over is accepted as is; only a shortfall of more than 10 mm earns a further move."""
+    rule: over is accepted; only a shortfall of more than 10 mm earns a further move. RB-34: the hub clearance
+    is credited by the smaller count, the larger is kept for the eject side (clearance_high_mm, rb25c_w_max)."""
     c, u, p, r = recipe(rig)
     u.observed_reverse = dict(decoder_mm=-24, motor_length_mm=20, motor_steps=240)
     assert not c._adaptive_retract_source(r, 'adaptive-1', 'adaptive-1:source:0', 20)
-    assert r['clearance_observed_mm'] == 24
+    assert r['clearance_observed_mm'] == 20 and r['clearance_high_mm'] == 24
     c, u, p, r = recipe(rig)
     u.observed_reverse = dict(decoder_mm=-35, motor_length_mm=20, motor_steps=240)
     assert not c._adaptive_retract_source(r, 'adaptive-2', 'adaptive-2:source:0', 20)
-    assert r['clearance_observed_mm'] == 35
+    assert r['clearance_observed_mm'] == 20 and r['clearance_high_mm'] == 35
 
 
 def test_source_slot_reporting_empty_stops_every_further_retract(rig, monkeypatch):

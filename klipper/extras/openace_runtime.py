@@ -712,6 +712,10 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
     def read_routes(destination, fingerprint):
         return host.store.read_slot_routes(destination, fingerprint)
 
+    def read_head_hi(destination, fingerprint):
+        """RB-34: the route by the larger ACE count (written through `save_distances(..., head_hi_mm=)`)."""
+        return host.store.read_slot_head_hi(destination, fingerprint)
+
     def save_routes(destination, fingerprint, clear_mm, reach_mm):
         """RB-25C: the same persist-first write as the distances; the rest-anchored distances are kept."""
         hub, head = host.store.read_slot_distances(destination, fingerprint)
@@ -740,6 +744,7 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
     }, sort_keys=True, default=str)
     config = CoordinatorConfig(read_slot_distances=read_distances, save_slot_distances=save_distances,
                                read_slot_routes=read_routes, save_slot_routes=save_routes,
+                               read_slot_head_hi=read_head_hi,
                                source_label=lambda d: slot_label(host.store.unit_letters, d.unit, d.slot),
                                slot_text=lambda unit_id, slot: slot_words(host.store.unit_letters, unit_id, slot),
                                hub_margin_mm=host.config.hub_margin_mm,

@@ -32,7 +32,7 @@ from .adaptive_flow import AdaptiveFlowMixin
 from .purge import PurgeMixin
 from .slot_distances import SlotDistanceMixin
 from .pair_bounds import PairBoundsMixin, is_pair_stop
-from .hub_check import HubCheckMixin, tip_walk
+from .hub_check import HubCheckMixin, row_sums, tip_reach_near, tip_walk
 from .assist import BufferAssistMixin
 from .assist_state import ASSIST_ENABLED
 from .recovery import RecoveryMixin
@@ -45,6 +45,13 @@ from .operations import Abort, Commit
 from .motion_executor import MotionExecutor, MotionTimeouts
 from .load_verification import VERIFY_FAILED, classify_load_verification, finish_load_report
 from ..interfaces.types import ASSIST_NONE, STOP_CONFIRMATION_UNKNOWN, STOP_CONFIRMED, STOP_CONFIRMING
+
+
+def _travel_high(result) -> float:
+    """RB-34: an edge feed's travel by the larger count (`travel_high_mm`), never below its smaller count."""
+    travel = float(getattr(result, "travel_mm", None) or 0.0)
+    high = getattr(result, "travel_high_mm", None)
+    return max(travel, float(high)) if isinstance(high, (int, float)) and math.isfinite(high) else travel
 
 
 @dataclass
@@ -94,6 +101,9 @@ class CoordinatorConfig:
     # RB-25C: (destination, fingerprint) -> (clear_mm, reach_mm); (destination, fingerprint, clear_mm, reach_mm)
     read_slot_routes: Optional[Callable] = None
     save_slot_routes: Optional[Callable] = None
+    # RB-34 (N2): (destination, fingerprint) -> head_hi_mm, the route by the larger ACE count (None when not
+    # learned); written through `save_slot_distances(..., head_hi_mm=)`
+    read_slot_head_hi: Optional[Callable] = None
     hub_margin_mm: int = D.HUB_MARGIN_MM
     shared_stall_band_mm: int = D.SHARED_STALL_BAND_MM   # RB-26: two slots' stalls this close: the shared tube
     source_label: Optional[Callable] = None     # destination -> "A2", for the learned-distance log lines
@@ -812,7 +822,8 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
         if case is None:
             return past, ""
         if case == "a" and source is not None and not source.is_direct:
-            head_mm = self._distances(source)[1]
+            # RB-34 (#99): the tail must be cleared from the whole route: the route by the larger count
+            head_mm = self._head_hi(source)
             if head_mm is None:
                 head_mm = self.config.path_clear_mm.get("%s:%d" % (source.unit, source.slot))
             if head_mm:
@@ -897,6 +908,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
             if recipe is not None and self._position(source)[0] == "rest":
                 # It is home: the incoming load must not roll it back again as the outgoing source.
                 record = self.loaded.parked(source) or {}
+                # RB-34 (#105): the clearance credit is far-side: the record's smaller count (`back_mm`)
                 recipe["clearance_observed_mm"] = max(float(recipe.get("clearance_observed_mm", 0.0) or 0.0),
                                                       float(record.get("back_mm") or 0.0), 1.0)
         return ""
@@ -919,8 +931,9 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
         if recipe is not None:
             # It is clear of the hub by its route's own clearance: the incoming load must not roll it
             # back again as the outgoing source.
+            # RB-34 (#106): credited by the withdrawal's smaller count
             recipe["clearance_observed_mm"] = max(float(recipe.get("clearance_observed_mm", 0.0) or 0.0),
-                                                  float(back), 1.0)
+                                                  float(back[0]), 1.0)
         return ""
 
     def _p3_probe(self, d, op, lost):
@@ -2254,31 +2267,19 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
         self._feed_mark = (rows, len(rows)) if isinstance(rows, list) else None
 
     def _fed_mm(self) -> float:
-        """Everything the last attempt's feed pushed forward, by the unit's own count."""
-        total = 0.0
-        for row in self._feed_rows():
-            for key in ("fast_leg", "probe", "nudge"):
-                part = row.get(key)
-                travel = part.get("travel_mm") if isinstance(part, dict) else None
-                if isinstance(travel, (int, float)) and math.isfinite(travel):
-                    total += max(0.0, float(travel))
-        return total
+        """Everything the last attempt's feed pushed forward, by the unit's own count (RB-34 #60: the smaller)."""
+        return row_sums(self._feed_rows())[0]
+
+    def _fed_hi_mm(self) -> float:
+        """RB-34 (#60): `_fed_mm` by the larger count."""
+        return row_sums(self._feed_rows())[1]
 
     def _fed_and_not_returned_mm(self, d, stage) -> float:
         """How much of the last attempt's feed is still out of the unit: what the feed pushed forward,
-        less what it pulled back itself, plus the capture's own feed when the attempt got that far."""
-        out = 0.0
-        for row in self._feed_rows(d):
-            for key in ("fast_leg", "probe", "nudge"):
-                part = row.get(key)
-                travel = part.get("travel_mm") if isinstance(part, dict) else None
-                if isinstance(travel, (int, float)) and math.isfinite(travel):
-                    out += max(0.0, float(travel))
-            for key in ("overfeed_retract", "backoff"):
-                part = row.get(key)
-                back = part.get("actual_mm") if isinstance(part, dict) else None
-                if isinstance(back, (int, float)) and math.isfinite(back):
-                    out -= max(0.0, float(back))
+        less what it pulled back itself, plus the capture's own feed when the attempt got that far. RB-34 (#61): it
+        sizes a pull-back, so it is near-side: the forward's smaller count less the reverse's larger."""
+        fwd_lo, _fwd_hi, _rev_lo, rev_hi = row_sums(self._feed_rows(d))
+        out = fwd_lo - rev_hi
         if stage != "feed":
             try:
                 out += float(self.printer.capabilities().heads[d.head].capture_mm or 0)
@@ -2336,25 +2337,35 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
             if not self._feed_rows(d):
                 self._rb27_after_pull_back(d, None, None)
                 return ""                # nothing on record for this attempt: nothing to bring back
-            forward = self._fed_mm() + (out - self._fed_mm() + self._own_reverse_mm(d) if stage != "feed" else 0.0)
+            # RB-34 (#62): the forward (plus the capture past the sensor) and the reverse as (lo, hi) pairs
+            cap = 0.0
+            if stage != "feed":
+                try:
+                    cap = float(self.printer.capabilities().heads[d.head].capture_mm or 0)
+                except Exception:
+                    cap = 0.0
+            forward = (self._fed_mm() + cap, self._fed_hi_mm() + cap)
             # What is left after the attempt's own pull-back is the share that pull-back leaves on
             # purpose (see PULL_BACK_FRACTION): only a real remainder is worth another move. On an RB-25
             # route that share is what `_rest_command_mm` left uncommanded, by the reverse reading: taking
-            # it as a remainder pulled the slot back past rest once per retry wherever the ACE under-reads
+            # it as a remainder pulled the slot back past rest once per retry wherever the ACE under-read (RB-34:
+            # the encoder and motor counts can disagree in either direction: RB-34, reverse 0.92 to 1.3
+            # measured on A4 2026-12-08; the credited count is the smaller)
             # reverse travel (RB-26: a third attempt found its slot out of the unit).
             fed = self._fed_mm()
             # The feed's own pull-back was commanded on its net forward (where the tip got), not on the sum
             # of its moves, which counts a re-push's second run over the same stretch twice.
-            net = tip_walk(self._feed_rows(d))[0] or fed
+            # RB-34 (#62): a pull-back is sized near-side (how far the tip got by the near walk)
+            net = tip_reach_near(self._feed_rows(d)) or fed
             intended = (net - self._rest_command_mm(net) + PULL_BACK_TOLERANCE_MM if self._rb25(d)
                         else 2 * (1 - PULL_BACK_FRACTION) * fed)
             if out < max(MIN_PULL_BACK_MM, intended):
-                self._rb27_after_pull_back(d, forward, forward - out)
+                self._rb27_after_pull_back(d, forward, self._own_reverse_pair(d))
                 return ""
             _serial, why = self._load_pull_back(d, op + ":retry_return", 0, out, self._adaptive_freeze(d))
             if not why:
                 # RB-27: measured both ways, so the next attempt's start is known as a range.
-                self._rb27_after_pull_back(d, forward, forward - self._fed_and_not_returned_mm(d, stage))
+                self._rb27_after_pull_back(d, forward, self._own_reverse_pair(d))
                 self._feed_settled()
             else:
                 self._rb27_after_pull_back(d, None, None)
@@ -2403,38 +2414,46 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
             arrival = getattr(self, "_rb27_arrival", None)
             attempt = getattr(self, "_rb25_attempt", None)
             _hub, head_mm = self._distances(d) if self._rb25(d) else (None, None)
+            # RB-34: the clearance withdrawal by its smaller and larger counts
+            withdrawn = float(recipe.get("clearance_observed_mm", 0.0) or 0.0)
+            withdrawn_hi = max(withdrawn, float(recipe.get("clearance_high_mm") or withdrawn))
             if head_mm is not None:
                 # rb26-review F1: the tip was AT the head's sensor, a known distance from rest: the next
                 # start is anchored there, not at start + travel (which carried an approximate start's
-                # width, and the capture-miss's extra travel, into every later attempt).
+                # width, and the capture-miss's extra travel, into every later attempt). RB-34 (#102): the
+                # anchor's low end by `head_mm`, its high end by `head_hi_mm`.
                 caps_mm = float(self.printer.capabilities().heads[d.head].capture_mm or 0) \
                     if stage != "feed" else 0.0
                 before = float(recipe.get("reverse_before_mm", 0.0) or 0.0)
-                self._rb27_after_pull_back(d, 0.0, float(recipe.get("clearance_observed_mm", 0.0) or 0.0),
-                                           anchor=float(head_mm) + caps_mm - before)
+                self._rb27_after_pull_back(d, 0.0, (withdrawn, withdrawn_hi),
+                                           anchor=(float(head_mm) + caps_mm - before,
+                                                   float(self._head_hi(d)) + caps_mm - before))
             elif arrival is not None and attempt is not None and arrival[0] == d and attempt[0] == d:
                 # RB-27: from the sensor (forward exact), less the capture and tip shaping (the extruder,
                 # counted as commanded), less the measured clearance withdrawal (a reverse reading).
                 caps_mm = float(self.printer.capabilities().heads[d.head].capture_mm or 0) \
                     if stage != "feed" else 0.0
                 before = float(recipe.get("reverse_before_mm", 0.0) or 0.0)
-                forward = (arrival[1] - attempt[1]) + caps_mm - before
-                self._rb27_after_pull_back(d, forward, float(recipe.get("clearance_observed_mm", 0.0) or 0.0))
+                forward = ((arrival[1] - attempt[1]) + caps_mm - before,
+                           max(arrival[1] - attempt[1], arrival[2] - attempt[2]) + caps_mm - before)
+                self._rb27_after_pull_back(d, forward, (withdrawn, withdrawn_hi))
             else:
                 self._rb27_after_pull_back(d, None, None)
             self._feed_settled()
         return str(why) if why else ""
 
     def _own_reverse_mm(self, d) -> float:
-        """What this attempt's own feed pulled back (its measured reverse readings)."""
-        total = 0.0
-        for row in self._feed_rows(d):
-            for key in ("overfeed_retract", "backoff"):
-                part = row.get(key)
-                back = part.get("actual_mm") if isinstance(part, dict) else None
-                if isinstance(back, (int, float)) and math.isfinite(back):
-                    total += max(0.0, float(back))
-        return total
+        """What this attempt's own feed pulled back (its measured reverse readings; RB-34 #63: the smaller)."""
+        return row_sums(self._feed_rows(d))[2]
+
+    def _own_reverse_hi_mm(self, d) -> float:
+        """RB-34 (#63): `_own_reverse_mm` by the larger count."""
+        return row_sums(self._feed_rows(d))[3]
+
+    def _own_reverse_pair(self, d):
+        """RB-34: (smaller, larger) of what this attempt's own feed pulled back."""
+        _fl, _fh, lo, hi = row_sums(self._feed_rows(d))
+        return lo, hi
 
     def _load_attempt(self, tool, d, ident, old, load_temp, op, unit, adaptive_sources, attempt, alt=0):
         """One load of `d` into its (empty) head: feed, capture, purge, commit. Returns the successful
@@ -2516,9 +2535,11 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
                     self.adaptive_status = {"state": "loading", "attempts": [], "source": str(d),
                                             "learned": None}
                 result = self._edge_feed( d, op)
+                result_hi = _travel_high(result)
                 if measures_travel(unit):
                     self.adaptive_status["attempts"].append(
                         {"source": str(d), "probe": {"travel_mm": float(result.travel_mm or 0.0),
+                                                     "high_mm": result_hi,     # RB-34 (#64)
                                                      "arrived": bool(result.ok),
                                                      # met resistance (RB-26 reads it): no progress
                                                      "contact": bool(not result.ok and (
@@ -2535,7 +2556,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
                             return _LoadFailure("feed", "%s; %s" % (result.reason, back))
                     return _LoadFailure("feed", result.reason)
                 if measures_travel(unit):
-                    self._note_head_arrival(d, result.travel_mm)
+                    self._note_head_arrival(d, result.travel_mm, result_hi)
             # I6: from arrival on, an inlet edge away from present is history the commit must see,
             # even when the level returns before the commit's own fresh read (N1).
             self._watch_inlet(d.head)
@@ -2857,6 +2878,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
         classes = feed.classes
         self.adaptive_status.setdefault("attempts", []).append(
             {"source": str(d), "fast_leg": {"mm": fast_mm, "speed": speed, "travel_mm": travel,
+                                            "high_mm": _travel_high(feed),          # RB-34 (#66)
                                             "arrived": feed.ok, "contact": feed.contact, "reason": str(feed.reason),
                                             "classes": sorted(classes), "command_count": len(feed.attempts)}})
         if feed.ok:
@@ -2885,7 +2907,8 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
         whether this one is really out of the way (Codex, 2026-09-26): `withdrawn_mm` measured back,
         `remaining_mm` still out, `command_count` issued, and `reason` when a command failed or showed
         no travel."""
-        summary = {"reason": "", "withdrawn_mm": 0.0, "remaining_mm": float(max(fed, 0)), "command_count": 0}
+        summary = {"reason": "", "withdrawn_mm": 0.0, "withdrawn_hi_mm": 0.0, "remaining_mm": float(max(fed, 0)),
+                   "command_count": 0}
         if not getattr(self.config, "adaptive_auto_retract", True):
             summary["reason"] = TypedFailure({FC.INSPECT}, "automatic retract is disabled")
             return summary
@@ -2919,8 +2942,11 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
                     {FC.NO_PROGRESS if isinstance(actual, (int, float)) and math.isfinite(actual) else FC.INSPECT},
                     "no measured reverse travel")
                 break
-            remaining -= float(actual)
+            remaining -= float(actual)       # RB-34 (#67): progress by the smaller count
             summary["withdrawn_mm"] += float(actual)
+            high = back.get("high_mm")
+            summary["withdrawn_hi_mm"] += max(float(actual), float(high)) if isinstance(high, (int, float)) \
+                and math.isfinite(high) else float(actual)
         summary["remaining_mm"] = max(0.0, remaining)
         summary["classes"] = sorted(classes_of(summary["reason"]))
         return summary
@@ -2929,6 +2955,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
         """Feed a single known source to its head's inlet with the ACE's auto-advance."""
         frozen = self._adaptive_freeze(d)
         forward, serial = 0.0, 0
+        forward_hi = 0.0          # RB-34 (#68): the larger count of `forward` (arrival far ends)
         learned = self._arrival_length(d) if self._rb25(d) else None
         if self._rb25(d) and not learned and self._longest_other_route(d):
             learned = max(float(self._longest_other_route(d)),
@@ -2949,10 +2976,11 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
         if why:
             return why
         forward += travel
+        forward_hi += max(travel, float((row or {}).get("high_mm") or travel))
         self._rb25c_fed_now(d)
         if arrived:
             self.adaptive_status["state"] = "arrived"
-            self._note_head_arrival(d, forward)
+            self._note_head_arrival(d, forward, forward_hi)
             return ""
         if contact:
             serial, why = self._load_pull_back(d, op, serial, forward, frozen)
@@ -2977,14 +3005,19 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
             self.adaptive_status["attempts"].append({"source": str(d), "probe": dict(obs)})
             if obs["reason"]:
                 return obs["reason"]
+            if self._closed(op):       # I4: a callback abort finished the operation while the probe ran
+                return self._closed(op)
             travel = obs.get("travel_mm")
             if travel is None or not math.isfinite(travel) or travel < 0:
                 return "load probe has no reliable measured forward travel"
             forward += travel
+            high = obs.get("high_mm")
+            forward_hi += max(travel, float(high)) if isinstance(high, (int, float)) and math.isfinite(high) \
+                else travel
             self._rb25c_fed_now(d)
             if obs["arrived"]:
                 self.adaptive_status["state"] = "arrived"
-                self._note_head_arrival(d, forward)
+                self._note_head_arrival(d, forward, forward_hi)
                 return ""
             if (obs.get("contact") and float(travel) < 10.0 and not self.adaptive_status.get("nudged")
                     and forward_left() >= 2):
@@ -3000,13 +3033,14 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
                                   total_override=ASSIST_NUDGE_MM, tail_override=0, timeout_override=30.0,
                                   command_limit=2, operation=self.operation_manager.handle(op))
                 serial += max(1, len(getattr(nudge, "attempts", None) or []) or 1)
+                nudge_hi = _travel_high(nudge)
                 self.adaptive_status["attempts"].append(
-                    {"source": str(d), "nudge": {"travel_mm": float(nudge.travel_mm or 0.0),
+                    {"source": str(d), "nudge": {"travel_mm": float(nudge.travel_mm or 0.0), "high_mm": nudge_hi,
                                                  "arrived": nudge.ok, "reason": str(nudge.reason),
                                                  "classes": sorted(nudge.classes)}})
                 if nudge.ok:
                     self.adaptive_status["state"] = "arrived"
-                    self._note_head_arrival(d, forward + float(nudge.travel_mm or 0.0))
+                    self._note_head_arrival(d, forward + float(nudge.travel_mm or 0.0), forward_hi + nudge_hi)
                     return ""
                 reason = nudge.reason or ""
                 # Track 1 (I3): typed. Only a measured shortfall (stalled, its two commands spent, or
@@ -3017,6 +3051,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
                     # it was, and move nothing further (Codex, 2026-09-27).
                     return "the nudge toward the %s inlet failed: %s" % (d.head, reason or "unknown")
                 forward += float(nudge.travel_mm or 0.0)
+                forward_hi += nudge_hi
                 self._rb25c_fed_now(d)
                 if float(nudge.travel_mm or 0.0) >= 10.0:
                     continue                     # it moves after all: the auto-advance carries on
@@ -3030,6 +3065,11 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
                     serial += max(1, int(back.get("command_count", 1) or 1)) - 1
                     withdrawn = float(back.get("withdrawn_mm", 0.0) or 0.0)
                     forward = max(0.0, forward - withdrawn)
+                    # RB-34: the far end less the smaller count (`withdrawn_mm` is the credited smaller count);
+                    # the near end less the larger
+                    withdrawn_hi = max(withdrawn, float(back.get("withdrawn_hi_mm") or withdrawn))
+                    forward = max(0.0, forward + withdrawn - withdrawn_hi)
+                    forward_hi = max(forward, forward_hi - withdrawn)
                     if withdrawn > 0:
                         self._progress("step", ("feed", None))   # backed off: feeding again (UX-11)
                         continue                 # it came back a little: push again from there
@@ -3042,7 +3082,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
                 limit = self.config.load_retries if retries is None else retries
                 if done < limit:
                     self.adaptive_status["load_retries"] = done + 1
-                    forward = 0.0
+                    forward = forward_hi = 0.0
                     continue
                 return ("%s met resistance before reaching the %s inlet on %d attempts; filament pulled back; "
                         "inspect the spool and path, then %s" % (self._label(d), d.head, done + 1,
@@ -3073,7 +3113,8 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
         if remaining <= PULL_BACK_TOLERANCE_MM and float(back.get("withdrawn_mm", 0.0) or 0.0) > 0:
             # Back to within the counters' own resolution: that IS all the way back. Live 2026-11-27,
             # three times in one day: "could not be pulled all the way back (1517 of 1519 mm)" ended a
-            # load over 2 mm the ACE cannot even measure (quantized counters, ~5 % under-read).
+            # load over 2 mm the ACE cannot even measure (quantized counters; the encoder and motor counts can
+            # disagree either way, RB-34: reverse 0.92 to 1.3 measured on A4, 2026-12-08).
             self._note_pulled_home(d)          # UX-11: evidence for the head's record if the load fails
             return serial, ""
         if back.get("reason") or remaining > 0:
@@ -3163,7 +3204,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
             lambda: self._presence(d.head, self.printer.capabilities().heads[d.head]),
             lambda: bool(self.stop_pending.get(d.unit)),
             lambda session, sub: self._measured_travel(d.unit, session, sub),
-            self._observation_record)
+            self._observation_record, lambda: self._label(d))
         self.edge_feed_status = {
             "op_id": op, "destination": str(d), "attempts": []}
 
@@ -3189,7 +3230,10 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
             self.clock.now, lambda: self._aborting(sub) or self._closed(sub),
             lambda: self._unit_identity(unit),
             lambda: self._unit_stop_refusal(d.unit),
-            lambda session, part: self._measured_travel(d.unit, session, part))
+            # RB-34 (F3, #108): capture is decoder-only (the extruder pulls while the ACE feeds; the driver cannot
+            # tell a capture feed from any other, so the core asks for the encoder count)
+            lambda session, part: self._measured_travel(d.unit, session, part, decoder_only=True),
+            lambda: self._label(d))
         return capture_feed(self.motion_executor, operation, unit, d, sub, plan, ports)
 
     def _slot_text(self, unit_id: str, slot: int) -> str:

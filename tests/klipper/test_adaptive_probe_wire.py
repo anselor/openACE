@@ -204,7 +204,9 @@ def test_rb32_retract_command_answers_a_short_pull_back_without_error(runtime_ri
     r,host,gcode,cmd=_rb32_retract(runtime_rig,tmp_path,300,(3569,300,-289))
     gcode.run(cmd)
     said=gcode.responses[-1]
-    assert said=='openace: A1 pull-back commanded 300 mm, observed 289 mm; stop confirmed', said
+    # RB-34 (L3): both counts, and which one is credited
+    assert said==('openace: A1 pull-back commanded 300 mm, observed 289 mm; stop confirmed '
+                  '(encoder 289 mm, motor 300 mm; the smaller is credited)'), said
     assert host.operation is None and not r['coordinator'].operation_manager.reservations.all()
 
 
@@ -212,7 +214,7 @@ def test_rb32_retract_command_full_length_answers_the_same_way(runtime_rig,tmp_p
     r,host,gcode,cmd=_rb32_retract(runtime_rig,tmp_path,50,(617,50,-50))
     gcode.run(cmd)
     said=gcode.responses[-1]
-    assert said=='openace: A1 pull-back commanded 50 mm, observed 50 mm; stop confirmed', said
+    assert said=='openace: A1 pull-back commanded 50 mm, observed 50 mm; stop confirmed (encoder 50 mm, motor 50 mm)', said
 
 
 @pytest.mark.parametrize('mm,telemetry', [(50,(617,50,0)),(300,(3704,300,-3))])

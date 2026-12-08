@@ -51,6 +51,7 @@ from openace.binding.commands import CORRUPT_STATE, NO_PERSISTENCE, Editor, Edit
 from openace.binding.unit_settings import UnitSettingsEditor
 from openace.binding.commands import EditResult as _UnitEditResult
 from openace.binding.ui_status import UiPublication, build_ui, same_filament_source, source_key, user_text
+from openace.domain.purge_rule import is_clear, opaque_part                        # noqa: E402
 from openace.binding.progress_status import ID_PATTERN, PHASE_STEPS, Progress, step_words
 from openace.binding.config_model import ConfigError, build_topology, parse_config, parse_paths, parse_unload_modes   # noqa: E402
 from openace.binding.target import FILAMENT_ROLES, resolve_target                    # noqa: E402
@@ -2773,8 +2774,9 @@ class OpenACE:
         def filament(ident):
             if ident is None:
                 return None
-            return {"material": ident.material or "", "color": ident.color or "",
-                    "name": ident.display_name() or "", "vendor": ident.vendor or "", "line": ident.line or "",
+            # COLOR-01: `color` is "" or "#RRGGBB"; `transparent` says clear filament.
+            return {"material": ident.material or "", "color": opaque_part(ident.color or ""),
+                    "transparent": is_clear(ident.color), "name": ident.display_name() or "", "vendor": ident.vendor or "", "line": ident.line or "",
                     "color_name": ident.color_name or "", "temp": int(ident.nozzle_temp or 0),
                     "bed": int(ident.bed_temp or 0), "spool_id": ident.spool_id}
 
@@ -3171,7 +3173,7 @@ class OpenACE:
         self._register("OPENACE_UNMAP_TOOL", self.cmd_UNMAP_TOOL, "Unassign a virtual tool")
         self._register("OPENACE_ASSIGN_SLOT", self.cmd_ASSIGN_SLOT,
                        "Say which head an ACE slot feeds (HEAD=none unassigns); openACE picks the tool number")
-        self._register("OPENACE_SET_FILAMENT", self.cmd_SET_FILAMENT, "Set filament identity for a slot or direct head (COLOR=RRGGBB without the hash: Klipper drops everything after a #)")
+        self._register("OPENACE_SET_FILAMENT", self.cmd_SET_FILAMENT, "Set filament identity for a slot or direct head (COLOR=RRGGBB, or RRGGBB00 for clear filament, without the hash: Klipper drops everything after a #)")
         self._register("OPENACE_RENAME_UNIT", self.cmd_RENAME_UNIT, "Set a unit display name")
         self._register("OPENACE_LOAD_DIRECT", self.cmd_LOAD_DIRECT,
                        "Prepare a directly-fed head for a filament you push in by hand (DONE=1 to confirm)")
@@ -4647,7 +4649,10 @@ class OpenACE:
         for t, d in sorted(st["default_tool_map"].items(), key=lambda kv: int(kv[0])):
             lines.append("T%s -> %s%s" % (t, d["head"], "" if d["unit"] is None else " %s:%d" % (d["unit"], d["slot"])))
         for k, i in sorted(st["inventory"].items()):
-            lines.append("filament %s: %s %s %dC" % (k, i["material"] or "-", i["color"] or "-", i["nozzle_temp"]))
+            # Labels, never ids ("filament A2:", owner rule); clear filament by name (COLOR-01).
+            lines.append("filament %s: %s %s %dC" % (self._relabel(k), i["material"] or "-",
+                                                     "clear" if i.get("transparent") else (i["color"] or "-"),
+                                                     i["nozzle_temp"]))
         for h, l in sorted(st["loaded"].items()):
             lines.append("loaded %s: %s %s (%s)" % (h, l["state"], l["destination"] or "", l["evidence"]))
         if st["ownership_conflicts"]:
@@ -8127,9 +8132,12 @@ class OpenACE:
             self.operation = None
         if not result["ok"]:
             raise gcmd.error("openace: " + result["reason"])
-        # RB-32: evidence only. Reverse counts under-read about 5 %, so a shortfall is not a verdict.
-        gcmd.respond_info("openace: %s pull-back commanded %d mm, observed %g mm; stop confirmed"
-                          % (slot_label(self.store.unit_letters, unit, slot), mm, result["actual_mm"]))
+        # RB-32: evidence only. The ACE's encoder and motor counts can disagree either way (RB-34: reverse
+        # under-reads to ~0.92 and over-reads to ~1.3 measured), so a shortfall is not a verdict. RB-34: both
+        # counts are reported, and which one is credited (the smaller).
+        gcmd.respond_info("openace: %s pull-back commanded %d mm, observed %g mm; stop confirmed%s"
+                          % (slot_label(self.store.unit_letters, unit, slot), mm, result["actual_mm"],
+                             _counts_words(result)))
 
     def cmd_UNIT_FEED(self, gcmd):
         """The counterpart of OPENACE_UNIT_RETRACT: the ACE alone pushes a slot forward, including a
@@ -8162,8 +8170,9 @@ class OpenACE:
             raise gcmd.error(self._say("openace: %s feed: %s" % (label, result["reason"])))
         early = (": it stopped early, %g mm short of the command" % (mm - result["actual_mm"])
                  if result.get("stopped_early") else "")
-        gcmd.respond_info("openace: %s feed commanded %d mm, observed %g mm; stop confirmed%s"
-                          % (label, mm, result["actual_mm"], early))
+        # RB-34: this is the route-measuring tool (H0): both counts, and which is credited (the smaller)
+        gcmd.respond_info("openace: %s feed commanded %d mm, observed %g mm; stop confirmed%s%s"
+                          % (label, mm, result["actual_mm"], early, _counts_words(result)))
 
     def cmd_ASSIST_OFF(self, gcmd):
         self._reconcile_print_state()
@@ -8377,7 +8386,7 @@ class OpenACE:
             if name in self._openace_registered:
                 continue
             if name == "SET_COLOR":
-                self._register(name, self.cmd_SET_COLOR, "Set a lane's filament colour (AFC form: LANE=openace_tool_<n> COLOR=RRGGBB)")
+                self._register(name, self.cmd_SET_COLOR, "Set a lane's filament colour (AFC form: LANE=openace_tool_<n> COLOR=RRGGBB, or RRGGBB00 for clear filament)")
             else:
                 self._register(name, self.cmd_SET_MATERIAL, "Set a lane's filament material (AFC form: LANE=openace_tool_<n> MATERIAL=)")
 
@@ -8390,7 +8399,8 @@ class OpenACE:
     def cmd_SET_COLOR(self, gcmd):
         tool, d = self._lane_destination(gcmd)
         if not (gcmd.get("COLOR", "") or "").strip():
-            raise gcmd.error("openace: COLOR is required (RRGGBB without the hash: Klipper drops everything after a #)")
+            raise gcmd.error("openace: COLOR is required (RRGGBB, or RRGGBB00 for clear filament, without the hash: "
+                             "Klipper drops everything after a #)")
         self._apply(gcmd, self._editor_call(gcmd, self.editor.patch_filament, d.head, d.unit, d.slot, None,
                                             gcmd.get("COLOR"), bool(gcmd.get_int("OVERRIDE", 0)), False))
 
@@ -8518,3 +8528,14 @@ class OpenACE:
 
 def load_config(config):
     return OpenACE(config)
+
+
+def _counts_words(result):
+    """RB-34 (L3): ' (encoder X mm, motor Y mm...)' when the unit reported both counts, else ''."""
+    encoder, motor = result.get("decoder_mm"), result.get("motor_mm")
+    if encoder is None or motor is None:
+        return ""
+    words = " (encoder %g mm, motor %g mm" % (encoder, motor)
+    if abs(float(encoder) - float(motor)) >= 1:
+        words += "; the smaller is credited"
+    return words + ")"

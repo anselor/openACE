@@ -181,7 +181,8 @@ ROUTE_DEFAULTS = {
         "route_slots": ("A1", "A2", "A4"),   # the slots H0 measures
         # H0 2026-12-07 on int-16, rest -> Head 2 sensor by the unit's count, from the owner's seat; the
         # smaller reading of two, rounded down to 25 mm: A1 1619/1632, A2 1652/1681, A4 1634 (later A4
-        # readings 1714/1787 started behind the seat: A4's reverse count under-reads).
+        # readings 1714/1787 started behind the seat; RB-34: A4's counts are not repeatable run to run and its
+        # reverse encoder over-reads to ~1.3, so the smaller count is credited).
         "route_mm": {"A1": 1600, "A2": 1650, "A4": 1625},
     },
 }

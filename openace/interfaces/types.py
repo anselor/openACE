@@ -206,7 +206,14 @@ class Observation:
 
     `op_id` is the motion operation that caused the travel, even when a stop ended it (the event carries
     that stop's id as `stop_op_id`). `travel_mm` is signed, + toward the head, and is only set when
-    `status == OBS_MEASURED`. `detail` is plain device evidence for diagnostics; core logic never reads it.
+    `status == OBS_MEASURED`.
+
+    RB-34: a unit with two counts (an ACE's filament encoder and motor) that can disagree either way reports
+    `travel_mm` as the SMALLER usable count (its magnitude; the credit for progress, hub clearance and
+    far-out ends) and `high_mm` as the LARGER (near-rest ends and eject bounds only). `decoder_mm` (signed)
+    and `motor_mm` (magnitude) are the raw counts, None when the unit has no such counter or the count was
+    unusable (`unusable_counts` names those, as plain str). A unit with one count leaves `high_mm` None
+    (read as |travel_mm|). `detail` is plain device evidence for diagnostics; core logic never reads it.
     """
     unit: str
     session: int
@@ -216,6 +223,11 @@ class Observation:
     travel_mm: Optional[float] = None
     reason: str = ""
     detail: Dict[str, Any] = field(default_factory=dict)
+    high_mm: Optional[float] = None
+    decoder_mm: Optional[float] = None
+    motor_mm: Optional[float] = None
+    unusable_counts: Tuple[str, ...] = ()
+    commanded_mm: Optional[float] = None      # RB-34: the move's commanded length, for the evidence line
 
     @property
     def measured(self) -> bool:

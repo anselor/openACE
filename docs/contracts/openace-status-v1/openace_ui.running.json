@@ -32,7 +32,8 @@
         "color": null,
         "known": false,
         "material": null,
-        "nozzle_temp": null
+        "nozzle_temp": null,
+        "transparent": null
       },
       "material": "PLA",
       "name": "IC3D PLA Red",
@@ -42,6 +43,7 @@
       "state": "loaded",
       "temp": 220,
       "tip_profile": null,
+      "transparent": false,
       "vendor": "IC3D"
     },
     {
@@ -58,7 +60,8 @@
         "color": "#008060",
         "known": true,
         "material": "PLA",
-        "nozzle_temp": 220
+        "nozzle_temp": 220,
+        "transparent": false
       },
       "material": "PLA",
       "name": "ELEGOO PLA Teal",
@@ -68,6 +71,7 @@
       "state": "in_transit",
       "temp": 220,
       "tip_profile": null,
+      "transparent": false,
       "vendor": "ELEGOO"
     }
   ],
@@ -123,6 +127,7 @@
           "present": true,
           "temp": 220,
           "tip_profile": null,
+          "transparent": false,
           "vendor": "eSUN"
         },
         {
@@ -136,6 +141,7 @@
           "present": true,
           "temp": 220,
           "tip_profile": null,
+          "transparent": false,
           "vendor": "ELEGOO"
         },
         {
@@ -149,6 +155,7 @@
           "present": false,
           "temp": 0,
           "tip_profile": null,
+          "transparent": false,
           "vendor": ""
         },
         {
@@ -162,6 +169,7 @@
           "present": null,
           "temp": 0,
           "tip_profile": null,
+          "transparent": false,
           "vendor": ""
         }
       ],

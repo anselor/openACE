@@ -350,19 +350,34 @@ class UnloadOnlyMixin:
         nothing is a bound spool or the end of the filament, not a reason to keep commanding."""
         unit = self.units[old.unit]
         total = 0.0
+        counts = [0.0, 0.0]            # RB-34 (M3): the encoder's and the motor's own sums (None once missing)
+        label = self._label(old) if hasattr(self, "_label") else "%s:%d" % (old.unit, old.slot)
+
+        def after():
+            """'N mm' (the smaller count, credited) and what each counter read."""
+            words = "%d mm" % total
+            if counts[0] is not None and counts[1] is not None:
+                words += " (encoder %d mm, motor %d mm)" % (counts[0], counts[1])
+            return words
         for step in range(self.TO_UNIT_MAX_STEPS):
             snap = unit.snapshot()
             slot = snap.slots[old.slot] if old.slot < len(snap.slots) else None
             if slot is not None and slot.present is False:
-                return "filament left the ACE (slot %s:%d reports empty) after %d mm" % (old.unit, old.slot, total)
+                return "filament left the ACE (slot %s reports empty) after %s" % (label, after())
             back = self._adaptive_backoff(old, op, 1000 + step, self.TO_UNIT_STEP_MM, rollback=True,
                                           require_clear=False, command_limit=1)
+            # RB-34: progress by the smaller usable count (`actual_mm`, lo)
             observed = float(back.get("actual_mm") or 0.0)
             total += observed
+            for i, key in enumerate(("decoder_mm", "motor_mm")):
+                value = back.get(key)
+                counts[i] = None if counts[i] is None or not isinstance(value, (int, float)) else counts[i] + value
             if back.get("reason") and observed < 10.0:
-                return "filament stopped moving at the ACE after %d mm (bound spool or filament end); pull it by hand" % total
+                return ("filament stopped moving at the ACE after %s (bound spool or filament end); pull it by hand"
+                        % after())
             if back.get("reason"):
-                return "retract to the ACE stopped after %d mm: %s" % (total, back["reason"])
+                return "retract to the ACE stopped after %s: %s" % (after(), back["reason"])
             if observed < 10.0:
-                return "filament stopped moving at the ACE after %d mm (bound spool or filament end); pull it by hand" % total
-        return "retract to the ACE reached its step limit after %d mm; slot still reports filament" % total
+                return ("filament stopped moving at the ACE after %s (bound spool or filament end); pull it by hand"
+                        % after())
+        return "retract to the ACE reached its step limit after %s; slot still reports filament" % after()

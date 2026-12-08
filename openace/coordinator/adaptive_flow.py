@@ -176,6 +176,10 @@ class AdaptiveFlowMixin:
         # How far each retreat took a source back beyond its own approach (the hub spring): the next
         # approach starts that much further back (RB-25: where a contact is, measured from rest).
         drift = {d: 0.0 for d in sources}
+        # RB-34: the same two tracks by the far-out reading (forward by the larger count, reverse by the smaller):
+        # `source_forward` / `drift` are the near side (forward lo, reverse hi), these the hub side.
+        source_forward_hi = {d: 0.0 for d in sources}
+        drift_hi = {d: 0.0 for d in sources}
         clear_commanded = 0
         serial = 0
         corrections = 0
@@ -249,12 +253,22 @@ class AdaptiveFlowMixin:
             _cap, step_cap = self._rb25c_cap(recipe) if (recipe and not initial) else (None, None)
             if step_cap is not None:
                 # RB-25C §3.4: a step past the plan never takes the occupant behind where its load started
-                # (on a bound from rest, only to 0.92 of it).
-                done = float(recipe.get("clearance_observed_mm", 0.0) or 0.0)
-                if done + mm > step_cap:
-                    mm = int(math.floor(step_cap - done))
-                    if mm < 5:
-                        return self._bound_reached_text(target, occupied, done)
+                # (on a bound from rest, only to 0.92 of it). RB-34 rev 3d (§6.3, B1): judged on the LARGER count's
+                # sum, each step sized so the larger count cannot pass the bound (the slot's highest reverse ratio).
+                from .pair_bounds import reverse_command_mm
+                room = float(step_cap) - float(recipe.get("rb25c_w_max") or 0.0)
+                sized = reverse_command_mm(room, self._r_max(occupied), main=False) if hasattr(self, "_r_max") \
+                    else (int(math.floor(room)) if room >= 5 else 0)
+                if not sized:
+                    done = float(recipe.get("clearance_observed_mm", 0.0) or 0.0)
+                    if not recipe.get("rb25c_bound_hit"):
+                        # S2: the first stop at the bound continues into probing (the incoming load is protected
+                        # by the swap pair's 80 mm rule); the occupant is not proven clear
+                        recipe["rb25c_bound_hit"] = True
+                        status["state"] = "probing"
+                        return ""
+                    return self._bound_reached_text(target, occupied, done)
+                mm = min(mm, int(sized))
             if clear_commanded + mm > self.config.adaptive_clearance_mm:
                 return "adaptive clearance budget exhausted; inspect the hub"
             serial += 1
@@ -269,15 +283,14 @@ class AdaptiveFlowMixin:
             serial += back.get("command_count", 1) - 1
             actual = back.get("actual_mm")
             if actual is not None:
+                # RB-34: hub clearance by the smaller count (lo, `actual_mm`); the larger (hi) separately
                 recipe["clearance_observed_mm"] = recipe.get("clearance_observed_mm", 0.0) + actual
                 status["rollback_mm"] = recipe["clearance_observed_mm"]
+                high = back.get("high_mm")
+                high = max(float(actual), float(high)) if high is not None else float(actual)
+                recipe["clearance_high_mm"] = float(recipe.get("clearance_high_mm") or 0.0) + high
                 # code review N1: the larger count of this withdrawal too (U is judged by it)
-                from .pair_bounds import reverse_counts
-                larger = 0.0
-                for move in back.get("attempts") or []:
-                    dec, mot = reverse_counts(move, None)
-                    larger += max(dec or 0.0, mot or 0.0)
-                recipe["rb25c_w_max"] = float(recipe.get("rb25c_w_max") or 0.0) + max(larger, float(actual))
+                recipe["rb25c_w_max"] = float(recipe.get("rb25c_w_max") or 0.0) + high
             if back["reason"]:
                 return back["reason"]
             if self._presence(target.head, caps) is not False:
@@ -328,8 +341,8 @@ class AdaptiveFlowMixin:
             if back["reason"]:
                 return back["reason"]
             elif actual is None or not math.isfinite(actual):
-                return ("%s:%d pre-clear %d mm has no measured reverse travel; inspect the path "
-                        "before advancing another source" % (source.unit, source.slot, preclear))
+                return ("%s pre-clear %d mm has no measured reverse travel; inspect the path "
+                        "before advancing another source" % (self._label(source), preclear))
             # Discovery has no inlet datum yet: do not put pre-clear into learned distance.
 
         # Known loaded A has already cleared the gears through the qualified unload recipe.
@@ -362,14 +375,20 @@ class AdaptiveFlowMixin:
                 travel, arrived, contact, why = self._fast_leg(source, op, serial, frozen[(source.unit, source.slot)])
                 if why:
                     return why
+                row = (self.adaptive_status.get("attempts") or [{}])[-1].get("fast_leg") \
+                    if isinstance(getattr(self, "adaptive_status", None), dict) else None
+                high = _high(row.get("high_mm") if isinstance(row, dict) else None, travel)
                 total_forward += travel
                 source_forward[source] += travel
-                self._pair_forward(pb, travel)
+                source_forward_hi[source] += high
+                self._pair_forward(pb, travel, high)
                 self._rb25c_fed_now(source)
                 if arrived:
                     self._adaptive_remember_forward(source, frozen[(source.unit, source.slot)], source_forward[source])
                     status["state"] = "arrived"
-                    self._adaptive_arrived(source, occupied, recipe, rb, source_forward[source] - drift[source],
+                    self._adaptive_arrived(source, occupied, recipe, rb,
+                                           (source_forward[source] - drift[source],
+                                            source_forward_hi[source] - drift_hi[source]),
                                            saved_clearance, extended_clearance)
                     return ""
                 fast_contact = contact
@@ -386,8 +405,9 @@ class AdaptiveFlowMixin:
             serial += max(1, observation.get("command_count", 1))-1
             status["attempts"].append({"source": str(source), "probe": dict(observation)})
             probe_travel = observation.get("travel_mm")
+            probe_high = _high(observation.get("high_mm"), probe_travel)   # RB-34: the larger count (far side)
             if source == target and isinstance(probe_travel, (int, float)) and math.isfinite(probe_travel):
-                self._pair_forward(pb, probe_travel)   # booked before anything can end the flow (review S4)
+                self._pair_forward(pb, probe_travel, probe_high)   # booked before anything can end the flow (review S4)
             why = self._adaptive_check(sources, frozen, op, deadline)
             if why:
                 return why
@@ -398,6 +418,7 @@ class AdaptiveFlowMixin:
                 return "adaptive probe has no reliable measured forward travel"
             total_forward += travel
             source_forward[source] += travel
+            source_forward_hi[source] += _high(probe_high, travel)
             self._rb25c_fed_now(source)
             if total_forward > self.config.adaptive_travel_mm:
                 return "adaptive forward-travel budget exhausted; inspect the filament paths"
@@ -424,7 +445,7 @@ class AdaptiveFlowMixin:
                     # Code review S3: inside the pair the withdrawal is the pair's own retreat (both counts, sized,
                     # back to the pair start) and its clearance check holds before the occupant steps again.
                     before = len(status["attempts"])
-                    _actual, why = self._pair_retreat(pb, op, deadline - self.clock.now(),
+                    _counts, why = self._pair_retreat(pb, op, deadline - self.clock.now(),
                                                       frozen[(source.unit, source.slot)], status["attempts"],
                                                       contact=False)
                     serial += max(0, len(status["attempts"]) - before - 1)
@@ -454,23 +475,26 @@ class AdaptiveFlowMixin:
                         return why
                     extended_clearance = True
                     source_forward[source] = 0.0
+                    source_forward_hi[source] = 0.0
                     continue
                 arrival = no_arrival_text(target.head, source_forward[source],
-                                          "%s:%d measured by the ACE encoder; expected arrival within %.0f mm"
-                                          % (source.unit, source.slot, expected))
+                                          "%s measured by the ACE (the smaller count); expected arrival within %.0f mm"
+                                          % (self._label(source), expected))
                 if withdrawn:
-                    return ("%s:%d fed %.0f mm without the %s inlet tripping (expected arrival within %.0f mm); "
+                    return ("%s fed %.0f mm without the %s inlet tripping (expected arrival within %.0f mm); "
                             "fed length retracted; %s" %
-                            (source.unit, source.slot, source_forward[source], target.head, expected, arrival))
-                return ("%s:%d fed %.0f mm without the %s inlet tripping (expected arrival within %.0f mm); "
+                            (self._label(source), source_forward[source], target.head, expected, arrival))
+                return ("%s fed %.0f mm without the %s inlet tripping (expected arrival within %.0f mm); "
                         "only %.0f mm came back (%s), so it may still be in the hub; inspect the hub. %s" %
-                        (source.unit, source.slot, source_forward[source], target.head, expected,
+                        (self._label(source), source_forward[source], target.head, expected,
                          withdrawal.get("withdrawn_mm", 0.0), withdrawal.get("reason") or "short", arrival))
             if observation["arrived"]:
                 self._adaptive_remember_forward(source, frozen[(source.unit, source.slot)], source_forward[source])
                 if source == target:
                     status["state"] = "arrived"
-                    self._adaptive_arrived(source, occupied, recipe, rb, source_forward[source] - drift[source],
+                    self._adaptive_arrived(source, occupied, recipe, rb,
+                                           (source_forward[source] - drift[source],
+                                            source_forward_hi[source] - drift_hi[source]),
                                            saved_clearance, extended_clearance)
                     return ""
                 # Discovery has identified A at the inlet, ahead of the gears. Immediately
@@ -501,22 +525,28 @@ class AdaptiveFlowMixin:
                                     + float(self.config.hub_spring_mm)))
             rb_target = rb is not None and source == target and not discovery and self._rb25(target)
             if rb_target and retreat >= 200 and pb is None:
-                # RB-25: the ACE under-reads reverse travel, so a long retreat asks for the share of it
-                # that brings the filament back to where it started, not ~5 % past it (review
-                # 2026-11-30: a full retreat plus its top-up pulled the slot out of its unit).
+                # RB-25: a long retreat asks for the share of it (`_rest_command_mm`) that brings the filament
+                # back to at or short of where it started, never past it, whichever way the ACE's counts err
+                # (RB-34 §2.5; review 2026-11-30: a full retreat plus its top-up pulled the slot out of its unit).
                 retreat = self._rest_command_mm(retreat)
             hub_point = None
             if (rb is not None and saved_clearance and source == target and not discovery
                     and rb.get("plan") == "hub"):
                 hub_point = self._hub_point(target)
+                # RB-34 M1: how far the short retreat must go is a far-side question: its forward by the larger
+                # count, less its reverse by the smaller (the far track), so the retreat clears the hub. Whether
+                # it stalled AT the hub stays a judgement on the near track (the far track carries each reverse
+                # under-read forward, which would move a stall that stays put away from the hub cycle by cycle).
+                approach_hi = source_forward_hi[source]
+                approach_hi_from_start = approach_hi - drift_hi[source]
                 if hub_point is not None and self._blocked_at_hub(target, approach_from_start):
                     # RB-25: blocked AT the hub, the incoming filament only has to go back clear of it
                     # (to its hub distance, plus the spring), not all the way to where it started:
                     # each 25 mm correction of the occupant is then a short push, not a whole route.
-                    contact = self._start_out(target) + approach_from_start
+                    contact = self._start_out(target) + approach_hi_from_start
                     short = contact - (hub_point - float(self.config.hub_margin_mm))
                     retreat = int(math.ceil(min(max(float(self.config.preclear_mm), short),
-                                                max(float(self.config.preclear_mm), approach))
+                                                max(float(self.config.preclear_mm), approach_hi))
                                             + float(self.config.hub_spring_mm)))
                 else:
                     hub_point = None
@@ -525,12 +555,15 @@ class AdaptiveFlowMixin:
                 # retreat is a request clipped by the same rule), at least `hub_margin_mm + hub_spring_mm` behind
                 # this contact by the smaller, before the occupant moves; disagreement is evidence only.
                 before = len(status["attempts"])
-                actual, why = self._pair_retreat(pb, op, deadline - self.clock.now(),
+                counts, why = self._pair_retreat(pb, op, deadline - self.clock.now(),
                                                  frozen[(source.unit, source.slot)], status["attempts"],
                                                  request=retreat if hub_point is not None else None)
                 serial += max(0, len(status["attempts"]) - before - 1)
                 if why:
                     return why
+                # RB-34 H2: the pair's retreat by both counts; the near track loses the larger (eject side)
+                lo, hi = counts
+                actual, actual_hi = float(lo), max(float(lo), float(hi))
             else:
                 # A retreat undoes this source's own approach; it is not clearance of the occupant and
                 # does not count against adaptive_clearance_mm (the cap on the departing filament).
@@ -544,9 +577,12 @@ class AdaptiveFlowMixin:
                     return back["reason"]
                 actual = back.get("actual_mm")
                 if actual is None or not math.isfinite(actual):
-                    return ("%s:%d retreat of %d mm has no measured reverse travel; inspect the path"
-                            % (source.unit, source.slot, retreat))
-                required = source_forward[source] + float(self.config.hub_spring_mm)
+                    return ("%s's retreat of %d mm has no measured reverse travel; inspect the path"
+                            % (self._label(source), retreat))
+                actual_hi = _high(back.get("high_mm"), actual)
+                # RB-34: the incoming filament must be back past its approach by the far-out reading: its forward
+                # by the larger count, the retreat credited by the smaller (`actual`)
+                required = source_forward_hi[source] + float(self.config.hub_spring_mm)
                 if hub_point is not None or rb_target:
                     required = min(required, retreat - 10.0)     # its own measured retreat (RB-25)
                 if occupied is not None and not discovery and actual < required:
@@ -563,20 +599,24 @@ class AdaptiveFlowMixin:
                     status["attempts"].append({"source": str(source), "backoff": more, "retreat_mm": rest})
                     extra = more.get("actual_mm")
                     if more["reason"] or extra is None or not math.isfinite(extra) or actual + extra < required:
-                        return ("%s:%d could not be pulled all the way back out of the hub (%.0f of %.0f mm); "
+                        return ("%s could not be pulled all the way back out of the hub (%.0f of %.0f mm); "
                                 "inspect the hub before anything else moves"
-                                % (source.unit, source.slot, actual + (extra or 0.0), required))
+                                % (self._label(source), actual + (extra or 0.0), required))
                     actual += extra
+                    actual_hi += _high(more.get("high_mm"), extra)
             if source == target:
-                self._note_target_retreat(target, actual)
-            drift[source] += max(0.0, actual - source_forward[source])
-            source_forward[source] = max(0.0, source_forward[source] - actual)
+                self._note_target_retreat(target, actual_hi)      # RB-34 H2: judged on the larger count
+            # RB-34: near side (forward lo less reverse hi), far side (forward hi less reverse lo)
+            drift[source] += max(0.0, actual_hi - source_forward[source])
+            source_forward[source] = max(0.0, source_forward[source] - actual_hi)
+            drift_hi[source] += max(0.0, actual - source_forward_hi[source])
+            source_forward_hi[source] = max(0.0, source_forward_hi[source] - actual)
             if discovery:
                 contacted.add(source)
                 if len(contacted) == len(candidates):
                     return ("all candidate sources stalled before the inlet; no occupant or shared-path "
                             "contact established; inspect " + ", ".join(
-                                "%s:%d" % (d.unit, d.slot) for d in candidates))
+                                self._label(d) for d in candidates))
                 cursor += 1
                 continue
             if occupied is None:
@@ -641,7 +681,8 @@ class AdaptiveFlowMixin:
         return rollback_source(mm)
 
     def _adaptive_arrived(self, target, occupied, recipe, rb, forward, saved_clearance, extended):
-        """The target reached the head's sensor: what the commit will learn."""
+        """The target reached the head's sensor: what the commit will learn. `forward`: (lo, hi), the net
+        forward by the near-side reading (forward lo less reverse hi) and by the far-out one (RB-34 row 51)."""
         self._note_head_arrival(target, forward)
         if occupied is None or recipe is None:
             return
@@ -683,3 +724,14 @@ class AdaptiveFlowMixin:
         if point is None:
             return approach <= margin + spring + 25.0
         return self._start_out(target) + approach <= point + spring + 25.0
+
+
+def _high(high, low):
+    """RB-34: a move's larger count, never below its smaller; the smaller when no larger was reported."""
+    try:
+        low = float(low)
+    except (TypeError, ValueError):
+        return 0.0
+    if isinstance(high, bool) or not isinstance(high, (int, float)) or not math.isfinite(high):
+        return low
+    return max(low, float(high))

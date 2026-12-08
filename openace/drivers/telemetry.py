@@ -5,6 +5,7 @@ import math
 
 from ..transport.session import ERR_TIMEOUT
 from ..interfaces.types import AssistUse, EventKind, Observation, OBS_MEASURED, OBS_REJECTED, OBS_UNMEASURED
+from .counts import combine_counts, torn_limit
 
 QUANTUM_MM = 1.2342
 STEPS_PER_MM = 12.34855
@@ -166,12 +167,19 @@ class TelemetryMixin:
         if record["start_written_at"] is None:
             record["reason"] = "start write time unavailable; attribution unverified"
             return
-        # Generous diagnostic envelope, NOT a mechanical travel allowance. Keep raw outliers.
+        # Generous diagnostic envelope, NOT a mechanical travel allowance and never a validity gate (RB-34:
+        # live 2026-12-08 A4's encoder read 389 mm for a 300 mm pull-back its motor counted 298, and this band
+        # rejected the move). The counts outside it are reported as evidence (plain str, for status JSON).
         envelope = requested + max(4 * QUANTUM_MM, requested * .25)
-        if (abs(record["decoder_mm"]) > envelope or abs(record["motor_length_mm"]) > envelope
-                or abs(record["motor_steps"]) > envelope * STEPS_PER_MM + 6):
-            record["valid"] = False
-            record["reason"] = "outside commanded envelope; attribution or counter value uncertain"
+        record["envelope_exceeded"] = [name for name, value, bound in (
+            ("decoder", record["decoder_mm"], envelope), ("motor_length", record["motor_length_mm"], envelope),
+            ("motor_steps", record["motor_steps"], envelope * STEPS_PER_MM + 6)) if abs(value) > bound]
+        torn = torn_limit(requested)
+        if (abs(record["decoder_mm"]) > torn or abs(record["motor_length_mm"]) > torn
+                or abs(record["motor_steps"]) > torn * STEPS_PER_MM + 6):
+            # A torn count is not classified (never promoted to a disagreement pattern); the observation
+            # credits only the usable counts (`combine_counts`).
+            record["reason"] = "a count past the torn-read limit; not classified"
             return
         # Diagnostic disagreement only: local encoders do not locate an obstruction.
         # Keep ±1mm ambiguous because int32 wire units round a physical encoder quantum.
@@ -217,8 +225,23 @@ class TelemetryMixin:
         why = self._observation_refusal(record, session)
         if why:
             return Observation(self.unit_id, session, slot, origin, OBS_REJECTED, reason=why, detail=detail)
+        counts = self._record_counts(record)
+        if not counts["usable"]:
+            return Observation(self.unit_id, session, slot, origin, OBS_REJECTED,
+                               reason="telemetry outside plausible motion envelope", detail=detail)
         return Observation(self.unit_id, session, slot, origin, OBS_MEASURED,
-                           travel_mm=float(record["decoder_mm"]), detail=detail)
+                           travel_mm=float(counts["travel_mm"]), detail=detail,
+                           high_mm=counts["high_mm"], decoder_mm=counts["decoder_mm"],
+                           motor_mm=counts["motor_mm"], unusable_counts=tuple(counts["unusable_counts"]),
+                           commanded_mm=_commanded(record))
+
+    @staticmethod
+    def _record_counts(record):
+        """RB-34: the move's two counts combined (`counts.combine_counts`). Assist slices are decoder-only."""
+        assist = record.get("kind") == "assisting"
+        return combine_counts(record["decoder_mm"], record["motor_length_mm"], record["motor_steps"],
+                              requested=None if assist else record.get("requested_mm"),
+                              done=record.get("completion") == EventKind.MOTION_DONE, decoder_only=assist)
 
     def _observation_refusal(self, record, session):
         uid = getattr(self.identity, "uid", None)
@@ -239,7 +262,10 @@ class TelemetryMixin:
                 or (record.get("kind") == "rollback" and not rollback)
                 or isinstance(requested, bool)
                 or (requested is None) != assist):
-            return "invalid completed directional telemetry"
+            # RB-34: say why (the driver's own reason when it marked the record invalid)
+            reason = record.get("reason") if record.get("valid") is not True else ""
+            return ("invalid completed directional telemetry: %s" % reason) if reason \
+                else "invalid completed directional telemetry"
         keys = ("decoder_mm", "motor_length_mm", "motor_steps", "start_written_at",
                 "read_requested_at", "received_at", "submitted_at")
         if any(isinstance(record.get(k), bool) or not isinstance(record.get(k), (int, float))
@@ -254,9 +280,24 @@ class TelemetryMixin:
             return "invalid wire telemetry fields"
         dec, motor, steps = record["decoder_mm"], record["motor_length_mm"], record["motor_steps"]
         # Only rejects garbage (torn) reads, never a real shortfall or overshoot (operator rule: any
-        # movement counts). Finite moves are also held to the driver's own `valid` envelope above.
-        limit = ((record["read_requested_at"] - record["start_written_at"]) * 100 + 50 if assist
-                 else requested * 2 + 50)
+        # movement counts). RB-34: a finite move's limit is applied per count (`combine_counts`): a torn
+        # count is reported and not credited, and the move is rejected only when nothing can be credited.
+        # The torn test runs before the direction test, so a torn decoder of the wrong sign is torn (N9).
+        if not assist:
+            counts = self._record_counts(record)
+            if not counts["usable"]:
+                logging.info("openace: telemetry outside the plausible envelope: decoder %s motor %s steps %s "
+                             "requested=%s rollback=%s", dec, motor, steps, requested, rollback)
+                return "telemetry outside plausible motion envelope"
+            # RB-34 L7: like the encoder (N9), a torn motor count is torn, not a wrong direction
+            torn = counts["unusable_counts"]
+            if (motor < 0 and "motor_length" not in torn) or (steps < 0 and "motor_steps" not in torn):
+                return "wrong telemetry direction"
+            usable_dec = counts["decoder_mm"]
+            if usable_dec is not None and ((rollback and usable_dec > 0) or (not rollback and usable_dec < 0)):
+                return "wrong telemetry direction"
+            return ""
+        limit = (record["read_requested_at"] - record["start_written_at"]) * 100 + 50
         if abs(dec) > limit or abs(motor) > limit or abs(steps) > limit * STEPS_PER_MM + 6:
             # Say what was read: live 2026-11-28 this ended a load attempt after a stall and the log
             # held nothing to judge it by.
@@ -271,9 +312,19 @@ class TelemetryMixin:
         return ""
 
 
+def _commanded(record):
+    value = record.get("requested_mm")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return abs(float(value))
+
+
 def _json_detail(record):
     """Plain evidence for diagnostics and the supervised worksheet; never read by core logic."""
     keys = ("generation", "kind", "direction", "assist_use", "requested_mm", "decoder_mm", "motor_length_mm",
             "motor_steps", "classification", "reason", "motor_encoder_pattern", "firmware")
-    return dict((k, record.get(k)) for k in keys
-                if isinstance(record.get(k), (str, int, float, type(None))))
+    detail = dict((k, record.get(k)) for k in keys
+                  if isinstance(record.get(k), (str, int, float, type(None))))
+    if isinstance(record.get("envelope_exceeded"), list):
+        detail["envelope_exceeded"] = [str(name) for name in record["envelope_exceeded"]]   # RB-34: list, never a set
+    return detail

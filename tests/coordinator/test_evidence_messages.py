@@ -43,7 +43,7 @@ def test_adaptive_overfeed_reports_distance_and_names_the_head_sensor(rig):
     probes[:] = [{'reason': '', 'travel_mm': 1500, 'arrived': False, 'contact': False}]
     why = c._adaptive_arrive(b, a, recipe, [a, b], 'swap')
     assert "filament did not reach the head sensor on h0 after 1500 mm without resistance" in why
-    assert "ace0:1 measured by the ACE encoder; expected arrival within" in why
+    assert "ace0:1 measured by the ACE (the smaller count); expected arrival within" in why
     assert "check the route/tube or the head sensor" in why
 
 

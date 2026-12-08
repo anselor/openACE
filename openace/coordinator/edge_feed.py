@@ -8,6 +8,7 @@ from .typed_failure import (OutcomeClass as C, TypedFailure, slot_presence_failu
                             telemetry_values, slot_reading, SLOT_EMPTY_CAUSES, SLOT_UNREADABLE_CAUSES,
                             TELEMETRY_CAUSES, DEVICE_ERROR_CAUSES)
 from .unit_caps import accepts_speed, measures_travel
+from .observations import move_counts
 
 # I5: an unreadable slot flag or configured inlet, read when nothing is moving, gets ONE re-read after
 # this bounded settle (track 1 decision table: <= 1 s). Motion never continues on the None itself.
@@ -17,7 +18,12 @@ UNREADABLE_SETTLE_S = 1.0
 class MotionProgress:
     """Observed-distance target; ten catch-ups and twice-target command ceiling.
 
-    Quantized counters (+/-1 mm, ~5 % under-read on retracts) cannot resolve small
+    Quantized counters (+/-1 mm) cannot resolve small remainders, and the ACE's encoder and motor counts can
+    disagree in either direction (reverse under-reads to about 0.92 and over-reads to about 1.3 measured, A4
+    2026-12-08; forward readings from one start varied by about 150 mm). RB-34: `observed` is the smaller
+    usable count (`lo`, progress and the far end); `observed_high` the larger (near/eject side only); the
+    encoder and motor sums are kept for the evidence text. A move with no filament evidence (a torn encoder
+    count) is recorded with `evidence=False`: neither progress nor its absence. Small
     remainders: a target is met once the shortfall is within 10 mm (over is accepted), no catch-up is
     smaller than min(MIN_COMMAND_MM, chunk), and commands under 5 mm are not judged for
     progress (progress = observed >= min(5 mm, 10 % of that command)). No length ratio
@@ -31,6 +37,9 @@ class MotionProgress:
         self.target = target
         self.chunk = chunk
         self.observed = 0.0
+        self.observed_high = 0.0
+        self.decoder_sum = 0.0          # None once a move lacked an encoder count
+        self.motor_sum = 0.0            # None once a move lacked a motor count
         self.commanded = 0
         self.commands = 0
         self.no_progress = 0
@@ -66,8 +75,18 @@ class MotionProgress:
             self.commanded += mm
         return mm
 
-    def record(self, requested, observed):
+    def record(self, requested, observed, high=None, decoder=None, motor=None, evidence=True):
+        """One move: `observed` its smaller usable count (lo), `high` its larger (hi; lo when None), `decoder`
+        and `motor` its raw magnitudes for the evidence text (None when not reported). `evidence` False (a torn
+        encoder count, RB-34 F2): the move counts against the budget only, never as progress or no-progress."""
         self.observed += observed
+        self.observed_high += max(observed, high) if high is not None else observed
+        if decoder is None and evidence:
+            decoder = observed          # a plain reading (a one-count unit, or a caller passing only the credit)
+        self.decoder_sum = None if self.decoder_sum is None or decoder is None else self.decoder_sum + abs(decoder)
+        self.motor_sum = None if self.motor_sum is None or motor is None else self.motor_sum + abs(motor)
+        if not evidence:
+            return
         if requested < 5:
             return  # below the counters' resolution: neither progress nor its absence
         self.no_progress = (self.no_progress + 1 if observed < min(5.0, requested * .1) else 0)
@@ -80,16 +99,34 @@ class MotionProgress:
             return frozenset((C.NO_PROGRESS,))
         return frozenset((C.BUDGET_EXHAUSTED,) + ((C.NO_PROGRESS,) if self.no_progress else ()))
 
+    def counts_text(self):
+        """RB-34 (M3): what the encoder and the motor each counted, for every no-progress text."""
+        encoder = self.decoder_sum if self.decoder_sum is not None else self.observed
+        text = "the ACE motor was commanded %g mm and its filament encoder measured %g mm" % (self.commanded, encoder)
+        if self.motor_sum is not None:
+            text += ", its motor %g mm" % self.motor_sum
+        return text
+
     def refusal(self, source):
         why = ("%d consecutive no-progress moves" % self.no_progress if self.no_progress >= self.STALL_MOVES
                else "catch-up budget exhausted")
         return TypedFailure(self.refusal_classes(),
                             "%s: %s; observed %g / target %g mm, commanded %g mm; "
                             "inspect spool/rewind or filament path; obstruction location not established "
-                            "(the ACE motor was commanded %g mm and its filament encoder measured %g mm; "
-                            "possible causes: %s)"
+                            "(%s; possible causes: %s)"
                             % (source, why, self.observed, self.target, self.commanded,
-                               self.commanded, self.observed, TELEMETRY_CAUSES))
+                               self.counts_text(), TELEMETRY_CAUSES))
+
+
+def _who(d, ports):
+    """The slot as a person names it (RB-34 L3: labels in user text, never the ace0:N id)."""
+    label = getattr(ports, "label", None)
+    if label is not None:
+        try:
+            return str(label())
+        except Exception:
+            pass
+    return "%s:%d" % (d.unit, d.slot)
 
 
 @dataclass
@@ -99,6 +136,8 @@ class EdgeFeedResult:
     attempts: List["FeedAttempt"]
     contact: bool = False
     travel_mm: float = None
+    travel_high_mm: float = None       # RB-34: the larger count's sum (near/eject side); travel_mm is the smaller
+    decoder_usable: bool = True        # RB-34 (N4/F2): False when any chunk had no usable encoder count
 
     @property
     def classes(self):
@@ -147,6 +186,7 @@ class EdgeFeedPorts:
     stop_pending: Callable[[], bool]
     measured_travel: Callable[[int, str], tuple]
     observation_record: Callable[[object], object]
+    label: Optional[Callable[[], str]] = None      # the slot's label for user text (A1); never the ace0:N id
 
 
 @dataclass(frozen=True)
@@ -164,6 +204,7 @@ class CaptureFeedPorts:
     unit_identity: Callable[[], str]
     stop_refusal: Callable[[], str]
     measured_travel: Callable[[int, str], tuple]
+    label: Optional[Callable[[], str]] = None      # the slot's label for user text (A1); never the ace0:N id
 
 
 @dataclass(frozen=True)
@@ -197,7 +238,10 @@ def edge_feed(executor, operation, destination, unit, plan, ports,
     caps = executor.printer.capabilities().heads[d.head]
     total, tail = plan.total_mm, plan.tail_mm
     attempts = []
-    observed_forward = [0.0]
+    observed_forward = [0.0]       # RB-34: the smaller usable count (lo): progress, far ends
+    observed_high = [0.0]          # the larger (hi): near/eject side only
+    encoder_motor = [0.0, 0.0]     # the raw encoder and motor sums, for the evidence text (None once missing)
+    evidence = [True]              # False once a chunk had no usable encoder count (no filament evidence)
 
     def fed():
         """What this feed has done so far, for the operator: commanded, and measured when measured."""
@@ -206,9 +250,13 @@ def edge_feed(executor, operation, destination, unit, plan, ports,
         # credited as completed or measured (track 1, 00-evidence 9).
         commanded = sum(a.length_mm for a in attempts if a.outcome != "rejected")
         completed = sum(a.length_mm for a in attempts if a.outcome == "done")
-        return "%d mm commanded, %d mm completed%s" % (
-            commanded, completed,
-            ", %.0f mm measured by the ACE encoder" % observed_forward[0] if telemetry else "")
+        measured = ""
+        if telemetry:
+            encoder = encoder_motor[0] if encoder_motor[0] is not None else observed_forward[0]
+            measured = ", %.0f mm measured by the ACE encoder" % encoder
+            if encoder_motor[1] is not None and abs(encoder_motor[1] - encoder) >= 1:
+                measured += " and %.0f mm by its motor" % encoder_motor[1]
+        return "%d mm commanded, %d mm completed%s" % (commanded, completed, measured)
 
     def publish():
         if on_status is not None:
@@ -216,7 +264,7 @@ def edge_feed(executor, operation, destination, unit, plan, ports,
 
     def result(ok, reason, contact=False):
         publish()
-        return EdgeFeedResult(ok, reason, attempts, contact, observed_forward[0])
+        return EdgeFeedResult(ok, reason, attempts, contact, observed_forward[0], observed_high[0], evidence[0])
 
     def fail(classes, reason, contact=False):
         return result(False, TypedFailure(classes, reason), contact)
@@ -407,11 +455,24 @@ def edge_feed(executor, operation, destination, unit, plan, ports,
                     why = "wrong encoder direction (encoder %g mm)" % decoder
                 if why:
                     values = telemetry_values(seen) or "no counters reported"
-                    entry.reason = ("feed telemetry invalid: %s; operator inspection required (%s:%d, %s; "
-                                    "possible causes: %s)" % (why, d.unit, d.slot, values, TELEMETRY_CAUSES))
+                    entry.reason = ("feed telemetry invalid: %s; operator inspection required (%s, %s; "
+                                    "possible causes: %s)" % (why, _who(d, ports), values, TELEMETRY_CAUSES))
                     return fail({C.INSPECT}, entry.reason)
-                observed_forward[0] += decoder
-                progress.record(length, decoder)
+                # RB-34: credit the smaller usable count; a chunk with an unusable encoder count (no filament
+                # evidence) is neither progress nor no-progress (F2): the loop ends on its budget, never contact
+                counts = move_counts(seen)
+                lo = counts.lo if counts is not None else abs(decoder)
+                hi = counts.hi if counts is not None else lo
+                usable = counts.decoder_usable if counts is not None else True
+                dec = counts.decoder if counts is not None and counts.decoder is not None else (decoder if usable else None)
+                motor = counts.motor if counts is not None else None
+                observed_forward[0] += lo
+                observed_high[0] += hi
+                encoder_motor[0] = None if encoder_motor[0] is None or dec is None else encoder_motor[0] + abs(dec)
+                encoder_motor[1] = None if encoder_motor[1] is None or motor is None else encoder_motor[1] + motor
+                if not usable:
+                    evidence[0] = False
+                progress.record(length, lo, hi, dec, motor, evidence=usable)
             publish()
             reading = inlet()
             if reading is None:
@@ -433,10 +494,10 @@ def edge_feed(executor, operation, destination, unit, plan, ports,
                             "unstable on %s (arrival edge seen, then clear after the stop, %s; possible "
                             "causes: the filament tip at the switch point, or the head sensor)" % (d.head, fed()))
             if telemetry and progress.no_progress >= progress.STALL_MOVES:
-                entry.reason = progress.refusal("%s:%d feed" % (d.unit, d.slot))
+                entry.reason = progress.refusal("%s feed" % _who(d, ports))
                 return result(False, entry.reason, contact=True)
         if telemetry and on_attempt is None and not progress.done:
-            return result(False, progress.refusal("%s:%d feed" % (d.unit, d.slot)))
+            return result(False, progress.refusal("%s feed" % _who(d, ports)))
         return fail({C.NO_ARRIVAL}, "edge feed ended before the inlet sensor saw filament; distance budget "
                     "exhausted; %s" % no_arrival_text(
                         d.head, observed_forward[0] if telemetry
@@ -466,7 +527,7 @@ def capture_feed(executor, operation, unit, d, sub, plan, ports):
     while (not progress.done) if measured else commands == 0:
         amount = progress.next_mm() if measured else mm
         if not amount:
-            return result(False, progress.refusal("%s:%d capture feed" % (d.unit, d.slot)))
+            return result(False, progress.refusal("%s capture feed" % _who(d, ports)))
         commands += 1
         snap = unit.snapshot()
         if (ports.abort_reason() or not snap.connected or snap.session != session or snap.fault
@@ -493,7 +554,15 @@ def capture_feed(executor, operation, unit, d, sub, plan, ports):
         if not measured:
             attempts.append(CaptureAttempt(part, amount, motion, stopped))
             break
-        travel, why, _seen = ports.measured_travel(session, part)
+        travel, why, seen = ports.measured_travel(session, part)
+        if not why:
+            # RB-34 F3: capture is decoder-only (the extruder pulls while the ACE feeds, so the motor count is
+            # evidence only); an unusable encoder count is no measurement
+            counts = move_counts(seen, decoder_only=True) if seen is not None else None
+            if seen is not None and counts is None:
+                why = "the encoder count was unusable"
+            elif counts is not None:
+                travel = counts.decoder
         if not why and travel < 0:
             why = "wrong encoder direction"
         if why:

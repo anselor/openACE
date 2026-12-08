@@ -58,21 +58,37 @@ def reverse_command_mm(remainder, r_max, main=True):
     return mm
 
 
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def reverse_counts(move, commanded):
-    """(decoder, motor) magnitudes of one reverse command's reading; the motor is the decoder's when the unit
-    reports no motor length."""
-    decoder = move.get("actual_mm") if isinstance(move, dict) else None
-    if not isinstance(decoder, (int, float)) or not math.isfinite(decoder):
+    """(decoder, motor) magnitudes of one reverse command's raw reading, for the ratio table and the evidence
+    (RB-34: read from the result's `decoder_mm` / `motor_mm`, never from `actual_mm`, which is the credited
+    smaller count). The motor is the decoder's when the unit reports no motor count; (None, None) when the
+    decoder was unusable or nothing was measured."""
+    if not isinstance(move, dict):
+        return None, None
+    decoder = move.get("decoder_mm") if "decoder_mm" in move else move.get("actual_mm")
+    if move.get("decoder_usable") is False or not _finite(decoder):
         return None, None
     decoder = abs(float(decoder))
-    motor = None
-    telemetry = move.get("telemetry") if isinstance(move, dict) else None
-    detail = telemetry.get("detail") if isinstance(telemetry, dict) else None
-    if isinstance(detail, dict):
-        value = detail.get("motor_length_mm")
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-            motor = abs(float(value))
-    return decoder, (motor if motor is not None else decoder)
+    motor = move.get("motor_mm")
+    return decoder, (abs(float(motor)) if _finite(motor) else decoder)
+
+
+def move_bounds(move):
+    """(lo, hi) of one result: `actual_mm` the credited smaller count, `high_mm` the larger (RB-34); hi = lo when
+    the result carries no `high_mm`. (None, None) when nothing was measured."""
+    if not isinstance(move, dict) or not _finite(move.get("actual_mm")):
+        return None, None
+    lo = abs(float(move["actual_mm"]))
+    high = move.get("high_mm")
+    return lo, (max(lo, abs(float(high))) if _finite(high) else lo)
+
+
+def _mm_text(value):
+    return "unusable" if not _finite(value) else "%g mm" % round(abs(float(value)), 1)
 
 
 def pair_stop(kind, text):
@@ -121,8 +137,7 @@ class PairBoundsMixin:
             pb["_reported"].add(str(d))
             pb["anomalies"].append({"slot": self._label(d), "source": str(d), "decoder_mm": round(decoder, 1),
                                     "motor_mm": round(motor, 1), "ratio": round(ratio, 3)})
-            logging.info("openace: %s: reverse decoder %.1f mm against motor %.1f mm (ratio %.2f); reported, not "
-                         "acted on", self._label(d), decoder, motor, ratio)
+            # the log line is the observation's own (`ObservationMixin._note_counts`, RB-34 §4)
 
     def _slot_reads_empty(self, d) -> bool:
         try:
@@ -134,11 +149,12 @@ class PairBoundsMixin:
     def _sized_reverse(self, d, op, tag, remaining, account, watch=(), require_clear=True, timeout_s=None,
                        frozen=None, rows=None, row_key="backoff"):
         """Reverse `d` toward a target: `remaining()` is what is left by its own count; each command is sized by
-        `reverse_command_mm`; `account(decoder, motor, commanded)` books it. The slot-empty flag of `d` and of
+        `reverse_command_mm`; `account(lo, hi, commanded)` books it (RB-34: the smaller and the larger count). The slot-empty flag of `d` and of
         every slot in `watch` is read before each command. Returns '' or the reason (slot-empty: `pair_stop`)."""
         frozen = frozen or self._adaptive_freeze(d)
         main = True
         idle = 0
+        recent = []                   # (encoder, motor) of each command, quoted by a no-progress stop (M3)
         for index in range(MAX_SIZED_COMMANDS):
             r = self._r_max(d)
             mm = reverse_command_mm(remaining(), r, main=main)
@@ -154,23 +170,30 @@ class PairBoundsMixin:
             move = self._adaptive_backoff_once(d, op, "%s:%d" % (tag, index), mm, frozen, require_clear=require_clear,
                                                rollback=True, timeout_s=timeout_s)
             decoder, motor = reverse_counts(move, mm)
+            lo, hi = move_bounds(move)
             if rows is not None:
-                rows.append({"source": str(d), row_key: {"actual_mm": decoder, "motor_mm": motor, "commanded_mm": mm,
+                # RB-34: one meaning of `actual_mm` everywhere (the credited smaller count); the raw counts beside it
+                rows.append({"source": str(d), row_key: {"actual_mm": lo, "high_mm": hi, "decoder_mm": decoder,
+                                                         "motor_mm": move.get("motor_mm") if isinstance(move, dict)
+                                                         else None, "commanded_mm": mm,
                                                          "reason": str(move.get("reason") or "")}})
             if move.get("reason"):
                 if self._slot_reads_empty(d):
                     return self._pair_slot_empty(d)
                 return move["reason"]
-            if decoder is None:
+            if lo is None:
                 return TypedFailure({C.INSPECT}, "%s's pull-back has no measured travel" % self._label(d))
-            account(decoder, motor, mm)
+            account(lo, hi, mm)
             # owner rule: a short move is progress; stop after 2 in a row with none (the filament, by the
-            # smaller count: a slipping gear turns the motor and moves nothing)
+            # smaller count: a slipping gear turns the motor and moves nothing; a torn encoder count credits 0)
             # (MotionProgress's rule: under min(5 mm, a tenth of the command) is no progress)
-            idle = idle + 1 if min(decoder, motor) < min(REVERSE_RESOLUTION_MM, 0.1 * mm) else 0
+            idle = idle + 1 if lo < min(REVERSE_RESOLUTION_MM, 0.1 * mm) else 0
+            recent.append((decoder, move.get("motor_mm")))
             if idle >= NO_PROGRESS_COMMANDS:
-                return pair_stop("slip", "%s did not move back: %d pull-backs in a row measured under %d mm"
-                                 % (self._label(d), idle, int(REVERSE_RESOLUTION_MM)))
+                seen = recent[-idle:]
+                quoted = "; ".join("encoder %s, motor %s" % (_mm_text(dec), _mm_text(mot)) for dec, mot in seen)
+                return pair_stop("slip", "%s did not move back: %d pull-backs in a row measured under %d mm by the "
+                                 "smaller count (%s)" % (self._label(d), idle, int(REVERSE_RESOLUTION_MM), quoted))
         return ""
 
     # ----- E and U (§3.4.4) ---------------------------------------------------------------------------------
@@ -202,7 +225,8 @@ class PairBoundsMixin:
         for other in self._head_slots(occupant.head):
             hub, head = self._distances(other)
             if hub is not None and head is not None:
-                terms.append(float(head) - float(hub) + margin)
+                # RB-34 (N2): E is far-side (how far a withdrawal must go to clear): the route's larger count
+                terms.append(float(self._head_hi(other)) - float(hub) + margin)
             if other != occupant:
                 clear = self._routes(other)[0]
                 if clear is not None:
@@ -261,36 +285,45 @@ class PairBoundsMixin:
 
     def _pair_floor(self, b):
         """F (§3.4.1 rev 11b, S1/S2): how far B may go behind its pair start by the larger count, only so far as the
-        80 mm clearance needs. min(80, U_B - back_mm x r) for a parked CLEAR start with its count from the sensor and
-        a rest-anchored U_B, where `back_mm` (a decoder count) is put on the larger count by B's highest reverse ratio
-        (this session's, which includes this pair's own retreats: F is set when first needed, after one); 0 for
-        anything else (REST already lies past U_B, a localization point made its own 80 mm back-off, an unknown or
-        in-transit start, or no ratio measured to scale by)."""
+        80 mm clearance needs. min(80, U_B - back_hi) for a parked CLEAR start with its count from the sensor and
+        a rest-anchored U_B, where `back_hi` is the start record's larger count (RB-34 N8: `back_hi_mm`); a record
+        with only `back_mm` puts it on the larger count by B's highest reverse ratio (this session's, which
+        includes this pair's own retreats: F is set when first needed, after one); 0 for anything else (REST
+        already lies past U_B, a localization point made its own 80 mm back-off, an unknown or in-transit start,
+        or no ratio measured to scale by)."""
         start = getattr(self, "_rb25c_start", None)
         if start is None or start[0] != b or start[1] != START_CLEAR or not start[2]:
             return 0.0
         u_b, _source = self._rest_anchored_bound(b)
-        ratio = self._r_max(b)
-        if u_b is None or ratio is None:
+        if u_b is None:
             return 0.0
+        back_hi = start[3] if len(start) > 3 and start[3] is not None else None
+        if back_hi is None:
+            ratio = self._r_max(b)
+            if ratio is None:
+                return 0.0
+            back_hi = float(start[2]) * ratio
         clearance = float(self.config.hub_margin_mm) + float(self.config.hub_spring_mm)
-        return max(0.0, min(clearance, u_b - float(start[2]) * ratio))
+        return max(0.0, min(clearance, u_b - float(back_hi)))
 
     # ----- the pair -----------------------------------------------------------------------------------------
     def _pair_begin(self, b, occupant, recipe, status, context, op=None, frozen=None):
         e, e_source = self._expected_clear(occupant)
         u, u_source = self._occupant_bound(occupant, recipe)
         w = float(recipe.get("clearance_observed_mm", 0.0) or 0.0)
-        # never below what the decoder credited, by the slot's highest ratio (a plan step that credited a 0 mm
-        # observation to the larger count must not understate it against U)
+        # never below what was credited (a plan step that credited a 0 mm observation to the larger count must not
+        # understate it against U). RB-34 (N8): the withdrawal's real larger-count sum when one was booked; the
+        # credited count by the slot's highest ratio only when none exists (a one-count unit)
+        high = recipe.get("clearance_high_mm")
+        high = float(high) if _finite(high) else None
         if recipe.get("rb25c_w_max") is None:
-            recipe["rb25c_w_max"] = w * (self._r_max(occupant) or 1.0)      # nothing booked: the ratio's bound
+            recipe["rb25c_w_max"] = max(high, w) if high is not None else w * (self._r_max(occupant) or 1.0)
         else:
-            recipe["rb25c_w_max"] = max(float(recipe["rb25c_w_max"]), w)
+            recipe["rb25c_w_max"] = max(float(recipe["rb25c_w_max"]), w, high or 0.0)
         f = None                     # B's floor: set when first needed, from B's measured ratio (§3.4.1, S2)
         pb = {"incoming": str(b), "occupant": str(occupant), "context": context, "e": e, "e_source": e_source,
               "u": u, "u_source": u_source, "f": f, "rounds": [], "anomalies": [], "stop": None, "reference": None,
-              "forward": 0.0, "rev_max": 0.0, "rev_min": 0.0, "rev_dec": 0.0, "w_start": w}
+              "forward": 0.0, "forward_hi": 0.0, "rev_max": 0.0, "rev_min": 0.0, "w_start": w}
         status["pair"] = pb
         # the coordinator's live handle; `status["pair"]` is the JSON part of it (`_pair_publish`)
         self.__dict__["_pair"] = dict(pb, _b=b, _occ=occupant, _reported=set(), _status=pb, _recipe=recipe, _op=op,
@@ -304,11 +337,13 @@ class PairBoundsMixin:
 
     @staticmethod
     def _pair_p(pb):
-        return pb["forward"] - pb["rev_max"], pb["forward"] - pb["rev_min"]
+        """(P_lo, P_hi): B from its pair start, near (forward's smaller count less the reverse's larger) and far
+        (forward's larger less the reverse's smaller) (RB-34 §3.1)."""
+        return pb["forward"] - pb["rev_max"], pb.get("forward_hi", pb["forward"]) - pb["rev_min"]
 
     def _pair_publish(self, pb):
         status = pb["_status"]
-        for key in ("forward", "rev_max", "rev_min", "reference", "stop"):
+        for key in ("forward", "forward_hi", "rev_max", "rev_min", "reference", "stop"):
             status[key] = pb[key]
 
     def _pair_slot_empty(self, d):
@@ -317,24 +352,28 @@ class PairBoundsMixin:
             pb["empty"] = d
         return pair_stop("slot_empty", "%s's slot in %s reads empty" % (self._label(d), d.unit))
 
-    def _pair_forward(self, pb, travel):
+    def _pair_forward(self, pb, travel, high=None):
+        """B's forward travel: `travel` the smaller count (`forward`), `high` the larger (`forward_hi`; = travel when
+        the reading has one count)."""
         if pb is not None and isinstance(travel, (int, float)) and math.isfinite(travel):
-            pb["forward"] += max(0.0, float(travel))
+            lo = max(0.0, float(travel))
+            pb["forward"] += lo
+            pb["forward_hi"] = pb.get("forward_hi", 0.0) + (max(lo, float(high)) if _finite(high) else lo)
             self._pair_publish(pb)
 
     def _pair_reverse_account(self, pb):
-        def account(decoder, motor, _commanded):
-            pb["rev_max"] += max(decoder, motor)
-            pb["rev_min"] += min(decoder, motor)
-            pb["rev_dec"] = pb.get("rev_dec", 0.0) + decoder
-            pb["_actual"] = pb.get("_actual", 0.0) + decoder
+        def account(lo, hi, _commanded):
+            pb["rev_max"] += hi
+            pb["rev_min"] += lo
+            pb["_actual"] = pb.get("_actual", 0.0) + lo
+            pb["_actual_hi"] = pb.get("_actual_hi", 0.0) + hi
             self._pair_publish(pb)
         return account
 
     def _pair_retreat(self, pb, op, timeout_s, frozen, rows, request=None, contact=True):
         """After a contact: B back to its pair start by the larger count (or to `request` mm behind the contact,
         topped up toward the start until it is clear of the contact by the smaller count), then the checks of
-        §3.4.1. Returns (decoder travel, '' or the stop)."""
+        §3.4.1. Returns ((the retreat's smaller count, its larger count), '' or the stop) (RB-34 H2)."""
         b, occ = pb["_b"], pb["_occ"]
         c_lo, c_hi = self._pair_p(pb)
         row = {"c_lo": round(c_lo, 1), "c_hi": round(c_hi, 1), "w": round(float(
@@ -343,6 +382,7 @@ class PairBoundsMixin:
             row["overfeed"] = True             # ran past its expected arrival: no contact, nothing to judge
         pb["_status"]["rounds"].append(row)
         pb["_actual"] = 0.0
+        pb["_actual_hi"] = 0.0
         account = self._pair_reverse_account(pb)
         floor = 0.0 if request is None else max(0.0, c_lo - float(request))
         why = self._sized_reverse(b, op, "pair:retreat:%d" % len(pb["_status"]["rounds"]),
@@ -369,8 +409,9 @@ class PairBoundsMixin:
         if p_lo < -REVERSE_RESOLUTION_MM:
             self._pair_no_learning(b)
         row.update(p_lo=round(p_lo, 1), p_hi=round(p_hi, 1), clearance_min=round(c_hi - p_hi, 1))
-        logging.info("openace: %s met resistance %.0f mm from its pair start (%.0f by the smaller count); back to "
-                     "%.0f mm (%.0f by the smaller), %.0f mm behind the contact by the smaller count", self._label(b),
+        # RB-34 L8: each value as a near-side / far-side pair (§3.1), not "the smaller count"
+        logging.info("openace: %s met resistance %.0f mm from its pair start (%.0f on the far side); back to "
+                     "%.0f mm (%.0f on the far side), %.0f mm behind the contact on the far side", self._label(b),
                      c_lo, c_hi, p_lo, p_hi, c_hi - p_hi)
         # the contact is booked before the checks, so every stop quotes it (rev 11, R-d)
         contacts = pb.setdefault("_contacts", [])
@@ -378,18 +419,18 @@ class PairBoundsMixin:
         if contact:
             contacts.append(c_lo)
         if why:
-            return pb["_actual"], self._pair_stop_or(why, pb)
+            return (pb["_actual"], pb["_actual_hi"]), self._pair_stop_or(why, pb)
         if p_lo < -f - REVERSE_RESOLUTION_MM:
-            return pb["_actual"], self._pair_end(pb, "anomaly")
+            return (pb["_actual"], pb["_actual_hi"]), self._pair_end(pb, "anomaly")
         # (within the command resolution: a retreat that ends under 5 mm short of the start cannot send the rest, as
         # P_lo up to 5 mm past it is not a stop; the 80 mm keeps 30 mm beyond `merge - hub_margin_mm`)
         if c_hi - p_hi < clearance - REVERSE_RESOLUTION_MM - 1e-6:
-            return pb["_actual"], self._pair_end(pb, "clearance")
+            return (pb["_actual"], pb["_actual_hi"]), self._pair_end(pb, "clearance")
         if not contact:
-            return pb["_actual"], ""
+            return (pb["_actual"], pb["_actual_hi"]), ""
         if previous is not None and c_lo < previous - CREEP_SLACK_MM:
-            return pb["_actual"], self._pair_end(pb, "creep")
-        return pb["_actual"], ""
+            return (pb["_actual"], pb["_actual_hi"]), self._pair_end(pb, "creep")
+        return (pb["_actual"], pb["_actual_hi"]), ""
 
     def _pair_no_learning(self, b):
         """S5 (§3.4.1 rev 11b): B went behind its pair start, so this load's start is no longer the one it began
@@ -437,9 +478,11 @@ class PairBoundsMixin:
             now = float(recipe.get("clearance_observed_mm", 0.0) or 0.0)
             return min(goal - now, pb["u"] - float(recipe["rb25c_w_max"]))
 
-        def account(decoder, motor, commanded):
-            recipe["clearance_observed_mm"] = float(recipe.get("clearance_observed_mm", 0.0) or 0.0) + decoder
-            recipe["rb25c_w_max"] = float(recipe["rb25c_w_max"]) + max(decoder, motor)
+        def account(lo, hi, commanded):
+            # RB-34: the clearance (far side: clear_mm, start_back_mm, E) by the smaller count; U by the larger
+            recipe["clearance_observed_mm"] = float(recipe.get("clearance_observed_mm", 0.0) or 0.0) + lo
+            recipe["clearance_high_mm"] = float(recipe.get("clearance_high_mm", 0.0) or 0.0) + hi
+            recipe["rb25c_w_max"] = float(recipe["rb25c_w_max"]) + hi
             self.adaptive_status["rollback_mm"] = recipe["clearance_observed_mm"]
 
         if reverse_command_mm(remaining(), self._r_max(occ)) or reverse_command_mm(remaining(), self._r_max(occ),
@@ -483,13 +526,18 @@ class PairBoundsMixin:
         """B ended behind its pair start (rev 11b F): its parked record is written from where it is, so the next pair
         starts from there (§3.4.1 "Where B ends")."""
         b = pb["_b"]
-        below = -(pb["forward"] - pb.get("rev_dec", 0.0))
+        # RB-34 (#29): how far behind its start B is at least (net far: the reverse's smaller count less the
+        # forward's larger), and at most (net near) for the record's larger count
+        below = pb["rev_min"] - pb.get("forward_hi", pb["forward"])
+        below_hi = pb["rev_max"] - pb["forward"]
         start = getattr(self, "_rb25c_start", None)
         if below <= REVERSE_RESOLUTION_MM or start is None or start[0] != b or start[1] != START_CLEAR or not start[2]:
             return
         pb["_b_back"] = float(start[2]) + below
+        start_hi = start[3] if len(start) > 3 and start[3] is not None else float(start[2])
         try:
-            self.loaded.set_parked(b, None, False, clear=True, back_mm=pb["_b_back"])
+            self.loaded.set_parked(b, None, False, clear=True, back_mm=pb["_b_back"],
+                                   back_hi_mm=max(pb["_b_back"], float(start_hi) + below_hi))
         except Exception:
             logging.exception("openace: the position of %s could not be recorded", b)
 

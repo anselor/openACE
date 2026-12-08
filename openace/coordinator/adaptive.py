@@ -15,6 +15,7 @@ from .typed_failure import (OutcomeClass as C, TELEMETRY_CAUSES, TypedFailure, c
                             slot_presence_failure)
 from .operations import Commit
 from .unit_caps import assist_probe_travel, assist_required_while_loading, measures_travel
+from .observations import move_counts
 
 
 # How often a running feed slice asks the unit whether the filament is still moving.
@@ -144,6 +145,22 @@ class AdaptiveSwapMixin:
         if (assist and travel<0) or (not assist and travel>0):
             return None,'wrong telemetry direction',record
         return travel,'',record
+
+    def _adaptive_counts(self, d, sub, frozen):
+        """RB-34: the MoveCounts (lo, hi, decoder, motor, decoder_usable) of move `sub`, or None."""
+        return move_counts(self._observation(d.unit, frozen['session'], sub))
+
+    @staticmethod
+    def _counts_fields(counts, travel):
+        """RB-34 result fields of one measured move: `actual_mm` the smaller usable count (lo), `high_mm` the
+        larger (hi), the raw encoder and motor magnitudes (None when not reported), and whether the encoder
+        count was usable (False: no filament evidence)."""
+        if counts is None:
+            value = abs(float(travel))
+            return dict(actual_mm=value, high_mm=value, decoder_mm=value, motor_mm=None, decoder_usable=True)
+        return dict(actual_mm=counts.lo, high_mm=counts.hi,
+                    decoder_mm=abs(counts.decoder) if counts.decoder is not None else None,
+                    motor_mm=counts.motor, decoder_usable=counts.decoder_usable)
 
     def _adaptive_assist_probe(self,d,op,index,time_s=20,frozen=None,require_park=True,**_ignored):
         """Operator's probe: the ACE's own auto-advance (feed assist). It pushes until the filament
@@ -303,6 +320,9 @@ class AdaptiveSwapMixin:
                 result['stop_travel_mm']=float(travel)
                 travel=watched
             result.update(travel_mm=travel,telemetry=record)
+            if travel is not None:
+                # RB-34 (M4): an assist slice is decoder-only (with the watched floor): lo = hi
+                result.update(high_mm=abs(float(travel)),decoder_usable=True)
         result['reason']=why
         if not why and not result['arrived']:
             travel=result.get('travel_mm')
@@ -344,7 +364,8 @@ class AdaptiveSwapMixin:
         result['command_count']=len(feed.attempts)
         result['arrived']=feed.ok
         result['contact']=feed.contact
-        result['travel_mm']=feed.travel_mm
+        result['travel_mm']=feed.travel_mm            # RB-34: the smaller count (lo)
+        result['high_mm']=feed.travel_high_mm         # the larger (hi): far ends of a forward move
         if feed.attempts:
             result['telemetry']=feed.attempts[-1].telemetry
         # Track 1 (I3): typed, never the text. A probe whose last command measured no progress has met
@@ -360,6 +381,7 @@ class AdaptiveSwapMixin:
         elif not feed.ok:
             result['reason']=feed.reason
             result['travel_mm']=None
+            result['high_mm']=None
         return result
 
     def ace_retract(self, unit_id, slot, mm, confirm=False):
@@ -424,14 +446,15 @@ class AdaptiveSwapMixin:
                 amount = progress.next_mm()
                 if not amount:
                     # RB-32: the one command is spent. A short pull-back that moved is progress, reported
-                    # as evidence (no shortfall verdict: reverse counts under-read about 5 %); only a move
+                    # as evidence (no shortfall verdict: the counts can disagree either way, RB-34); only a move
                     # without progress fails -- under min(5 mm, 10 %), or a zero reading under 5 mm.
                     if progress.observed > 0 and not progress.no_progress:
                         break
                     result["reason"] = TypedFailure(
                         frozenset((C.NO_PROGRESS,)),
-                        "%s:%d pull-back: no progress: observed %g of commanded %g mm (possible causes: %s)"
-                        % (unit_id, slot, progress.observed, progress.commanded, TELEMETRY_CAUSES))
+                        "%s pull-back: no progress: observed %g of commanded %g mm (%s; possible causes: %s)"
+                        % (self._label(d), progress.observed, progress.commanded, progress.counts_text(),
+                           TELEMETRY_CAUSES))
                     break
                 after = unit.snapshot()
                 why = slot_presence_refusal(unit_id, slot, after.slots)
@@ -470,8 +493,12 @@ class AdaptiveSwapMixin:
                 result["attempts"].append(dict(requested_mm=amount, telemetry=record))
                 if why:
                     break
-                progress.record(amount, abs(decoded))
-                result["actual_mm"] = progress.observed
+                counts = self._adaptive_counts(d, sub, frozen)
+                fields = self._counts_fields(counts, decoded)
+                progress.record(amount, fields["actual_mm"], fields["high_mm"], fields["decoder_mm"],
+                                fields["motor_mm"])
+                result.update(actual_mm=progress.observed, high_mm=progress.observed_high,
+                              decoder_mm=progress.decoder_sum, motor_mm=progress.motor_sum)
             result["total_commanded_mm"] = progress.commanded
             if result["reason"]:
                 self.abort(op, result["reason"], head)
@@ -562,8 +589,10 @@ class AdaptiveSwapMixin:
                 elif travel < 0:
                     result["reason"] = "wrong telemetry direction for a feed (%g mm)" % travel
                 else:
-                    result["actual_mm"] = float(travel)
-                    result["stopped_early"] = float(travel) < float(mm) - self.ACE_FEED_SHORT_MM
+                    # RB-34: actual_mm is the smaller usable count (what is proven to have gone out); both
+                    # counts are reported. `stopped_early`: the smaller count is short of the command.
+                    result.update(self._counts_fields(move_counts(seen), travel))
+                    result["stopped_early"] = result["actual_mm"] < float(mm) - self.ACE_FEED_SHORT_MM
             if result["reason"]:
                 self.abort(op, result["reason"], head)
                 return result
@@ -610,7 +639,8 @@ class AdaptiveSwapMixin:
         if rollback and self._whole(mm) and self._whole(maximum) and mm > maximum >= 1:
             # A pull-back longer than one command may carry (live 2026-11-27: a 1.5 m approach plus the
             # hub spring) is issued as consecutive commands, not refused.
-            total = dict(actual_mm=0.0, reason="", endpoint=False, attempts=[], commanded_mm=0, command_count=0)
+            total = dict(actual_mm=0.0, high_mm=0.0, decoder_mm=0.0, motor_mm=0.0, decoder_usable=True,
+                         reason="", endpoint=False, attempts=[], commanded_mm=0, command_count=0)
             left = mm
             while left > 0 and not total["reason"]:
                 limit = None if command_limit is None else command_limit - total["command_count"]
@@ -632,6 +662,7 @@ class AdaptiveSwapMixin:
                     total["reason"] = part.get("reason") or TypedFailure({C.INSPECT}, "no measured reverse travel")
                     break
                 total["actual_mm"] += part["actual_mm"]
+                _add_counts(total, part)
                 if total["endpoint"]:
                     break
                 left -= min(left, maximum)
@@ -643,11 +674,12 @@ class AdaptiveSwapMixin:
         frozen = frozen or self._adaptive_freeze(d)
         progress = MotionProgress(mm, mm, command_budget, command_limit)
         deadline = self.clock.now() + (self.config.retract_timeout_s if timeout_s is None else timeout_s)
-        result = dict(actual_mm=0.0, reason="", endpoint=False, attempts=[])
+        result = dict(actual_mm=0.0, high_mm=0.0, decoder_mm=0.0, motor_mm=0.0, decoder_usable=True,
+                      reason="", endpoint=False, attempts=[])
         while not progress.done:
             amount = progress.next_mm()
             if not amount:
-                result["reason"] = progress.refusal("%s:%d retract" % (d.unit, d.slot))
+                result["reason"] = progress.refusal("%s retract" % self._label(d))
                 break
             part = index if progress.commands == 1 else "%s:catchup:%d" % (index, progress.commands)
             move = self._adaptive_backoff_once(d, op, part, amount, frozen, require_clear,
@@ -659,8 +691,12 @@ class AdaptiveSwapMixin:
             if move["reason"]:
                 result["reason"] = move["reason"]
                 break
-            progress.record(amount, move["actual_mm"])
-            result["actual_mm"] = progress.observed
+            # RB-34: progress by the smaller count; a torn encoder count on a reverse is no progress (lo 0)
+            progress.record(amount, move["actual_mm"], move.get("high_mm"), move.get("decoder_mm"),
+                            move.get("motor_mm"))
+            result.update(actual_mm=progress.observed, high_mm=progress.observed_high,
+                          decoder_mm=progress.decoder_sum, motor_mm=progress.motor_sum,
+                          decoder_usable=result["decoder_usable"] and move.get("decoder_usable", True) is not False)
         result.update(commanded_mm=progress.commanded, command_count=progress.commands,
                       classes=sorted(classes_of(result["reason"])))
         return result
@@ -668,7 +704,8 @@ class AdaptiveSwapMixin:
     def _adaptive_backoff_once(self,d,op,index,mm,frozen=None,require_clear=True,
                           rollback=False, timeout_s=None, allow_endpoint=False):
         sub='%s:adaptive:%s:backoff' % (op,index)
-        result={'actual_mm':None,'reason':'','sub':sub,'telemetry':None,'endpoint':False}
+        result={'actual_mm':None,'high_mm':None,'decoder_mm':None,'motor_mm':None,'decoder_usable':None,
+                'reason':'','sub':sub,'telemetry':None,'endpoint':False}
         maximum=self.units[d.unit].capabilities().max_feed_mm if rollback else 50
         if not self._whole(mm) or not 1<=mm<=maximum:
             result['reason']=TypedFailure({C.INTERNAL_ERROR},'backoff MM must be an integer in 1..%d' % maximum)
@@ -748,10 +785,20 @@ class AdaptiveSwapMixin:
             if why:
                 why=TypedFailure({C.INSPECT},why)
             else:
-                actual=abs(decoded)
-                result['actual_mm']=actual
-                if hasattr(self,'_note_reverse'):
-                    from .pair_bounds import reverse_counts
-                    self._note_reverse(d,mm,*reverse_counts(result,mm))   # RB-25C rev 10: the slot's ratio
+                # RB-34: actual_mm the smaller usable count (lo), high_mm the larger (hi), both raw counts
+                result.update(self._counts_fields(self._adaptive_counts(d,sub,frozen),decoded))
+                if hasattr(self,'_note_reverse') and result['decoder_mm'] is not None:
+                    motor=result['motor_mm'] if result['motor_mm'] is not None else result['decoder_mm']
+                    self._note_reverse(d,mm,result['decoder_mm'],motor)   # RB-25C rev 10: the slot's ratio
         result['reason']=why
         return result
+
+
+def _add_counts(total, part):
+    """RB-34: sum one part's hi, encoder and motor into an aggregate (a missing count makes the sum None)."""
+    total["high_mm"] = (total.get("high_mm") or 0.0) + float(
+        part.get("high_mm") if part.get("high_mm") is not None else part.get("actual_mm") or 0.0)
+    for key in ("decoder_mm", "motor_mm"):
+        value = part.get(key)
+        total[key] = None if total.get(key) is None or value is None else total[key] + float(value)
+    total["decoder_usable"] = bool(total.get("decoder_usable", True)) and part.get("decoder_usable", True) is not False

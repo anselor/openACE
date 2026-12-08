@@ -131,7 +131,8 @@ def test_missing_telemetry_is_rejected_instead_of_becoming_zero_travel(rig):
     {"submitted_at": 10**20},
     {"fields_valid": {"steps": True, "length": True, "decoder": False}},
     {"decoder_mm": float("nan")}, {"motor_length_mm": -1},
-    {"motor_steps": float("inf")}, {"decoder_mm": 80883},
+    {"motor_steps": float("inf")},
+    {"decoder_mm": 80883, "motor_length_mm": 80883, "motor_steps": 80883 * 13},
 ])
 def test_driver_rejects_every_migrated_record_integrity_failure(rig, patch):
     """Integrity checks formerly duplicated in coordinator validators belong to the unit verdict."""

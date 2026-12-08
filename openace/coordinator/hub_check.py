@@ -29,26 +29,87 @@ from .wording import job_retry_words, retry_words
 AT_REST_MM = 10.0
 
 
-def tip_walk(rows):
-    """(farthest, last) of a feed's filament tip, in mm from where the attempt started, by the unit's own
-    counts: every forward advances it, every pull-back the feed made itself (a re-push's back-off, an
-    overfeed retract) takes it back. (None, None) when nothing was measured. The plain sum of the
-    forwards counts a re-push's second run over the same stretch twice (d5febe0: a stall at ~200 mm
-    was reported as 290)."""
-    tip, far, seen = 0.0, 0.0, False
+FORWARD_ROW_KEYS = ("fast_leg", "probe", "nudge")
+REVERSE_ROW_KEYS = ("overfeed_retract", "backoff")
+
+
+def part_counts(part, key):
+    """RB-34: (lo, hi) of one feed-record part: `key` ("travel_mm" or "actual_mm") is the credited smaller count,
+    `high_mm` the larger (= lo when absent). (None, None) when it measured nothing."""
+    value = _finite(part.get(key)) if isinstance(part, dict) else None
+    if value is None:
+        return None, None
+    lo = max(0.0, float(value)) if key == "travel_mm" else abs(float(value))
+    high = _finite(part.get("high_mm"))
+    return lo, (max(lo, abs(high)) if high is not None else lo)
+
+
+def row_sums(rows):
+    """RB-34: (forward lo, forward hi, reverse lo, reverse hi) summed over feed records."""
+    fwd_lo = fwd_hi = rev_lo = rev_hi = 0.0
     for row in rows:
-        for key in ("fast_leg", "probe", "nudge"):
-            part = row.get(key)
-            travel = part.get("travel_mm") if isinstance(part, dict) else None
-            if _finite(travel) is not None:
-                tip += max(0.0, float(travel))
+        for key in FORWARD_ROW_KEYS:
+            lo, hi = part_counts(row.get(key), "travel_mm")
+            if lo is not None:
+                fwd_lo, fwd_hi = fwd_lo + lo, fwd_hi + hi
+        for key in REVERSE_ROW_KEYS:
+            lo, hi = part_counts(row.get(key), "actual_mm")
+            if lo is not None:
+                rev_lo, rev_hi = rev_lo + lo, rev_hi + hi
+    return fwd_lo, fwd_hi, rev_lo, rev_hi
+
+
+def tip_walk(rows):
+    """(farthest by the far walk, where the near walk ends) of a feed's filament tip, in mm from where the attempt
+    started, by the unit's own counts: every forward advances it, every pull-back the feed made itself (a re-push's
+    back-off, an overfeed retract) takes it back. RB-34 (#55): the far walk advances by each forward's larger
+    count and takes back each reverse's smaller (hub-side uses); the near walk advances by the smaller and takes
+    back the larger (net_near). (None, None) when nothing was measured. The plain sum of the
+    forwards counts a re-push's second run over the same stretch twice (d5febe0: a stall at ~200 mm was
+    reported as 290)."""
+    tip_hi = tip_lo = far_hi = far_lo = 0.0
+    seen = False
+    for row in rows:
+        for key in FORWARD_ROW_KEYS:
+            lo, hi = part_counts(row.get(key), "travel_mm")
+            if lo is not None:
+                tip_hi += hi
+                tip_lo += lo
+                far_hi, far_lo, seen = max(far_hi, tip_hi), max(far_lo, tip_lo), True
+        for key in REVERSE_ROW_KEYS:
+            lo, hi = part_counts(row.get(key), "actual_mm")
+            if lo is not None:
+                tip_hi = max(0.0, tip_hi - lo)
+                tip_lo = max(0.0, tip_lo - hi)
+    return (far_hi, tip_lo) if seen else (None, None)
+
+
+def tip_reach_near(rows):
+    """RB-34 (#62): the farthest the tip got by the near walk (each forward's smaller count, each reverse's larger):
+    what a feed's own pull-back was commanded on, for pull-back sizing. None when nothing was measured."""
+    tip = far = 0.0
+    seen = False
+    for row in rows:
+        for key in FORWARD_ROW_KEYS:
+            lo, _hi = part_counts(row.get(key), "travel_mm")
+            if lo is not None:
+                tip += lo
                 far, seen = max(far, tip), True
-        for key in ("overfeed_retract", "backoff"):
-            part = row.get(key)
-            back = part.get("actual_mm") if isinstance(part, dict) else None
-            if _finite(back) is not None:
-                tip = max(0.0, tip - float(back))
-    return (far, tip) if seen else (None, None)
+        for key in REVERSE_ROW_KEYS:
+            _lo, hi = part_counts(row.get(key), "actual_mm")
+            if hi is not None:
+                tip = max(0.0, tip - hi)
+    return far if seen else None
+
+
+def counts_pair(value):
+    """(lo, hi) of a travel given as a number (one count) or a (lo, hi) pair; (None, None) for None."""
+    if value is None:
+        return None, None
+    if isinstance(value, (tuple, list)):
+        lo, hi = float(value[0]), float(value[1])
+        return lo, max(lo, hi)
+    return float(value), float(value)
 
 
 class HubCheckMixin:
@@ -97,9 +158,11 @@ class HubCheckMixin:
             frm = _finite(record.get("from_hi_mm"))
             if frm is None:
                 frm = _finite(record.get("from_mm"))
+            # RB-34 (#56): `back_mm` is the smaller count (the far end); the uncommanded share by the larger
             if frm is not None and frm > 0:
                 return 0.0, max(0.0, frm - back * self._fraction())
-            return 0.0, (1.0 - self._fraction()) * back
+            back_hi = _finite(record.get("back_hi_mm")) or back
+            return 0.0, (1.0 - self._fraction()) * max(back, back_hi)
         low = _finite(record.get("low_mm"))
         if record.get("exact") and not record.get("approx"):
             low = out
@@ -126,19 +189,25 @@ class HubCheckMixin:
     def _hub_after_pull_back(self, d, forward, reverse, anchor=None) -> None:
         """As RB-27's range, for any known start: plus the measured forward, less the reverse reading (off
         by up to 1 - rest_withdraw_fraction either way). `anchor`: where the pull-back started, exactly
-        (the tip at the head's sensor): used instead of start + forward."""
+        (the tip at the head's sensor): used instead of start + forward. RB-34 (#57): `forward`, `reverse` and
+        `anchor` are numbers or (lo, hi) pairs: the low end adds the forward's smaller and takes off max(the
+        reverse's larger, smaller / f); the high end adds the forward's larger and takes off the reverse's
+        smaller x f."""
         track = getattr(self, "_hub_track", None)
         self._hub_next = None
         if forward is None or reverse is None:
             return
         f = self._fraction()
+        fwd_lo, fwd_hi = counts_pair(forward)
+        rev_lo, rev_hi = counts_pair(reverse)
+        near = max(rev_hi, rev_lo / f)
         if anchor is not None:
-            self._hub_next = (d, float(anchor) - float(reverse) / f, float(anchor) - float(reverse) * f)
+            a_lo, a_hi = counts_pair(anchor)
+            self._hub_next = (d, a_lo - near, a_hi - rev_lo * f)
             return
         if track is None or track[0] != d:
             return
-        self._hub_next = (d, track[1] + float(forward) - float(reverse) / f,
-                          track[2] + float(forward) - float(reverse) * f)
+        self._hub_next = (d, track[1] + fwd_lo - near, track[2] + fwd_hi - rev_lo * f)
 
     def _hub_stall(self, d, result):
         """Where this failed attempt stopped, as a (low, high) range from rest, when it is a stall short of
@@ -152,11 +221,15 @@ class HubCheckMixin:
         if not self._feed_met_resistance(d):
             return None              # a bound or a timeout is not a stall
         track = getattr(self, "_hub_track", None)
-        far = tip_walk(self._feed_rows(d))[0]
+        rows = self._feed_rows(d)
+        far = tip_walk(rows)[0]
+        near = tip_reach_near(rows)
         if track is None or track[0] != d or far is None:
             logging.info("openace: %s stalled but where it started is not known; no hub check", d)
             return None
-        stall = (max(0.0, float(track[1]) + far), max(0.0, float(track[2]) + far))
+        # RB-34 (#58): where the stall was: its near end by the near walk's farthest point, its far end by the far
+        # walk's
+        stall = (max(0.0, float(track[1]) + near), max(0.0, float(track[2]) + far))
         hub, _head = self._distances(d)
         if hub is not None and stall[1] < hub:
             logging.info("openace: %s stopped about %.0f mm out, short of its hub (%d mm): its own tube; "
@@ -311,10 +384,13 @@ class HubCheckMixin:
         margin, spring = float(self.config.hub_margin_mm), float(self.config.hub_spring_mm)
         budget = cap
         if head_o is not None and lo is not None:
-            budget = min(cap, max(float(STAGE_CHUNK_MM), float(head_o) - lo + margin + spring + HUB_BLOCK_SLACK_MM))
+            # RB-34 (#96): a cap that must let it reach the sensor (else a budget stop reads as a stall): the route
+            # by the larger count
+            budget = min(cap, max(float(STAGE_CHUNK_MM),
+                                  float(self._head_hi(o)) - lo + margin + spring + HUB_BLOCK_SLACK_MM))
         saved = {"to": None}
 
-        def before_chunk(position_fed):
+        def before_chunk(position_fed, _position_fed_lo=None):
             # Persist before motion: a bound covering the next stretch reaches the disk first.
             if saved["to"] is not None and position_fed <= saved["to"]:
                 return True
@@ -333,6 +409,7 @@ class HubCheckMixin:
         probe = self._probe_forward(o, op, budget, frozen, before_chunk=before_chunk, status=row, tag=tag,
                                     deadline=deadline)
         forward = float(probe["forward"])
+        forward_hi = float(probe.get("forward_hi", forward))
         row["forward_mm"] = _mm(forward)
         if probe["why"]:
             why = str(probe["why"])
@@ -344,17 +421,16 @@ class HubCheckMixin:
             return "failed", "the hub check of %s stopped: %s" % (self._label(o), why), None
         if probe["arrived"]:
             row["result"] = "head"
-            if head_o is None and clean and self._learn_head(o, forward, "clean", None):
+            if head_o is None and clean and self._learn_head(o, forward, "clean", None, measured_hi=forward_hi):
                 # From the ACE's own rest (its flag went empty -> present): that forward IS its route.
                 head_o = self._distances(o)[1]
             why = self._hub_name_head(d, o, incoming)
             if why:
                 return "failed", why, None
             if head_o is not None:
-                # At the sensor: exactly its head distance from rest. Home by it (RB-25 `_pull_home`); the
+                # At the sensor: exactly its head distance from rest. Home by it directly (RB-34 F1); the
                 # head's record names it until it is home and the sensor reads clear.
-                self._set_parked(o, float(head_o), exact=True)
-                why = self._pull_home(o, op, EXACT, float(head_o))
+                why = self._home_from_sensor(o, op)
                 if why:
                     return "failed", why, None
                 caps = self.printer.capabilities().heads[d.head]
@@ -386,7 +462,7 @@ class HubCheckMixin:
         elif probe["stalled"]:
             row["result"] = "contact"
             if lo is not None:
-                point = (lo + forward, hi + forward)
+                point = (lo + forward, hi + forward_hi)        # RB-34: near end by the smaller, far by the larger
                 row["stall"] = _range(point)
         else:
             row["result"] = "clear"
@@ -396,20 +472,25 @@ class HubCheckMixin:
                 row["evidence"] = ("%s ran %d mm, past its head distance (%d mm), without the head sensor "
                                    "tripping: its route, the tube or head %s's sensor"
                                    % (self._label(o), round(forward), head_o, o.head))
-        # Back what it was fed (commanded `rest_withdraw_fraction` above 200 mm: the ACE under-reads reverse
-        # travel), then home by the nearest-rest estimate of where that left it.
+        # Back what it was fed (commanded `rest_withdraw_fraction` above 200 mm: the ACE's encoder and motor counts
+        # can disagree in either direction, RB-34: reverse under-reads to about 0.92 and over-reads to about 1.3
+        # measured, A4 2026-12-08; the withdrawal runs by the smaller count, so a share of it ends at or short of
+        # rest), then home by the nearest-rest estimate of where that left it.
         back = self._stage_withdraw(o, op, tag + ":return", self._rest_command_mm(forward), frozen) \
-            if forward >= 1 else 0.0
+            if forward >= 1 else (0.0, 0.0)
         if back is None:
             return "failed", self._pull_back_failed(o, 0.0, "the pull-back did not move"), None
+        back, back_hi = back
         row["back_mm"] = _mm(back)
         if lo is None:
             # It started somewhere behind the hub, distance unknown, and came back about what it was fed:
             # where it is now is not known (never "clear" again without evidence).
             self._set_parked(o, None)
         else:
-            upper = max(0.0, hi + forward - back)
-            lower = min(upper, max(0.0, lo + forward - back / self._fraction()))
+            # RB-34 (#59): far end by the forward's larger less the reverse's smaller; near end by the forward's
+            # smaller less max(the reverse's larger, its smaller / f)
+            upper = max(0.0, hi + forward_hi - back)
+            lower = min(upper, max(0.0, lo + forward - self._near_back(back, back_hi)))
             if upper <= AT_REST_MM:
                 self._clear_parked(o)
             else:
@@ -429,7 +510,9 @@ class HubCheckMixin:
         hub_a, head_a = self._distances(a)
         hub_b, head_b = self._distances(b)
         if head_a is not None and head_b is not None:
-            return "head", (head_a - ra[1], head_a - ra[0]), (head_b - rb[1], head_b - rb[0])
+            # RB-34 (#98): "short of the head" widened by each route's two counts
+            hi_a, hi_b = self._head_hi(a), self._head_hi(b)
+            return "head", (head_a - ra[1], hi_a - ra[0]), (head_b - rb[1], hi_b - rb[0])
         if hub_a is not None and hub_b is not None:
             m = float(self.config.hub_margin_mm)
             return "hub", (ra[0] - hub_a - m, ra[1] - hub_a - m), (rb[0] - hub_b - m, rb[1] - hub_b - m)

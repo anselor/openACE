@@ -14,6 +14,7 @@ from typing import Dict, Iterable, Optional
 
 from ..model.labels import (assign_unit_letters, relabel_units, slot_label, source_label,
                             unit_title)
+from ..domain.purge_rule import is_clear, opaque_part
 from ..model.loaded import Evidence, FilamentIdentity, HeadLoad, last_through_status
 from ..model.topology import Destination
 from .section_reuse import reuse_equal_sections
@@ -136,11 +137,12 @@ def source_key(d: Optional[Destination]) -> Optional[str]:
 
 
 def _filament(ident: Optional[FilamentIdentity]) -> dict:
+    """COLOR-01: `color` is "" or "#RRGGBB"; `transparent` says clear filament (false when unknown)."""
     if ident is None:
-        return {"material": "", "color": "", "name": "", "vendor": "", "temp": 0}
-    return {"material": ident.material or "", "color": ident.color or "",
-            "name": ident.display_name() or "", "vendor": ident.vendor or "",
-            "temp": int(ident.nozzle_temp or 0)}
+        return {"material": "", "color": "", "transparent": False, "name": "", "vendor": "", "temp": 0}
+    return {"material": ident.material or "", "color": opaque_part(ident.color or ""),
+            "transparent": is_clear(ident.color), "name": ident.display_name() or "",
+            "vendor": ident.vendor or "", "temp": int(ident.nozzle_temp or 0)}
 
 
 def _busy(operation: Optional[str], tools: Dict[int, Destination]) -> Optional[dict]:

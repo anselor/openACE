@@ -57,12 +57,12 @@ def test_a_bad_colour_is_unknown_but_the_record_is_kept():
 def test_status_is_json_with_hash_colour_and_known_flag():
     reg = LoadedRegistry(["h0"])
     assert last_through_status(reg.last_through("h0")) == {
-        "material": None, "color": None, "additional_colors": None, "appearance": None,
+        "material": None, "color": None, "transparent": None, "additional_colors": None, "appearance": None,
         "nozzle_temp": None, "known": False}
     reg.commit_load("h0", HeadLoad.loaded(D, PLA_RED, Evidence.BOTH))
     status = last_through_status(reg.last_through("h0"))
-    assert status == {"material": "PLA", "color": "#FF0000", "additional_colors": [], "appearance": None,
-                      "nozzle_temp": 210, "known": True}
+    assert status == {"material": "PLA", "color": "#FF0000", "transparent": False, "additional_colors": [],
+                      "appearance": None, "nozzle_temp": 210, "known": True}
     json.dumps(status, allow_nan=False)
 
 

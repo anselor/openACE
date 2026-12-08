@@ -442,7 +442,7 @@ class UnitSim:
             self._emit(EventKind.MOTION_DONE, op_id,
                        {"slot": slot, "observation": self._scripted(
                            self._last_kind.get(slot), slot, op_id, self._motion_mm.get(slot),
-                           self._motion_mm.pop(slot, 0.0))})
+                           self._motion_mm.pop(slot, 0.0), done=True)})
 
     def _fault(self, slot: int, op_id: str, session: int, reason: str) -> None:
         if session != self._session or self._active_op.get(slot) != op_id:
@@ -457,15 +457,35 @@ class UnitSim:
         for cb in list(self._subs):
             cb(ev)
 
-    def _scripted(self, kind, slot, op_id, commanded, travel_mm, reason=""):
+    def _scripted(self, kind, slot, op_id, commanded, travel_mm, reason="", done=False):
         """Test control `travel_script(kind, slot, op_id, commanded_mm)`: None keeps the default; a
-        number is the measured travel; a dict gives status/travel_mm/reason/detail outright."""
+        number is the measured travel; a dict gives status/travel_mm/reason/detail outright. A measured dict
+        whose detail holds the ACE's counts (`decoder_mm` with `motor_length_mm` and/or `motor_steps`) is
+        combined as the ACE 2 driver combines them (RB-34 `combine_counts`): `travel_mm` the smaller usable
+        count, `high_mm` the larger."""
         script = self.travel_script
         answer = script(kind, slot, op_id, commanded) if script is not None and kind is not None else None
         if isinstance(answer, dict):
-            return Observation(self.unit_id, self._session, slot, op_id, answer.get("status", OBS_MEASURED),
-                               answer.get("travel_mm"), answer.get("reason", ""),
-                               dict(answer.get("detail", {"simulated": True})))
+            detail = dict(answer.get("detail", {"simulated": True}))
+            status = answer.get("status", OBS_MEASURED)
+            if (status == OBS_MEASURED and "decoder_mm" in detail
+                    and ("motor_length_mm" in detail or "motor_steps" in detail)):
+                from openace.drivers.counts import combine_counts
+                assist = kind == "assisting"
+                counts = combine_counts(detail.get("decoder_mm"), detail.get("motor_length_mm"),
+                                        detail.get("motor_steps"),
+                                        requested=None if assist else (abs(commanded) if commanded else None),
+                                        done=done, decoder_only=assist)
+                if not counts["usable"]:
+                    return Observation(self.unit_id, self._session, slot, op_id, OBS_REJECTED, None,
+                                       "telemetry outside plausible motion envelope", detail)
+                return Observation(self.unit_id, self._session, slot, op_id, OBS_MEASURED,
+                                   counts["travel_mm"], answer.get("reason", ""), detail,
+                                   high_mm=counts["high_mm"], decoder_mm=counts["decoder_mm"],
+                                   motor_mm=counts["motor_mm"], unusable_counts=tuple(counts["unusable_counts"]),
+                                   commanded_mm=abs(float(commanded)) if commanded else None)
+            return Observation(self.unit_id, self._session, slot, op_id, status,
+                               answer.get("travel_mm"), answer.get("reason", ""), detail)
         if answer is not None:
             return self._observation(slot, op_id, float(answer), reason)
         return self._observation(slot, op_id, travel_mm, reason)

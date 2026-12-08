@@ -39,7 +39,8 @@ def project_lane_data(default: DefaultToolMap, topology: Topology, identities: D
             "lane": str(tool),                                   # AFC: string index
             "extruder_index": head.extruder_index,               # AFC: int
             "material": ident.material,
-            "color": ident.color,                                # "#RRGGBB" as AFC writes it
+            "color": ident.color,                                # "#RRGGBB" as AFC writes it, or
+                                                                 # "#RRGGBB00" for clear (COLOR-01; Orca reads it)
             "bed_temp": ident.bed_temp,
             "nozzle_temp": ident.nozzle_temp,
             "spool_id": ident.spool_id,

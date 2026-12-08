@@ -155,8 +155,8 @@ def wire_store(c, store, disk=None):
     """The binding's callbacks (openace_runtime.build_coordinator); `disk` stands in for save_variables."""
     disk = {} if disk is None else disk
 
-    def save(d, fingerprint, hub_mm, head_mm):
-        candidate = store.slot_distance_candidate(d, fingerprint, hub_mm=hub_mm, head_mm=head_mm)
+    def save(d, fingerprint, hub_mm, head_mm, **routes):
+        candidate = store.slot_distance_candidate(d, fingerprint, hub_mm=hub_mm, head_mm=head_mm, **routes)
         disk["doc"] = repr(to_document(candidate))
         store.apply_slot_distances(candidate)
     def save_routes(d, fingerprint, clear_mm, reach_mm):
@@ -170,6 +170,8 @@ def wire_store(c, store, disk=None):
     # RB-25C: the binding's route callbacks (openace_runtime.build_coordinator), wired the same way
     c.config.read_slot_routes = lambda d, fingerprint: store.read_slot_routes(d, fingerprint)
     c.config.save_slot_routes = save_routes
+    # RB-34: the route by the larger count (openace_runtime.build_coordinator wires it the same way)
+    c.config.read_slot_head_hi = lambda d, fingerprint: store.read_slot_head_hi(d, fingerprint)
     return disk
 
 
@@ -408,8 +410,11 @@ def test_hub_correction_bounded_by_head_mm_then_retry_ladder(rig):
     seed(c, store, B, hub=950, head=1400)
     tube.hub_at[0] = -1000.0                       # A blocks the hub wherever it is (a broken piece)
     out = c.select_tool(1)
-    assert not out.ok and out.stage == "feed", out
-    assert c.paused and c.paused["stage"] == "feed"
+    # RB-34 H2: B's retreats no longer leave the counts' disagreement on its track, so its stall reads where it
+    # is, AT its hub (not "away from the hub", which the drift made it look before): the swap pair steps A back
+    # and stops on no progress, naming A's filament in the shared tube. Idle, that stop is a refusal (no pause).
+    assert not out.ok and out.stage == "pair", out
+    assert "still in the shared tube" in str(out.reason), out.reason
     assert sum(ace(u, "retract", 0)) <= 1650 + 60
     assert 0 not in tube.out_of_unit
 
@@ -584,9 +589,9 @@ def test_slot_distances_persist_and_validate(rig):
     fp = "f" * 64
     candidate = store.slot_distance_candidate(A, fp, hub_mm=1200, head_mm=1650)
     doc = to_document(candidate)
-    assert doc["features"] == 12         # ... 10: RB-26, 11: PURGE-02, 12: RB-25C
+    assert doc["features"] == 13         # ... 10: RB-26, 11: PURGE-02, 12: RB-25C, 13: RB-34
     assert doc["slot_distances"]["h0<-ace0:0"] == {"head": "h0", "unit": "ace0", "slot": 0, "hub_mm": 1200,
-                                                   "head_mm": 1650, "fingerprint": fp}
+                                                   "head_mm": 1650, "fingerprint": fp, "counts": 2}   # RB-34 rev 3d
     store.apply_slot_distances(candidate)
     assert store.read_slot_distances(A, fp) == (1200, 1650)
     assert store.read_slot_distances(A, "other") == (None, None)
@@ -1063,7 +1068,9 @@ def test_parked_validator_is_strict(rig):
     base = {"head": "h0", "unit": "ace0", "slot": 1}
     def read(**fields):
         return _parked_from({key: dict(base, **fields)})[key]
-    assert read(out_mm=1500.0, exact=False) == dict(base, out_mm=1500.0, exact=False)   # old wide bound
+    # RB-34 (N3): an unmarked bounded record came from a reverse count: an unknown position; marked, it stands
+    assert read(out_mm=1500.0, exact=False) == dict(base, out_mm=None, exact=False)
+    assert read(out_mm=1500.0, exact=False, counts=2) == dict(base, out_mm=1500.0, exact=False, counts=2)
     assert read(out_mm=500.0, exact=True, clean=True)["out_mm"] is None
     assert read(out_mm=0.0, exact=True, back_mm=900.0)["out_mm"] is None
     assert read(out_mm=500.0, exact=True, low_mm=400.0)["out_mm"] is None
@@ -1614,7 +1621,10 @@ def test_calibration_line_for_an_over_reading_ace(rig, caplog):
     with caplog.at_level(logging.INFO):
         load_a(c, tube)
     row = c.under_read_log[-1]
-    assert 1.0 < row["counted_mm"] / row["real_mm"] < 1.04, row
+    # RB-34: the over-reading encoder is no longer the credited count: the smaller (here the motor, the real
+    # travel) is; the larger is kept beside it
+    assert 0.98 < row["counted_mm"] / row["real_mm"] < 1.02, row
+    assert row["counted_hi_mm"] >= row["counted_mm"], row
     assert "short of rest" in caplog.text and "reverse reads 10" in caplog.text
 
 

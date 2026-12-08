@@ -34,9 +34,11 @@ HUB_BACKOFF_STEP_MM = 25
 #: point at the tube they share after the hub.
 SHARED_STALL_BAND_MM = 30
 
-#: RB-25: a withdrawal to rest commands this share of the distance. The ACE under-reads reverse travel
-#: (a few %, not exactly known), and a measured withdrawal runs until its reading reaches the target; a
-#: share at or below the worst under-read ends at or slightly short of rest, never past it.
+#: RB-25: a withdrawal to rest commands this share of the distance. The ACE's encoder and motor counts can
+#: disagree either way (RB-34: reverse under-reads to ~0.92 and over-reads to ~1.3 measured, A4 2026-12-08);
+#: a measured withdrawal runs until its reading reaches the target, so a share at or below the worst
+#: under-read ends at or slightly short of rest, never past it, and an over-read ends it shorter still. It is
+#: also the margin `f` on far-out ends after a reverse (RB-34 §2.5): it covers a combined error up to 1/f.
 REST_WITHDRAW_FRACTION = 0.90
 
 #: RB-25: the longest single ACE reverse command of a measured withdrawal; longer ones go in steps.

@@ -99,7 +99,9 @@ def test_callback_abort_in_the_adaptive_loop_issues_nothing_further(rig):
     assert c.select_tool(0).ok
     del c._adaptive_backoff                                      # the real, unit-commanding backoff
     during_print(c)
-    u.observed_reverse = dict(decoder_mm=-900, motor_length_mm=900, motor_steps=60)
+    # RB-34: a fixed 900 mm reading is torn on the unload's small paired reverses (past 2 x requested + 50),
+    # which now credits nothing there; the simulator's own travel is a plausible reading for every move.
+    u.observed_reverse = None
     fired = {}
 
     def probe(d, op, serial, time_s, frozen, **kw):

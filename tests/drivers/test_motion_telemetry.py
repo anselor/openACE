@@ -308,4 +308,6 @@ def test_gross_counter_outlier_is_not_promoted_to_disagreement_pattern():
     TelemetryMixin._telemetry_values(record, {"feed_info": [
         {"steps": 2414, "length": 195, "decoder": 1}]}, 0)
     assert "motor_encoder_pattern" not in record
-    assert not record["valid"]
+    # RB-34: no envelope verdict; the torn counts are evidence and are not credited (combine_counts)
+    assert record["valid"] and record["classification"] == "indeterminate"
+    assert record["envelope_exceeded"] == ["motor_length", "motor_steps"]

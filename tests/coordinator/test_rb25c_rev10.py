@@ -296,7 +296,9 @@ def test_converged_park_uses_decoder_count(rig):
     assert recipe["rb25"]["plan"] == "clear" and recipe["path_clear_mm"] == 1300, recipe
     # the rev 7 build (88da23e) on this rig: the same commands, and the decoder's count as the withdrawal
     assert [m[2] for m in u.moves[before:] if m[0] == "retract" and m[1] == 0] == [5, 300, 300, 300, 300, 100]
-    assert float(recipe["clearance_observed_mm"]) == 1430.0, recipe
+    # RB-34: the clearance is credited by the smaller count (the motor here); the decoder's larger is kept beside it
+    assert float(recipe["clearance_high_mm"]) == 1430.0, recipe
+    assert float(recipe["clearance_observed_mm"]) < 1430.0, recipe
     assert c._routes(A)[0] == 1300                                   # not raised: no steps past the plan
 
 

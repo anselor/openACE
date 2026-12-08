@@ -51,6 +51,7 @@
           "nozzle_temp": 210,
           "source": "user",
           "spool_id": null,
+          "transparent": false,
           "vendor": "",
           "weight": null
         },
@@ -313,6 +314,7 @@
         "nozzle_temp": "<int>",
         "source": "<str>",
         "spool_id": null,
+        "transparent": "<bool>",
         "vendor": "<str>",
         "weight": null
       }
@@ -351,6 +353,7 @@
           "nozzle_temp": "<int>",
           "source": "<str>",
           "spool_id": null,
+          "transparent": "<bool>",
           "vendor": "<str>",
           "weight": null
         },

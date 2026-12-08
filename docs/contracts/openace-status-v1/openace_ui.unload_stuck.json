@@ -35,7 +35,8 @@
         "color": null,
         "known": false,
         "material": null,
-        "nozzle_temp": null
+        "nozzle_temp": null,
+        "transparent": null
       },
       "material": "",
       "name": "",
@@ -45,6 +46,7 @@
       "state": "unknown",
       "temp": 0,
       "tip_profile": null,
+      "transparent": false,
       "vendor": ""
     },
     {
@@ -61,7 +63,8 @@
         "color": null,
         "known": false,
         "material": null,
-        "nozzle_temp": null
+        "nozzle_temp": null,
+        "transparent": null
       },
       "material": "PLA",
       "name": "eSUN PLA Green",
@@ -71,6 +74,7 @@
       "state": "in_transit",
       "temp": 220,
       "tip_profile": null,
+      "transparent": false,
       "vendor": "eSUN"
     }
   ],
@@ -122,6 +126,7 @@
           "present": true,
           "temp": 220,
           "tip_profile": null,
+          "transparent": false,
           "vendor": "eSUN"
         },
         {
@@ -135,6 +140,7 @@
           "present": true,
           "temp": 220,
           "tip_profile": null,
+          "transparent": false,
           "vendor": "ELEGOO"
         },
         {
@@ -148,6 +154,7 @@
           "present": false,
           "temp": 0,
           "tip_profile": null,
+          "transparent": false,
           "vendor": ""
         },
         {
@@ -161,6 +168,7 @@
           "present": null,
           "temp": 0,
           "tip_profile": null,
+          "transparent": false,
           "vendor": ""
         }
       ],

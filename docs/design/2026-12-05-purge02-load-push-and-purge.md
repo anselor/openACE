@@ -133,7 +133,9 @@ under-purge.
 
 **One colour normalisation point:** every colour, from slot identities, `OPENACE_SET_FILAMENT`, AFC
 `SET_COLOR`, and the Orca header's filament colours, is normalised once before the rule: strip `#`,
-upper-case, must be bare `RRGGBB`, else unknown. Status alone shows `#RRGGBB`.
+upper-case, must be bare `RRGGBB`, else unknown. Status alone shows `#RRGGBB`. (COLOR-01, 2026-12-08:
+also `RRGGBB00` for clear filament, flushed as white as in Orca; see
+`2026-12-08-color01-clear-filament.md`.)
 
 **Colour (G3):** a port of OrcaSlicer `src/libslic3r/FlushVolCalc.cpp`
 `FlushVolCalculator::calc_flush_vol()` / `calc_flush_vol_rgb()`, with `RGB2HSV` from
@@ -148,7 +150,8 @@ upper-case, must be bare `RRGGBB`, else unknown. Status alone shows `#RRGGBB`.
 
 The 4-decimal rounding makes double arithmetic match Orca's float32 on exact cases (black -> white is
 560, not 559). Not ported: Orca's measured lookup tables (`resources/flush/flush_data_*.txt`), the x1.3
-factor of non-zero flush datasets, support rules, and alpha (the wire format has none).
+factor of non-zero flush datasets, support rules, and alpha (the wire format has none; COLOR-01 later
+ports Orca's alpha 0 = white for clear filament).
 
 Lead defaults around the port: `min_flush_vol` 0 on the ZR-Ultra (no cutter; the push fills the
 nozzle); an identical filament (same material, same colour set) gets the minimum prime only, as Orca's

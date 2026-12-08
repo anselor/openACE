@@ -28,6 +28,7 @@ import re
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
+from ..domain.purge_rule import colour_text
 from ..model.guards import check_route_change
 from ..model.labels import slot_label, unit_title
 from ..model.loaded import FilamentIdentity
@@ -75,11 +76,19 @@ class EditResult:
     code: str = ""      # a stable reason for a refusal a caller may act on; "" otherwise
 
 
+COLOR_FORMS = "RRGGBB, or RRGGBB00 for clear filament"
+
+
 def normalize_color(text: str) -> Optional[str]:
+    """`#RRGGBB`, `#RRGGBB00` for clear filament (COLOR-01: Orca's alpha 0; any other alpha byte is
+    dropped), "" for none, or None when unreadable."""
     if not text:
         return ""
     m = _COLOR.match(text.strip())
-    return "#" + m.group(1).upper() if m else None
+    if not m:
+        return None
+    alpha = (m.group(2) or "").upper()
+    return "#" + m.group(1).upper() + ("00" if alpha == "00" else "")
 
 
 class SlotRowsRefused(Exception):
@@ -314,12 +323,13 @@ class Editor:
             return EditResult(False, "%s has RFID data; add OVERRIDE=1 to replace it" % label)
         norm = normalize_color(color)
         if norm is None:
-            return EditResult(False, "COLOR must be RRGGBB or #RRGGBB, got %r" % color)
+            return EditResult(False, "COLOR must be %s, got %r" % (COLOR_FORMS, color))
         topo, dm, ids, names, layout = self._copies()
         ids[key] = FilamentIdentity(material, norm, int(temp), int(bed), name or "", spool_id, None, "user",
                                     vendor or "", line or "", color_name or "")
         shown = ids[key].display_name() or material
-        return self._commit(topo, dm, ids, names, layout, "%s = %s %s %dC" % (label, shown, norm, int(temp)),
+        return self._commit(topo, dm, ids, names, layout,
+                            "%s = %s %s %dC" % (label, shown, colour_text(norm), int(temp)),
                             identity_only=True)
 
     def patch_filament(self, head: str, unit: Optional[str], slot: Optional[int], material: Optional[str] = None,
@@ -343,13 +353,14 @@ class Editor:
         if color is not None:
             norm = normalize_color(color)
             if norm is None:
-                return EditResult(False, "COLOR must be RRGGBB or #RRGGBB, got %r" % color)
+                return EditResult(False, "COLOR must be %s, got %r" % (COLOR_FORMS, color))
         ids[key] = FilamentIdentity(current.material if material is None else material, norm,
                                     current.nozzle_temp, current.bed_temp, current.name, current.spool_id,
                                     current.weight, "user", current.vendor, current.line, current.color_name)
         note = "" if ids[key].nozzle_temp else (" (no temperature yet: set OPENACE_SET_FILAMENT TEMP= or let the "
                                                  "slicer expectations supply it)")
-        return self._commit(topo, dm, ids, names, layout, "%s = %s %s%s" % (label, ids[key].material, norm, note),
+        return self._commit(topo, dm, ids, names, layout,
+                            "%s = %s %s%s" % (label, ids[key].material, colour_text(norm), note),
                             identity_only=True)
 
     def rename_unit(self, unit: str, name: str) -> EditResult:

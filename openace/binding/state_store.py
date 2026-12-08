@@ -421,21 +421,45 @@ class StateStore:
             return None, None
         return entry.get("clear_mm"), entry.get("reach_mm")
 
+    def read_slot_head_hi(self, destination, fingerprint):
+        """RB-34: `head_hi_mm` (the route by the larger ACE count) for this route when its fingerprint still
+        matches, else None."""
+        if self.document_status in ("corrupt", "incompatible") or destination.is_direct:
+            return None
+        key = route_key(destination.head, destination.unit, destination.slot)
+        try:
+            entry = validated_slot_distance(key, self.slot_distances.get(key))
+        except (PersistenceError, ValueError, OverflowError, TypeError, AttributeError):
+            return None
+        if not self._route_wired(entry, self.topology) or entry["fingerprint"] != fingerprint:
+            return None
+        return entry.get("head_hi_mm")
+
     _KEEP = object()
 
     def slot_distance_candidate(self, destination, fingerprint, hub_mm=None, head_mm=None, clear_mm=_KEEP,
-                                reach_mm=_KEEP) -> RuntimeState:
-        """`clear_mm`/`reach_mm` (RB-25C) are kept from the stored entry (same fingerprint) unless given."""
+                                reach_mm=_KEEP, head_hi_mm=_KEEP) -> RuntimeState:
+        """`clear_mm`/`reach_mm` (RB-25C) and `head_hi_mm` (RB-34) are kept from the stored entry (same
+        fingerprint) unless given; a kept `head_hi_mm` below a new `head_mm` is raised to it."""
         if self.document_status in ("corrupt", "incompatible"):
             raise PersistenceError("cannot record slot distances while openace_state is %s" % self.document_status)
         key = route_key(destination.head, destination.unit, destination.slot)
         kept_clear, kept_reach = self.read_slot_routes(destination, fingerprint)
         clear_mm = kept_clear if clear_mm is StateStore._KEEP else clear_mm
         reach_mm = kept_reach if reach_mm is StateStore._KEEP else reach_mm
+        if head_hi_mm is StateStore._KEEP:
+            head_hi_mm = self.read_slot_head_hi(destination, fingerprint)
+        if head_mm is None:
+            head_hi_mm = None
+        elif head_hi_mm is not None:
+            head_hi_mm = max(int(head_mm), int(head_hi_mm))
+            if head_hi_mm == int(head_mm):
+                head_hi_mm = None
         entry = validated_slot_distance(key, {"head": destination.head, "unit": destination.unit,
                                               "slot": destination.slot, "hub_mm": hub_mm,
                                               "head_mm": head_mm, "fingerprint": fingerprint,
-                                              "clear_mm": clear_mm, "reach_mm": reach_mm})
+                                              "clear_mm": clear_mm, "reach_mm": reach_mm,
+                                              "head_hi_mm": head_hi_mm, "counts": 2})   # RB-34: written marked
         if not self._route_wired(entry, self.topology):
             raise PersistenceError("route %s is not configured" % key)
         candidate = self.snapshot()

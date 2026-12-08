@@ -2,10 +2,14 @@
 
 The colour part is a port of OrcaSlicer src/libslic3r/FlushVolCalc.cpp
 (FlushVolCalculator::calc_flush_vol / calc_flush_vol_rgb, formula path only) with RGB2HSV from
-src/slic3r/Utils/ColorSpaceConvert.cpp, at OrcaSlicer commit 45a1499. Orca's measured lookup tables,
-its x1.3 dataset factor and alpha are not ported. The material term is openACE's own. The fixture is
-docs/contracts/purge-rule-v2/vectors.json. Printer-neutral: the printer's own numbers
-(`min_flush_vol`, the minimum prime) are arguments.
+src/slic3r/Utils/ColorSpaceConvert.cpp, at OrcaSlicer commit 45a1499. Orca's measured lookup tables
+and its x1.3 dataset factor are not ported.
+
+COLOR-01: Orca's alpha 0 (transparent) is ported. A clear colour is the bare `RRGGBB00` and flushes as
+white, as in Orca's calc_flush_vol; any other alpha byte is dropped.
+
+The material term is openACE's own. The fixture is docs/contracts/purge-rule-v3/vectors.json (schema
+v4). Printer-neutral: the printer's own numbers (`min_flush_vol`, the minimum prime) are arguments.
 """
 import math
 import re
@@ -15,22 +19,52 @@ MATERIAL_MM3 = 150           # openACE addition: material differs, or either is 
 _HEX = re.compile(r"^[0-9A-F]{6}(?:[0-9A-F]{2})?$")
 
 
+CLEAR_ALPHA = "00"           # Orca: alpha 0 = transparent
+
+
+def _canonical(text):
+    """Bare upper-case hex: `RRGGBB`, or `RRGGBB00` for clear (any other alpha byte is dropped), else
+    None."""
+    text = text.upper()
+    if not _HEX.match(text):
+        return None
+    return text if text[6:] == CLEAR_ALPHA else text[:6]
+
+
 def normalise_colour(value):
-    """Every colour that reaches the rule passes here once: strip '#', upper-case, bare RRGGBB (Orca's
-    RRGGBBAA loses its alpha byte), else None (unknown)."""
+    """Every colour that reaches the rule passes here once: strip '#', upper-case, bare RRGGBB, or
+    RRGGBB00 for clear filament (Orca's alpha 0; any other alpha byte is dropped), else None (unknown)."""
     if not isinstance(value, str):
         return None
     text = value.strip()
     if text.startswith("#"):
         text = text[1:]
-    text = text.upper()
-    return text[:6] if _HEX.match(text) else None
+    return _canonical(text)
+
+
+def is_clear(value):
+    """True when `value` is a clear (transparent) colour; False for opaque and unknown alike."""
+    colour = normalise_colour(value)
+    return colour is not None and len(colour) == 8
 
 
 def status_colour(value):
-    """A normalised colour as status shows it ("#RRGGBB"), or None."""
+    """A colour as status shows it ("#RRGGBB", never the clear byte), or None."""
     colour = normalise_colour(value)
-    return "#" + colour if colour is not None else None
+    return "#" + colour[:6] if colour is not None else None
+
+
+def opaque_part(value):
+    """`value` without a clear byte ("#FFFFFF00" -> "#FFFFFF"); any other value unchanged, so a status
+    field keeps its "" or "#RRGGBB" exactly as before."""
+    if is_clear(value):
+        return value.strip()[:-2]
+    return value
+
+
+def colour_text(value):
+    """A colour as a person reads it in a reply: "clear" for clear filament, else the value itself."""
+    return "clear" if is_clear(value) else value
 
 
 def _rgb2hsv(r, g, b):
@@ -71,21 +105,27 @@ def _flush_rgb(src, dst):
     return int(round(max(tri, 60.0), 4))
 
 
+def _wire(colour):
+    """A rule input in the wire format (bare RRGGBB or RRGGBB00, either case; '#' is not part of it)
+    as its canonical string, else None."""
+    if not isinstance(colour, str) or len(colour) not in (6, 8):
+        return None
+    return _canonical(colour)
+
+
 def _rgb(colour):
-    if not isinstance(colour, str) or len(colour) != 6:
-        return None
-    try:
-        return tuple(int(colour[i:i + 2], 16) for i in (0, 2, 4))
-    except ValueError:
-        return None
+    """A canonical colour as RGB; clear flushes as white (Orca calc_flush_vol)."""
+    if len(colour) == 8:
+        return (255, 255, 255)
+    return tuple(int(colour[i:i + 2], 16) for i in (0, 2, 4))
 
 
 def _colours(filament):
-    """Every colour of `filament` as RGB tuples, or None when any is unknown."""
+    """Every colour of `filament` as canonical strings, or None when any is unknown."""
     if filament is None or filament.get("color") is None:
         return None
-    rgbs = [_rgb(c) for c in [filament["color"]] + list(filament.get("additional_colors") or [])]
-    return None if any(c is None for c in rgbs) else rgbs
+    found = [_wire(c) for c in [filament["color"]] + list(filament.get("additional_colors") or [])]
+    return None if any(c is None for c in found) else found
 
 
 def material_base(material):
@@ -106,14 +146,15 @@ def _material(filament):
 
 def purge_rule(old, new, min_flush_vol=0, minimum_prime=15):
     """The purge in mm^3 from `old` (the filament last through the nozzle, None = nothing known) to
-    `new`. Each is {"material", "color" (bare RRGGBB), "additional_colors"}. Returns the fixture's
-    `expect` shape (without `purge_mm`)."""
+    `new`. Each is {"material", "color" (bare RRGGBB, or RRGGBB00 for clear), "additional_colors"}.
+    Returns the fixture's `expect` shape (without `purge_mm`). `identical` compares the canonical
+    strings, so white and clear are different filaments although both flush as white."""
     o, n = _colours(old), _colours(new)
     mo, mn = _material(old), _material(new)
     if o is not None and n is not None and mo is not None and mo == mn and sorted(o) == sorted(n):
         return {"case": "identical", "colour_mm3": 0, "material_mm3": 0, "purge_mm3": minimum_prime}
-    olds = o if o is not None else [(0, 0, 0)]              # unknown old: black
-    news = n if n is not None else [(255, 255, 255)]        # unknown new: white
+    olds = [_rgb(c) for c in o] if o is not None else [(0, 0, 0)]              # unknown old: black
+    news = [_rgb(c) for c in n] if n is not None else [(255, 255, 255)]        # unknown new: white
     best, pair = -1, None
     for a in olds:
         for b in news:

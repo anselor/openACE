@@ -9,6 +9,7 @@ from .typed_failure import (OutcomeClass, TypedFailure, telemetry_values, slot_r
                             SLOT_UNREADABLE_CAUSES, TELEMETRY_CAUSES)
 from ..model.lane_data import identity_key
 from .unit_caps import holds_filament_when_idle, measures_travel
+from .observations import move_counts
 from .assist_state import ASSIST_DROPPED, ASSIST_ENABLED, ASSIST_UNCERTAIN
 from .assist import DROP_WORD
 
@@ -241,11 +242,24 @@ class AutoUnloadMixin:
         finished = [a for a in attempts if a.get("outcome") in ("done", "stopped")]
         ext = sum(a.get("mm", 0) for a in finished if a.get("motor") == "ext")
         ace = sum(a.get("mm", 0) for a in finished if a.get("motor") == "ace")
-        measured = [abs(a["telemetry"]["travel_mm"]) for a in finished if a.get("motor") == "ace"
-                    and isinstance(a.get("telemetry"), dict)
-                    and isinstance(a["telemetry"].get("travel_mm"), (int, float))]
-        text = "extruder %g mm, ACE %g mm commanded%s" % (
-            ext, ace, ", %.0f mm measured by the ACE encoder" % sum(measured) if measured else "")
+        # RB-34 (L3): the encoder's and the motor's own counts, never the credit presented as "the encoder"
+        measured, motors = [], []
+        for a in finished:
+            if a.get("motor") != "ace":
+                continue
+            if isinstance(a.get("decoder_mm"), (int, float)):
+                measured.append(abs(float(a["decoder_mm"])))
+            elif isinstance(a.get("telemetry"), dict) and isinstance(a["telemetry"].get("travel_mm"), (int, float)):
+                measured.append(abs(a["telemetry"]["travel_mm"]))
+            else:
+                continue
+            motors.append(a.get("motor_mm") if isinstance(a.get("motor_mm"), (int, float)) else None)
+        words = ""
+        if measured:
+            words = ", %.0f mm measured by the ACE encoder" % sum(measured)
+            if motors and None not in motors and abs(sum(motors) - sum(measured)) >= 1:
+                words += " and %.0f mm by its motor" % sum(motors)
+        text = "extruder %g mm, ACE %g mm commanded%s" % (ext, ace, words)
         totals = status.get("totals")
         if totals and totals.get("tries"):
             # UNLOAD-01: the assisted reverse gives the ACE no length; what it measured is the evidence.
@@ -275,6 +289,7 @@ class AutoUnloadMixin:
         progress = MotionProgress(mm, mm)
         deadline = deadline if deadline is not None else self.clock.now() + self.config.capture_step_timeout_s
         last_telemetry = None
+        usable = True
         try:
             while not progress.done:
                 amount = progress.next_mm()
@@ -289,7 +304,10 @@ class AutoUnloadMixin:
                 why = self._auto_ace_retract_once(recipe, op, part, amount, deadline)
                 record = recipe.get("last_reverse_observation")
                 if record is not None and record.get("id") == part and record.get("actual_mm") is not None:
-                    progress.record(amount, record["actual_mm"])
+                    # RB-34 (H1): progress by the smaller count; the larger is carried beside it (observed_high)
+                    progress.record(amount, record["actual_mm"], record.get("high_mm"), record.get("decoder_mm"),
+                                    record.get("motor_mm"))
+                    usable = usable and record.get("decoder_usable", True) is not False
                     last_telemetry = record.get("telemetry")
                 if why:
                     return why
@@ -300,6 +318,10 @@ class AutoUnloadMixin:
             # credits it and a retry continues from where the filament is.
             if progress.commands:
                 recipe["last_reverse_observation"] = {"id": sub, "actual_mm": progress.observed,
+                                                      "high_mm": progress.observed_high,
+                                                      "decoder_mm": progress.decoder_sum,
+                                                      "motor_mm": progress.motor_sum,
+                                                      "decoder_usable": usable,
                                                       "commanded_mm": progress.commanded,
                                                       "command_count": progress.commands,
                                                       "telemetry": last_telemetry}
@@ -364,28 +386,36 @@ class AutoUnloadMixin:
             if not why and travel > 0:
                 why = "wrong encoder direction (encoder %g mm)" % travel
             if why:
+                # RB-34: only a missing or refused observation, or a wrong direction, ends here; a disagreement
+                # between the counts never does (the unit credits the smaller)
+                label = self._label(old) if hasattr(self, "_label") else "%s:%d" % (old.unit, old.slot)
                 return UnloadFailure({C.INSPECT},
                                      "adaptive reverse observation unavailable; operator assessment required: %s "
-                                     "(%s:%d, %s; possible causes: %s)"
-                                     % (why, old.unit, old.slot, telemetry_values(_seen) or "no counters reported",
+                                     "(%s, %s; possible causes: %s)"
+                                     % (why, label, telemetry_values(_seen) or "no counters reported",
                                         TELEMETRY_CAUSES))
-            observed = abs(travel)
-            telemetry_entry["actual_mm"] = observed
-            # RB-25C rev 10: both reverse counts (the decoder and the motor), for the larger-count bound and the
-            # slot's highest reverse ratio (§3.4.1)
-            motor = (getattr(_seen, "detail", None) or {}).get("motor_length_mm")
-            motor = abs(float(motor)) if isinstance(motor, (int, float)) and not isinstance(motor, bool) \
-                and math.isfinite(motor) else observed
-            telemetry_entry["motor_mm"] = motor
-            if hasattr(self, "_note_reverse"):
-                self._note_reverse(old, mm, observed, motor)
+            # RB-34: actual_mm the smaller usable count (lo: progress, clearance, far ends), high_mm the larger
+            # (hi: the eject bound U), both raw counts for evidence and the slot's reverse ratio (§3.4.1)
+            counts = move_counts(_seen)
+            observed = counts.lo if counts is not None else abs(travel)
+            telemetry_entry.update(actual_mm=observed, high_mm=counts.hi if counts is not None else observed,
+                                   decoder_mm=(abs(counts.decoder) if counts is not None and counts.decoder is not None
+                                               else (None if counts is not None else observed)),
+                                   motor_mm=counts.motor if counts is not None else None,
+                                   decoder_usable=counts.decoder_usable if counts is not None else True)
+            record["decoder_mm"], record["motor_mm"] = telemetry_entry["decoder_mm"], telemetry_entry["motor_mm"]
+            if hasattr(self, "_note_reverse") and telemetry_entry["decoder_mm"] is not None:
+                motor = telemetry_entry["motor_mm"]
+                self._note_reverse(old, mm, telemetry_entry["decoder_mm"],
+                                   motor if motor is not None else telemetry_entry["decoder_mm"])
             recipe["last_reverse_observation"] = telemetry_entry
             record["telemetry"] = telemetry_entry["telemetry"]
             # Live 2026-09-20: a 1094 mm clearance read a few mm over, a 3 mm band rejected it, nothing
             # was credited, and the retry re-ran the FULL clearance and pulled the filament out of the
-            # ACE. Operator rule: an over-read is accepted as is and credited; only a shortfall of
-            # more than 10 mm earns a further move (MotionProgress). The ACE's slot-empty flag, not a
-            # length band, is what stops a runaway (see _source_slot_empty).
+            # ACE. Operator rule: an over-read is accepted and credited by the smaller count (RB-34: live
+            # 2026-12-08 A4's encoder read 389 mm where its motor counted 298); only a shortfall of more
+            # than 10 mm earns a further move (MotionProgress). The ACE's slot-empty flag, not a length
+            # band, is what stops a runaway (see _source_slot_empty).
         return ""
 
     def _ace_reverse_fault(self, unit, old, op, sub, mm, motion, record):
@@ -802,7 +832,7 @@ class AutoUnloadMixin:
             head = (recipe.get("rb25") or {}).get("head_mm")
             if head:
                 # From where it actually starts (the capture fed it past the sensor) back to rest, as
-                # a command (the ACE under-reads reverse travel).
+                # a command (`_to_rest_mm` commands the share that ends short of rest; RB-34 §2.5).
                 recipe["path_clear_mm"] = self._to_rest_mm(self._withdrawal_origin(old, head, recipe))
             else:
                 recipe["path_clear_mm"] = max(1, int(math.ceil(recipe["path_clear_mm"] - before)))
@@ -819,7 +849,27 @@ class AutoUnloadMixin:
             # RB-25: a long withdrawal goes in measured steps (never one 1500 mm command), the slot flag
             # and the inlet read between them.
             step = min(step, int(getattr(self.config, "withdraw_step_mm", 300) or 300))
-        for i, mm in enumerate(self.capture_steps(remaining, step) if remaining else []):
+        # RB-34 rev 3d (§6.3, B1): the withdrawal runs by the smaller count to its target AND stops when the larger
+        # count's sum reaches U; each command is sized so the larger count cannot pass U (the slot's highest
+        # reverse ratio, as the pair sizes its commands). A U stop completes the withdrawal (S2): unproven, no
+        # clearance retry, no pause.
+        target = float(recipe["path_clear_mm"])
+        bounded = cap is not None and recipe.get("adaptive") and hasattr(self, "_r_max")
+        i, idle = 0, 0
+        while remaining:
+            prev = float(recipe.get("clearance_observed_mm", 0.0) or 0.0)
+            mm = min(step, remaining)
+            if bounded:
+                from .pair_bounds import reverse_command_mm
+                room = float(cap) - float(recipe.get("rb25c_w_max") or 0.0)
+                sized = reverse_command_mm(room, self._r_max(old), main=False)
+                if not sized:
+                    recipe["rb25c_bound_hit"] = True
+                    logging.info("openace: %s: withdrawal stopped at its bound U %.0f mm by the larger count (%.0f "
+                                 "by the smaller); not proven clear of the hub", self._label(old), float(cap),
+                                 float(recipe.get("clearance_observed_mm", 0.0) or 0.0))
+                    break
+                mm = min(mm, int(sized))
             why = self._auto_guard(recipe, op, require_clear=True)
             if why:
                 return why
@@ -833,6 +883,21 @@ class AutoUnloadMixin:
             why = self._auto_guard(recipe, op, require_clear=True)
             if why:
                 return why
+            i += 1
+            done = float(recipe.get("clearance_observed_mm", 0.0) or 0.0)
+            if recipe.get("adaptive"):
+                # owner rule: a short move is progress; two steps in a row that credit nothing are no progress
+                idle = idle + 1 if done <= prev else 0
+                if idle >= 2:
+                    return UnloadFailure({C.NO_PROGRESS}, "%s did not move back: two withdrawal steps in a row "
+                                         "credited nothing (%.0f of %.0f mm by the smaller count)"
+                                         % (self._label(old), done, target))
+            if not recipe.get("adaptive"):
+                remaining = max(0, remaining - mm)      # commanded recipe (no measured travel)
+            else:
+                left = target - done
+                # a short move is progress: the next command asks for what is left (MotionProgress's 10 mm rule)
+                remaining = int(math.ceil(left)) if left > 10.0 else 0
         if self.clock.now() > deadline:
             return UnloadFailure({C.BUDGET_EXHAUSTED}, "clearance deadline exhausted during final verification")
         self.unload_status["state"] = "recipe_complete"
@@ -1319,10 +1384,14 @@ class AutoUnloadMixin:
         if record and record["id"] == sub and record.get("actual_mm") is not None:
             # Credit what was observed even when the step then failed: a retry must continue from
             # where the filament IS, never repeat the whole clearance (live 2026-09-20).
+            # RB-34: hub clearance by the smaller count (lo); the larger (hi) separately, for near ends and U
             recipe["clearance_observed_mm"] = recipe.get("clearance_observed_mm", 0.0) + record["actual_mm"]
+            high = record.get("high_mm")
+            high = max(float(record["actual_mm"]), float(high)) if high is not None else float(record["actual_mm"])
+            recipe["clearance_high_mm"] = float(recipe.get("clearance_high_mm") or 0.0) + high
             # RB-25C rev 10 (§3.4.3): the withdrawal by the larger reverse count, which only the bound U reads
-            recipe["rb25c_w_max"] = float(recipe.get("rb25c_w_max") or 0.0) + max(
-                float(record["actual_mm"]), float(record.get("motor_mm") or record["actual_mm"]))
+            # (RB-34 H1: the aggregate's own larger-count sum, never the decoder sum)
+            recipe["rb25c_w_max"] = float(recipe.get("rb25c_w_max") or 0.0) + high
             self.unload_status["clearance_observed_mm"] = recipe["clearance_observed_mm"]
             self.unload_status.setdefault("clearance_observations", []).append(record)
         if why:
