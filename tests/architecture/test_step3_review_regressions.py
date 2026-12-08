@@ -207,8 +207,8 @@ def test_commit_converted_to_hold_is_reported_as_failed_and_assist_is_not_orphan
     coord.config.print_active = lambda: True
     start_buffer = coord._start_buffer
 
-    def late_stop(destination, op_id):
-        reason = start_buffer(destination, op_id)
+    def late_stop(destination, op_id, **kwargs):
+        reason = start_buffer(destination, op_id, **kwargs)
         coord.operation_manager.add_unresolved(op_id, "ace0")
         return reason
 

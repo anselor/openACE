@@ -115,7 +115,8 @@ release; a screen guards its calls on the command being registered.
   of your own.
 - `step` (optional string, 2026-12-02) is the key of that sentence, present only while running and
   only with a non-empty `message`: `homing`, `pick_up`, `park`, `heat`, `unload`, `tip_shape`,
-  `pull_back`, `feed`, `repush`, `reposition`, `return`, `hub_check`, `capture`, `push`, `purge`. For localizing; ignore
+  `pull_back`, `feed`, `repush`, `reposition`, `return`, `hub_check`, `capture`, `push`, `purge`, `free_tail`
+  (2026-12-07, RB-31: "Freeing the end of the A2 spool", before a head on a spent spool's tail extrudes). For localizing; ignore
   values you do not know and show `message`.
 - `detail` (optional string) says what the active phase is doing when that is more than its name: `"repush"` (a stalled feed backed off 50 mm and is pushing again), `"pull_back"` (a failed attempt's filament is returning to the unit before the next attempt), `"reposition"` (the head is moving to another feed position), `"return"` (the head is coming back to the purge position), `"hub_check"` (a load stopped near the hub of a head several slots feed: the head's other slots are each fed forward and back, one at a time). Absent otherwise; it clears when the phase changes. Ignore values you do not know.
 - `stopping` (optional, `true`) is present only while a requested stop is waiting for the tip or the pull-back to finish (see Stop below): say "Stopping after the tip" while `step` is `tip_shape`, else "Stopping after the pull-back". Absent otherwise, and never on a finished row.

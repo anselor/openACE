@@ -409,7 +409,46 @@ class BufferAssistMixin:
                     continue
                 self._buffer_fault(owner, str(ev.data.get("reason", "assist fault")))
 
-    def _start_buffer(self, d, op, direction="feed", tip_shaping=False):
+    def _release_held_tail(self, d, op):
+        """RB-31 B4. openACE stopped `d`'s spent slot before its unit let go of the tail, so the unit may
+        still grip it: push it clear (one tracked feed, its stop confirmed) before this head pulls on it.
+        Asked first with the side-effect-free `holds_tail`, so nothing waits when nothing is held. The
+        same strand goes into the same head, so the head's record stays as it is (Invariant S does not
+        apply). Returns "" to carry on, or the unconfirmed-stop text (the print pauses; Resume retries)."""
+        unit = self.units[d.unit]
+        try:
+            if not unit.holds_tail(d.slot):
+                return ""
+        except Exception:
+            logging.exception("openace: asking %s whether it holds a tail failed", self._label(d))
+            return ""
+        self._progress("step", ("free_tail", "%s:%d" % (d.unit, d.slot)))
+        timeout = float(self.config.retract_timeout_s)
+        session = unit.snapshot().session
+        sub = op + ":release-tail"
+        motion = None
+        try:
+            motion = self._motion(unit, d.slot, sub, lambda token: unit.release_held_tail(d.slot, timeout, token),
+                                  timeout)
+        finally:
+            if motion is None:
+                # Raised between the issue and the stop (as `ace_feed` guards): the stop is still requested.
+                self._adaptive_stop_completed(unit, d.slot, sub + ":stop", op, session, False, {})
+        if not motion.issued:
+            logging.info("openace: freeing the end of the %s spool was %s: %s", self._label(d),
+                         "aborted" if motion.reason == "aborted" else "refused", motion.reason)
+            return ""
+        result = {}
+        if not self._adaptive_stop_completed(unit, d.slot, sub + ":stop", op, session, motion.ok, result):
+            return "could not confirm %s stopped after freeing the end of its spool; %s" % (
+                self._label(d), retry_words(self))
+        logging.info("openace: freeing the end of the %s spool: %s", self._label(d),
+                     "done" if motion.ok else "did not complete (%s)" % motion.reason)
+        return ""
+
+    def _start_buffer(self, d, op, direction="feed", tip_shaping=False, release_tail=False):
+        """`release_tail`: this head extrudes next (a re-select in a print, RESUME's, a screen Extrude),
+        so a tail its unit holds is pushed clear first (RB-31 B4). Never from a load or an unload."""
         if direction not in ("feed", "rollback"):
             return "assist direction must be feed or rollback"
         if direction == "feed" and not self._buffer_required(d) and not self._print_assist(d):
@@ -424,7 +463,8 @@ class BufferAssistMixin:
             # stop protocol (confirmed stops, watchdogs) is the safeguard, not a config token.
         if direction == "feed":
             if self._on_tail(d):
-                return ""                           # nothing to assist: the head pulls the tail itself
+                # Nothing to assist: the head pulls the tail itself -- unless the unit still grips it.
+                return self._release_held_tail(d, op) if release_tail else ""
             why = self._buffer_preflight(d)
             if why:
                 return why
@@ -678,6 +718,11 @@ class BufferAssistMixin:
         operation.begin_printer(self._printer_operation_horizon())
         try:
             if started:
+                # RB-31: a held tail is pushed clear before the extrude; its own words, not the assist's.
+                why = self._release_held_tail(d, op) if self._on_tail(d) else ""
+                if why:
+                    problems.append(why)
+                    return "; ".join(problems)
                 why = self._start_buffer(d, op)
                 if why:
                     problems.append("feed assist could not be started: %s" % why)

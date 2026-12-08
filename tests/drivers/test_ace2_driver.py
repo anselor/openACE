@@ -19,16 +19,19 @@ from tests.transport.test_session_pty import Marshal
 
 
 class Rig:
-    def __init__(self, config=None, uid=(1, 2, 3)):
+    def __init__(self, config=None, uid=(1, 2, 3), clock=None):
+        """`clock`: one injectable `now` shared by the session (its write times) and the driver (RB-31
+        S4/X5), so a stop guard compares a write time and the driver's time on the same clock."""
         self.device = Ace2Device(uid=uid)
         self.link = PtyLink(self.device)
         self.marshal = Marshal()
         self.events = []
+        timing = {} if clock is None else {"now": clock}
         self.session = SerialSession("ace0", V2Framing(),
                                      lambda: open_port(self.link.path, "ace2"), self.marshal,
-                                     tick_s=0.01)
+                                     tick_s=0.01, **timing)
         self.driver = Ace2Driver("ace0", self.session, config or Ace2Config(),
-                                 usb_serial="ACE2SERIAL1")
+                                 usb_serial="ACE2SERIAL1", **timing)
         self.session._on_connection = self.driver.on_connection
         self.driver.subscribe(self.events.append)
 

@@ -58,7 +58,7 @@ interface but the core never calls it (section 1, section 5).
 | `unload_to_park(slot, op_id)` | 47 | **Never called** outside `openace/drivers` and `openace/interfaces` (grep). |
 | `begin/finish/cancel_assist_window` | 50-55 | Load verification by sampling assist counters, only if `counter_sampling.assist_bursts` (`coordinator/select.py:1231-1301`). |
 | `dryer_status()` / `set_dryer(...)` | 59, 70 | Binding only: `openace_dryer` status and `OPENACE_DRY` (`klipper/extras/openace.py:2143-2262`). |
-| `feed_emptied(slot, mm, op_id, on_reply)` | 60 | Binding only: `OPENACE_ACE_FEED` (`openace.py:4670`). |
+| `feed_emptied(slot, mm, op_id, on_reply)` | 60 | Binding only: `OPENACE_ACE_FEED` (`openace.py:4670`). **Removed by RB-31 (2026-12-07):** an untracked feed in the contract; the tail advance is driver-private. |
 | `watch_spent_slot(slot)` | 65 | Called when a spool runs out under a printing head (`coordinator/assist.py:173`). |
 | `diagnostics()` | 74 | Status/logs only (`klipper/extras/openace_runtime.py:484`). |
 

@@ -57,11 +57,6 @@ class FilamentUnit(Protocol):
     # Dryer, where the unit has one that can be controlled: `dryer_status()["supported"]` says so.
     # `set_dryer(0, 0, ...)` stops it. A unit never rotates a spool on its own account while drying.
     def dryer_status(self) -> Dict[str, Any]: ...
-    def feed_emptied(self, slot: int, length_mm: int, op_id: str, on_reply=None) -> OpResult:
-        """Feed a slot a bounded distance whatever its filament flag says (the last of a spool still in
-        the unit's gears). Untracked; the unit's answer goes to `on_reply`."""
-        ...
-
     def feed_regardless(self, slot: int, length_mm: int, timeout_s: float, op_id: str,
                         speed_mm_s: Optional[int] = None) -> OpResult:
         """`capabilities().feeds_unflagged`: a tracked, measured feed whatever the slot's filament flag says
@@ -69,8 +64,19 @@ class FilamentUnit(Protocol):
         ...
 
     def watch_spent_slot(self, slot: int) -> None:
-        """The spool in `slot` ran out while feeding a printing head: watch the unit let go of the
-        tail and push it clear of the feeder."""
+        """The spool in `slot` ran out while feeding a printing head: watch for the unit ITSELF letting
+        go of the tail, and push it clear of the feeder then. Any stop or move openACE makes on the slot
+        first ends the watch; a stop may leave the tail held (`holds_tail`)."""
+        ...
+
+    def holds_tail(self, slot: int) -> bool:
+        """Side-effect free: openACE stopped `slot` while the unit was still feeding a spent spool, in
+        this session, and the tail has not been released yet. False for units without this behaviour."""
+        ...
+
+    def release_held_tail(self, slot: int, timeout_s: float, op_id: str) -> OpResult:
+        """Push a held tail clear: one tracked feed of the unit's worst-case tail length (completion and
+        stop as `feed`). Refused (ok=False) when nothing is held, so a caller's waiter never waits on it."""
         ...
 
     def set_dryer(self, temperature_c: int, duration_minutes: int,

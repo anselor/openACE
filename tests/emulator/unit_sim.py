@@ -21,6 +21,7 @@ from .clock import FakeClock
 
 
 class UnitSim:
+    TAIL_WORST_MM = 90
     def __init__(self, unit_id: str, clock: FakeClock, caps: UnitCapabilities,
                  feed_rate_mm_s: float = 50.0, measures_travel: Optional[bool] = None) -> None:
         self.unit_id = unit_id
@@ -58,6 +59,10 @@ class UnitSim:
         self._latched = {}  # type: Dict[int, str]   # slot -> the unit's word for the error
         self.latch_on_stop = set()       # slots whose next assist-off/stop latches assist_error instead
         self.ignore_stops = set()        # slots whose stops are accepted but never confirmed
+        self._held_tails = set()         # RB-31 test control: `hold_tail`
+        self._release_op = {}            # slot -> the release whose completion is awaited
+        self._release_done = set()       # slots whose release completed; a confirmed stop ends the hold
+        self.refuse_release = False      # RB-31 test control: `release_held_tail` is refused
         self.fail_assist_start = set()   # slots whose next assist start faults (assist_error) at once
         self.clear_refusals = []         # reasons `recover_error` refuses with, one per call, first
         self.clear_failures = 0          # how many accepted clears end in MOTION_FAULT
@@ -163,7 +168,11 @@ class UnitSim:
             self._remember_stop(slot, op_id, STOP_NOT_ADMITTED, STOP_DISCONNECTED)
             return OpResult(False, op_id, "disconnected")
         if self._ignored_stop(slot, op_id):
+            self._release_done.discard(slot)      # RB-31: an unconfirmed stop keeps the hold
             return OpResult(True, op_id)
+        if slot in self._release_done:      # RB-31 R2b: release done, now confirmed stopped
+            self._release_done.discard(slot)
+            self._held_tails.discard(slot)
         moving = self._active_op.get(slot)
         assisting = self._assist_op.get(slot)
         origin = moving or assisting or op_id
@@ -347,12 +356,30 @@ class UnitSim:
     def feed_progress(self, slot, on_done):
         on_done(getattr(self, "progress_reading", None))
 
-    def feed_emptied(self, slot, length_mm, op_id, on_reply=None):
-        self.calls.append(("feed_emptied", slot, length_mm))
-        return OpResult(True, op_id)
-
     def watch_spent_slot(self, slot):
         self.calls.append(("watch_spent_slot", slot))
+
+    def hold_tail(self, slot, held=True):
+        """Test control (RB-31): the driver's note that openACE stopped this slot before the unit let go."""
+        if held:
+            self._held_tails.add(slot)
+        else:
+            self._held_tails.discard(slot)
+
+    def holds_tail(self, slot):
+        self.calls.append(("holds_tail", slot, ""))
+        return slot in self._held_tails and self._present.get(slot) is None
+
+    def release_held_tail(self, slot, timeout_s, op_id):
+        self.calls.append(("release_held_tail", slot, op_id))
+        if slot not in self._held_tails:
+            return OpResult(False, op_id, "slot %d holds no tail" % slot)
+        if self.refuse_release:
+            return OpResult(False, op_id, "refused by the test")
+        out = self._move(slot, self.TAIL_WORST_MM, timeout_s, op_id, "feeding", allow_empty=True)
+        if out.ok:
+            self._release_op[slot] = op_id        # the hold ends when a stop after its completion confirms
+        return out
 
     def set_dryer(self, temperature_c, duration_minutes, on_done):
         return OpResult(False, "", UNSUPPORTED)
@@ -410,6 +437,8 @@ class UnitSim:
         if timed_out:
             self._emit(EventKind.MOTION_FAULT, op_id, {"slot": slot, "reason": "timeout"})
         else:
+            if self._release_op.get(slot) == op_id:
+                self._release_done.add(slot)
             self._emit(EventKind.MOTION_DONE, op_id,
                        {"slot": slot, "observation": self._scripted(
                            self._last_kind.get(slot), slot, op_id, self._motion_mm.get(slot),

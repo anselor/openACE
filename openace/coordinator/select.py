@@ -1297,7 +1297,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
             # head stays loaded with assist off; the print's own selection turns it on.
             active = self.config.print_active
             if self._print_assist(d) and (active is None or active()):
-                why = self._start_buffer(d, op)
+                why = self._start_buffer(d, op, release_tail=True)    # this head extrudes next (RB-31)
                 if why:
                     return self._fail("assist", why, op, d.head)
             elif self._print_assist(d) and d.head in self.buffer_owners:

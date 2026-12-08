@@ -18,7 +18,7 @@ DETAILS = ("pull_back", "repush", "reposition", "return", "hub_check")
 
 # UX-11: what the running operation is doing now (`operation.step`, with `message` its sentence).
 STEPS = ("homing", "pick_up", "park", "heat", "unload", "tip_shape", "pull_back", "feed", "repush",
-         "reposition", "return", "hub_check", "capture", "push", "purge")
+         "reposition", "return", "hub_check", "capture", "push", "purge", "free_tail")
 # The step a phase starts with, when the phase name alone says it (`position` is said by its steps).
 # PURGE-02: the purge phase opens with the push to the nozzle; "Purging" is said only for the purge.
 PHASE_STEPS = {"heat": "heat", "unload": "unload", "feed": "feed", "capture": "capture", "purge": "push"}
@@ -45,6 +45,9 @@ _WORDS = {
     "push": ("Pushing {slot} to the nozzle of {head}", "Pushing the filament to the nozzle of {head}",
              "Pushing the filament to the nozzle"),
     "purge": ("Purging", "Purging", "Purging"),
+    # RB-31: a spent spool's end that the unit still grips is pushed clear before the head extrudes.
+    "free_tail": ("Freeing the end of the {slot} spool", "Freeing the end of the spool",
+                  "Freeing the end of the spool"),
 }
 
 

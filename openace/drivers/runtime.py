@@ -120,6 +120,16 @@ class _Move:
     assist_use: Optional[str] = None
 
 
+@dataclass
+class _HeldTail:
+    """RB-31 B1: openACE stopped this slot while the unit was still feeding a spent spool, so the tail
+    may be gripped in the feeder. Session-scoped; `done` is a release's MOTION_DONE awaiting the stop
+    confirmation that drops the note (R2b)."""
+    session: int
+    done: bool = False
+    release_op: Optional[str] = None
+
+
 # The configured assist mode, as the unit contract's assist kind.
 ASSIST_KINDS = {ASSIST_BUFFER: ASSIST_KIND_BUFFER, ASSIST_DEVICE_BOUNDED: ASSIST_KIND_BOUNDED,
                 ASSIST_DISABLED: ASSIST_NONE}
@@ -169,6 +179,8 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         self._fault = None            # type: Optional[str]
         self._status_in_flight = False
         self._connected = False
+        self._tail_watch = None       # type: Optional[Dict[str, Any]]   # RB-31: one spent slot per unit
+        self._held_tails = {}         # type: Dict[int, _HeldTail]
         self._init_stop_engine()
         self._init_telemetry()
         self._init_burst_sampling()
@@ -417,12 +429,12 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
 
     def feed_regardless(self, slot: int, length_mm: int, timeout_s: float, op_id: str,
                         speed_mm_s: Optional[int] = None) -> OpResult:
-        if not self.profile.feeds_unflagged:
-            return OpResult(False, op_id, UNSUPPORTED)
         """A tracked feed whatever the slot's filament flag says (OPENACE_UNIT_FEED): the unit accepts a feed
         on a slot it reads as empty, which pushes the last of a spool out of its gears. Registered and settled
         as any other move, so its status samples are this operation's motion, not motion after a stop
-        (hardware 2026-12-07: the untracked `feed_emptied` was stopped as unexpected within a second)."""
+        (hardware 2026-12-07: an untracked feed was stopped as unexpected motion within a second)."""
+        if not self.profile.feeds_unflagged:
+            return OpResult(False, op_id, UNSUPPORTED)
         return self._move("feed_filament", "feeding", slot, length_mm, timeout_s, op_id,
                           self._speed(speed_mm_s, self.config.feed_speed), allow_empty=True)
 
@@ -491,6 +503,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         bound = min(self.config.request_timeout_s + 5.0, self.config.max_feed_s)
         self._moves[slot] = _Move(op_id, "rollback", self._now() + bound, slot=slot, direction="rollback",
                                   clearing=True)
+        self._tail_slot_moved(slot, op_id, takeover=False)   # 1 mm does not free a gripped tail
         move = self._moves[slot]
         accepted = self.session.send("unwind_filament", {"index": slot, "length": self.CLEAR_ERROR_MM,
                                                          "speed": int(self.config.retract_speed)},
@@ -505,6 +518,8 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
 
     def _stop_runtime_prepare(self, slot):
         """Invalidate ordinary move state before StopEngine submits the safety stop."""
+        # RB-31 A2: openACE stopping a spent slot is not the unit letting go of its tail.
+        self._end_tail_watch(slot, "stopped by openACE", held=True)
         if not self._usable(slot):
             return None
         self._suspend_burst_slot(slot)
@@ -553,6 +568,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
             self._moves[slot] = _Move(op_id, "assisting", (float("inf") if self.config.assist_mode == ASSIST_BUFFER
                                       else self._now() + self.config.max_feed_s), slot=slot,
                                       direction=direction, assist_use=purpose)
+            self._tail_slot_moved(slot, op_id)
             move = self._moves[slot]
             self._telemetry_start(slot, move, None, None)
             accepted = self.session.send("start_feed_assist" if direction == "feed" else "start_rollback_assist", params, self.config.request_timeout_s,
@@ -667,6 +683,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         if self._sensor_log is not None:
             self._sensor_log.on_connection(event)
         if event.connected:
+            self._forget_tails("session changed")
             self._cancel_all_burst_windows("session changed")
             self._telemetry_session_lost()
             self._connected = True
@@ -688,6 +705,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         # had in flight waiting on a session that was gone.
         if event.session < self._session_id:
             return                                    # an obsolete disconnect (R41)
+        self._forget_tails("disconnected")
         self._telemetry_session_lost()
         self._cancel_all_burst_windows("connection lost")
         self._connected = False
@@ -704,7 +722,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
 
     # ------------------------------------------------------------------ internals
     def _move(self, method: str, kind: str, slot: int, length_mm, timeout_s, op_id: str,
-              speed: int, allow_empty: bool = False) -> OpResult:
+              speed: int, allow_empty: bool = False, tail_release: bool = False) -> OpResult:
         if not self._usable(slot):
             return OpResult(False, op_id, self._unusable_reason(slot))
         bad = self._validate(length_mm, timeout_s, speed)
@@ -718,6 +736,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         bound = min(float(timeout_s), self.config.max_feed_s)
         self._moves[slot] = _Move(op_id, kind, self._now() + bound, slot=slot,
                                   direction="rollback" if kind == "rollback" else "feed")
+        self._tail_slot_moved(slot, op_id, release=tail_release)
         move = self._moves[slot]
         self._telemetry_start(slot, move, int(length_mm), None)
         accepted = self.session.send(method, {"index": slot, "length": int(length_mm),
@@ -920,6 +939,19 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
     # still tripped); the owner heard a 100 mm feed run on the emptied slot and asked for that. Once
     # the tail has left the gears the rest of the feed turns the feeder on nothing.
     TAIL_ADVANCE_MM = 100
+    # RB-31 B2: a held tail's release. The worst case -- openACE stopped the slot the instant it read
+    # empty -- is the whole run from the slot sensor to past the gear exit. PLACEHOLDER: about 80 mm to
+    # let-go was seen on 2026-11-27, plus clearance; the RB-31 walk 3 measures it once (dev time).
+    TAIL_WORST_MM = 90
+
+    def _slot_label(self, slot: int) -> str:
+        """The slot as a person names it ("A2"), for log lines; the host supplies it."""
+        if self.slot_text is not None:
+            try:
+                return str(self.slot_text(slot))
+            except Exception:
+                pass
+        return "%s slot %d" % (self.unit_id, slot + 1)
 
     def watch_spent_slot(self, slot: int) -> None:
         """The spool in `slot` has just run out while its assist feeds a printing head. The unit keeps
@@ -928,17 +960,84 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         (live 2026-11-27, twice, each time ~80 mm of printing after the slot sensor cleared).
 
         From now each status sample's assist indicators are logged when they change, and when the unit
-        reports the assist disengaged the slot is advanced `TAIL_ADVANCE_MM` once, to push that last
-        piece clear (owner: "watch for that ... and then manually advance"). The unit's answer is
-        logged either way."""
+        ITSELF reports the assist disengaged the slot is advanced `TAIL_ADVANCE_MM` once, under the
+        assist's token. Any stop or move openACE makes on the slot first ends the watch (RB-31): that
+        disengage is openACE's own, and a stop leaves the tail held for `release_held_tail`."""
+        old = self._tail_watch
+        if old is not None:
+            self._end_tail_watch(old["slot"], "another slot ran out", held=False)
+        move = self._moves.get(slot)
+        token = self.parent_of(move.op_id) if move is not None and move.kind == "assisting" else None
         self._tail_watch = {"slot": int(slot), "until": self._now() + self.TAIL_WATCH_S, "seen": None,
-                            "engaged": False, "advanced": False}
+                            "engaged": False, "advanced": False, "token": token,
+                            "session": self._session_id, "advance_op": None, "reply_poll": None}
 
-    def _observe_tail(self, status: dict) -> None:
-        watch = getattr(self, "_tail_watch", None)
+    def _end_tail_watch(self, slot: int, why: str, held: bool) -> None:
+        """RB-31 A2: openACE acted on the watched slot. The watch ends; an advance not yet written is
+        cancelled; a slot stopped before its advance is known done is noted as holding its tail."""
+        watch = self._tail_watch
+        if watch is None or watch["slot"] != slot:
+            return
+        self._tail_watch = None
+        if watch["advance_op"] is not None:
+            try:
+                if self.session.cancel_operation(watch["advance_op"], reason="superseded_by_stop") > 0:
+                    logging.info("openace: %s: the tail advance was cancelled before it was written (%s)",
+                                 self._slot_label(slot), why)
+            except Exception:
+                logging.exception("openace: cancelling the tail advance failed")
+        if not watch["advanced"]:
+            logging.info("openace: the watch on %s ended (%s) before the unit let go; the tail was not "
+                         "advanced", self._slot_label(slot), why)
+        if held and self.profile.feeds_unflagged:
+            # A live watch's advance is never known done: that ends the watch (`_observe_tail`).
+            self._held_tails[slot] = _HeldTail(self._session_id)
+            logging.info("openace: %s: the end of the spool may be held in the unit's feeder; it is "
+                         "pushed clear before that head extrudes again", self._slot_label(slot))
+
+    def _tail_slot_moved(self, slot: int, op_id: str, release: bool = False, takeover: bool = True) -> None:
+        """A tracked move was installed on `slot`. It ends the watch (openACE is moving the slot
+        itself). A release restarts its note's completion; an error clear (`takeover=False`) keeps the
+        note; any other move -- an unload, a person's feed -- takes the slot over and drops it."""
+        self._end_tail_watch(slot, "openACE moved the slot", held=False)
+        note = self._held_tails.get(slot)
+        if note is None:
+            return
+        if release:
+            note.done, note.release_op = False, op_id
+        elif takeover:
+            self._held_tails.pop(slot, None)
+        else:
+            note.done = False
+
+    def _forget_tails(self, why: str) -> None:
+        """A disconnect or a new session: nothing observed on the old session holds."""
+        watch = self._tail_watch
+        if watch is not None:
+            self._end_tail_watch(watch["slot"], why, held=False)
+        self._held_tails.clear()
+
+    def _tail_advance_blocked(self, slot: int) -> str:
+        """'own': openACE holds a stop on the slot; 'unit': another slot's work in flight (the unit
+        serialises motion); '' when the advance may go out."""
+        if (slot in self._stops or slot in self._stop_obligations or slot in self._unexpected_motion
+                or slot in self._recent_stops):
+            return "own"
+        if not self.config.concurrent_slots:
+            others = (set(self._stops) | set(self._stop_obligations) | set(self._unexpected_motion)
+                      | set(self._moves) | set(self._captures)) - {slot}
+            if others:
+                return "unit"
+        return ""
+
+    def _observe_tail(self, status: dict, poll_id: int = 0) -> None:
+        watch = self._tail_watch
         if watch is None:
             return
         slot = watch["slot"]
+        if watch["session"] != self._session_id:
+            self._end_tail_watch(slot, "session changed", held=False)
+            return
         if self._now() > watch["until"] or self._present[slot]:
             self._tail_watch = None
             return
@@ -950,38 +1049,76 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
             watch["seen"] = seen
             logging.info("openace: %s: emptied slot %d: state %s, assist count %r, continuous assist time %r",
                          self.unit_id, slot, word, count, held)
+        if watch["advanced"]:
+            # Known done: the slot reads ready in a sample requested after the unit answered.
+            if watch["reply_poll"] is not None and poll_id > watch["reply_poll"] and word == "ready":
+                self._tail_watch = None             # known done: nothing is held
+            return
         engaged = bool(count) or word in ("assisting", "feeding")
         if engaged:
             watch["engaged"] = True
             return
-        if watch["engaged"] and not watch["advanced"]:
-            watch["advanced"] = True
-            self.feed_emptied(slot, self.TAIL_ADVANCE_MM, "tail-advance:%d:%d" % (slot, self._seq))
+        if not watch["engaged"]:
+            return
+        blocked = self._tail_advance_blocked(slot)
+        if blocked == "own":
+            self._end_tail_watch(slot, "openACE holds a stop on the slot", held=True)
+            return
+        if blocked:
+            return                                  # another slot is busy: the next sample tries again
+        watch["advanced"] = True
+        if not self.profile.feeds_unflagged:
+            logging.info("openace: %s let go of the tail; this unit cannot feed a slot it reads as empty, so "
+                         "it was not advanced", self._slot_label(slot))
+            self._tail_watch = None
+            return
+        self._send_tail_advance(slot, watch)
 
-    def feed_emptied(self, slot: int, length_mm: int, op_id: str, on_reply=None) -> OpResult:
-        """Feed `length_mm` on a slot whatever its filament flag says: the unit accepts a feed on a slot
-        it reads as empty (live 2026-11-27, code 0), which is how the last of a spool is pushed out of
-        its gears. Nothing is tracked or waited for; the unit's answer is logged and handed to
-        `on_reply`."""
-        if not self._usable(slot):
-            return OpResult(False, op_id, self._unusable_reason(slot))
+    def _send_tail_advance(self, slot: int, watch: Dict[str, Any]) -> None:
+        """`TAIL_ADVANCE_MM` on the slot whatever its filament flag says (the unit accepts it, live
+        2026-11-27), under the assist's token so a stop or abort of the assist cancels it unwritten, and
+        recorded as the slot's start so a stop waits out its setup window (RB-31 A4)."""
+        token = watch["token"]
+        op_id = ("%s:tail-advance" % token) if token else "tail-advance:%d:%d" % (slot, self._seq)
+        length = int(self.TAIL_ADVANCE_MM)
+
         def answered(reply):
             logging.info("openace: %s: %d mm feed on slot %d regardless of its filament flag: %r",
-                         self.unit_id, int(length_mm), slot, reply)
-            if on_reply is not None:
-                on_reply(reply)
-        sent = self.session.send("feed_filament", {"index": slot, "length": int(length_mm),
+                         self.unit_id, length, slot, reply)
+            if self._tail_watch is watch and getattr(reply, "ok", False):
+                watch["reply_poll"] = self._poll
+        sent = self.session.send("feed_filament", {"index": slot, "length": length,
                                                    "speed": int(self.config.feed_speed)},
-                                 self.config.request_timeout_s, answered, op_id=op_id)
+                                 self.config.request_timeout_s, answered, op_id=op_id,
+                                 parent_op=self.parent_of(op_id) if token else None)
         if not sent.ok:
             logging.info("openace: %s: feed on slot %d was not sent: %s", self.unit_id, slot, sent.error)
-            return OpResult(False, op_id, "the request was not sent: %s" % sent.error)
-        return OpResult(True, op_id)
+            return
+        watch["advance_op"] = op_id
+        self._track_start(slot, sent)
+
+    # ------------------------------------------------------------------ RB-31 B: a held tail
+    def holds_tail(self, slot: int) -> bool:
+        """Side-effect free: openACE stopped `slot` while the unit was still feeding a spent spool, in
+        this session, and the tail has not been released yet."""
+        note = self._held_tails.get(slot)
+        return (note is not None and note.session == self._session_id and self.profile.feeds_unflagged
+                and 0 <= slot < self.config.slots and self._present[slot] is not True)
+
+    def release_held_tail(self, slot: int, timeout_s: float, op_id: str) -> OpResult:
+        """Push a held tail clear: one tracked feed of `TAIL_WORST_MM` (completion and stop as `feed`).
+        Refused when nothing is held. The note stays until a release's MOTION_DONE is followed by a
+        confirmed stop on the slot (R2b)."""
+        if not self.holds_tail(slot):
+            return OpResult(False, op_id, "slot %d holds no tail" % slot)
+        length = min(int(self.TAIL_WORST_MM), int(self.TAIL_ADVANCE_MM))
+        return self._move("feed_filament", "feeding", slot, length, timeout_s, op_id,
+                          self._speed(None, self.config.feed_speed), allow_empty=True, tail_release=True)
 
     def _apply_status(self, status: dict, poll_id: int = 0) -> None:
         self._seq += 1
         self._dryer.observe(status)
-        self._observe_tail(status)
+        self._observe_tail(status, poll_id)
         self._fault = MOTION_AFTER_STOP_FAULT if self._unexpected_motion else None
         self._status = self._normalize(status, self.config.slots)
         for entry in self._status.slots:
@@ -995,6 +1132,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
             was_present = self._present[entry.index]
             self._present[entry.index] = entry.present
             if entry.present is True and was_present is False:
+                self._held_tails.pop(entry.index, None)      # a new spool: nothing is held any more
                 self._emit(EventKind.SLOT_INSERTED, None, {"slot": entry.index})
             elif was_present is True and entry.present is False:
                 self._emit(EventKind.SLOT_REMOVED, None, {"slot": entry.index})
@@ -1004,7 +1142,14 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
     def _settle_move(self, slot: int, poll_id: int) -> None:
         """Resolve what the latest sample says about this slot: first the stop, then the motion."""
         entry = self._status.slot(slot)
+        stop = self._stops.get(slot)
         if self._settle_stop(slot, entry, poll_id):
+            note = self._held_tails.get(slot)
+            # `_settle_stop` removes the stop record only when it confirms the stop (stop_engine.py
+            # `_settle_stop`); every other end of a stop is a MOTION_FAULT, which clears `done` (`_emit`).
+            if note is not None and note.done and self._stops.get(slot) is not stop:
+                # R2b: the release ran its commanded length and the slot is confirmed stopped.
+                self._held_tails.pop(slot, None)
             return
         move = self._moves.get(slot)
         if move is None:
@@ -1041,6 +1186,9 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
             # nothing about the move: it is the state from BEFORE the command landed.
             return
         self._moves.pop(slot, None)
+        note = self._held_tails.get(slot)
+        if note is not None and note.release_op == move.op_id:
+            note.done = True                          # R2b: dropped once a stop is then confirmed
         self._complete_motion(EventKind.MOTION_DONE, move.op_id,
                    {"slot": slot, "observed_moving": move.observed_moving,
                     "evidence": "device reported not moving after the command was acknowledged"}, move.deadline, origin=move.op_id)
@@ -1059,6 +1207,9 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
 
     def _emit(self, kind: str, op_id: Optional[str], data: dict) -> None:
         if kind == EventKind.MOTION_FAULT and "slot" in data:
+            note = getattr(self, "_held_tails", {}).get(data["slot"])
+            if note is not None:
+                note.done = False                     # R2b: a fault or an unconfirmed stop keeps the note
             # A fault poisons the slot's telemetry only when it belongs to the move that produced it.
             # Live 2026-09-19: a stale stop record from an earlier command expired during a later
             # 50 mm probe and invalidated that probe's valid 49/49 reading, aborting the swap.
