@@ -322,8 +322,55 @@ def test_operator_retract_slip_stops_and_reports_source(rig):
     c.operation_manager.reservations.release('select-test');c.operation_manager.resolve('select-test')
     u.observed_reverse=dict(decoder_mm=0,motor_length_mm=49,motor_steps=605)
     out=c.ace_retract('ace0',1,50,confirm=True)
-    assert not out['ok'] and 'ace0:1 retract: catch-up budget exhausted; observed 0 / target 50 mm, commanded 50 mm' in out['reason']
+    assert not out['ok'] and 'ace0:1 pull-back: no progress: observed 0 of commanded 50 mm' in out['reason']
     assert c.loaded.get('h0').state=='unknown'
+
+
+def test_rb32_operator_retract_short_of_its_command_is_progress_not_failure(rig):
+    """RB-32 (hardware 2026-12-07): MM=300 moved 289 mm and errored 'catch-up budget exhausted'. A short
+    maintenance pull-back is progress: it succeeds and makes no catch-up move. No 'stopped early' verdict:
+    the reverse encoder under-reads about 5 %, so a shortfall is evidence, not a diagnosis (review)."""
+    c,p,u,d=ready(rig)
+    c.operation_manager.reservations.release('select-test');c.operation_manager.resolve('select-test')
+    u.observed_reverse=[reverse(300,289)]
+    before=len(u.moves)
+    out=c.ace_retract('ace0',1,300,confirm=True)
+    assert out['ok'] and out['actual_mm']==289 and 'stopped_early' not in out,out
+    assert [m[2] for m in u.moves[before:]]==[300]
+    assert not c.operation_manager.reservations.all()
+    # (c) a success sets no error, and the head's record stays moved/uncertain, never back at rest.
+    assert not c.last_error
+    assert c.loaded.get('h0').state=='unknown'
+
+
+def test_rb32_operator_retract_full_length_is_not_stopped_early(rig):
+    c,p,u,d=ready(rig)
+    c.operation_manager.reservations.release('select-test');c.operation_manager.resolve('select-test')
+    u.observed_reverse=[reverse(300,300)]
+    out=c.ace_retract('ace0',1,300,confirm=True)
+    assert out['ok'] and out['actual_mm']==300,out
+
+
+def test_rb32_operator_retract_without_progress_still_fails(rig):
+    c,p,u,d=ready(rig)
+    c.operation_manager.reservations.release('select-test');c.operation_manager.resolve('select-test')
+    u.observed_reverse=[reverse(300,3)]       # under min(5 mm, 10 %): no progress
+    out=c.ace_retract('ace0',1,300,confirm=True)
+    assert not out['ok'] and 'no progress: observed 3 of commanded 300 mm' in out['reason'],out
+
+
+@pytest.mark.parametrize('observed,ok', [(0,False),(1,True)])
+def test_rb32_operator_retract_under_five_mm_counts_any_reading(rig,observed,ok):
+    # (b) under 5 mm the counters cannot judge progress: any non-zero reading counts, zero fails.
+    c,p,u,d=ready(rig)
+    c.operation_manager.reservations.release('select-test');c.operation_manager.resolve('select-test')
+    u.observed_reverse=[reverse(3,observed)]
+    before=len(u.moves)
+    out=c.ace_retract('ace0',1,3,confirm=True)
+    assert out['ok'] is ok and out['actual_mm']==observed,out
+    assert [m[2] for m in u.moves[before:]]==[3]
+    if not ok:
+        assert 'no progress: observed 0 of commanded 3 mm' in out['reason'],out
 
 
 @pytest.mark.parametrize('mm,confirm', [(0,True),(3001,True),(1,False),(1.5,True)])   # cap is the unit's max_feed_mm (3000 in the fake)

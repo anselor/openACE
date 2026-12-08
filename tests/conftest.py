@@ -77,3 +77,12 @@ def rig():
 def rig2():
     return build_rig(second_unit=True)
 
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Each phase's report on the item (`rep_setup`, `rep_call`, `rep_teardown`): a fixture's teardown can tell
+    whether its test failed (the runtime rig dumps its trace then)."""
+    outcome = yield
+    report = outcome.get_result()
+    setattr(item, "rep_" + report.when, report)

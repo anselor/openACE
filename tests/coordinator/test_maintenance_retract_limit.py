@@ -15,6 +15,8 @@ def test_operator_retract_never_adds_motion_after_short_encoder_reading(rig,requ
     moves=[m for m in u.moves[before:] if m[0]=='retract']
     assert [m[2] for m in moves]==[requested],out
     assert out['total_commanded_mm']==requested
-    assert out['actual_mm']==observed and not out['ok']
+    # RB-32: a reading that shows progress (1 mm of 5 or 10) answers as a short pull-back; zero still fails.
+    # Either way no further motion is added.
+    assert out['actual_mm']==observed and out['ok']==(observed>0)
     assert p.calls==printer_before
     assert not any(c.stop_pending.values()) and not c.operation_manager.reservations.all()

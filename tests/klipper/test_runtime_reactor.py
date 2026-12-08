@@ -4,6 +4,10 @@ This is the integration the roadmap's step 5 asks for: device events are marshal
 the coordinator waits by pausing the reactor rather than sleeping, and nothing mutates coordinator state
 from a transport thread.
 """
+import logging
+import os
+import tempfile
+import threading
 import time
 
 import pytest
@@ -25,9 +29,36 @@ from tests.klipper.fake_klippy import FakeReactor
 from tests.klipper.loader import load_extra
 
 
+class _RigTrace(logging.Handler):
+    """Everything the rig did, for a failure that is not reproducible in isolation (int-18 gates 1 and 2): each log
+    record and each wire request/response with wall time, fake-reactor time and thread."""
+
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.lines = []
+        self.reactor = None
+        self.t0 = time.monotonic()
+
+    def note(self, text):
+        fake = self.reactor.monotonic() if self.reactor is not None else float("nan")
+        self.lines.append("%9.4f wall  %9.4f fake  %-12s %s" % (time.monotonic() - self.t0, fake,
+                                                                  threading.current_thread().name[:12], text))
+
+    def emit(self, record):
+        try:
+            self.note("%s %s" % (record.levelname[0], record.getMessage()))
+        except Exception:
+            pass
+
+
 @pytest.fixture
-def runtime_rig():
+def runtime_rig(request):
     made = {}
+    trace = _RigTrace()
+    root = logging.getLogger()
+    old_level = root.level
+    root.addHandler(trace)
+    root.setLevel(logging.DEBUG)
 
     def build(sensor=True, motion_speed_scale=40.0, firmware=None):
         runtime = load_extra("openace_runtime")
@@ -81,7 +112,20 @@ def runtime_rig():
         config.adaptive_probe_mode = "feed"   # the emulated ACE does not simulate auto-advance travel
         made.update(dict(reactor=reactor, driver=driver, device=device, link=link, printer=printer,
                          coordinator=coordinator, session=session, loaded=loaded, runtime=runtime,
-                         bridge=bridge))
+                         bridge=bridge, trace=trace))
+        trace.reactor = reactor
+        on_bytes = device.on_bytes
+
+        def traced(data):
+            out = on_bytes(data)
+            seen = len(device.requests)
+            for seq, cmd in device.requests[traced.seen:seen]:
+                trace.note("device <- seq %s cmd %r; slots %s" % (seq, cmd, [sl.state for sl in device.slots]))
+            traced.seen = seen
+            trace.note("device -> %d response(s)" % len(out))
+            return out
+        traced.seen = 0
+        device.on_bytes = traced
         reports = []
         driver.open(reports.append)
         deadline = time.time() + 5
@@ -106,10 +150,30 @@ def runtime_rig():
             return out
         device._start_move = start
 
-    yield build
-    if made:
-        made["driver"].close()
-        made["link"].close()
+    try:
+        yield build
+    finally:
+        root.removeHandler(trace)
+        root.setLevel(old_level)
+        failed = getattr(getattr(request.node, "rep_call", None), "failed", False)
+        if failed:
+            # self-explaining on the next occurrence: the whole trace, to a file and to the report
+            folder = os.environ.get("OPENACE_RIG_TRACE_DIR") or tempfile.gettempdir()
+            name = os.path.join(folder, "runtime-rig-%s-%d.trace" % (
+                request.node.name.replace("/", "_")[:80], os.getpid()))
+            try:
+                with open(name, "w") as handle:
+                    handle.write("\n".join(trace.lines) + "\n")
+                    if made:
+                        handle.write("device moves %r\n" % (made["device"].moves,))
+                        handle.write("adaptive_status %r\n" % (made["coordinator"].adaptive_status,))
+            except Exception:
+                name = "(not written)"
+            print("runtime_rig trace (%d lines) written to %s; the last 200:" % (len(trace.lines), name))
+            print("\n".join(trace.lines[-200:]))
+        if made:
+            made["driver"].close()
+            made["link"].close()
 
 
 def test_a_selection_feeds_to_the_sensor_and_records_both_kinds_of_evidence(runtime_rig):

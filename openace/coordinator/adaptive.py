@@ -11,7 +11,8 @@ from .wording import retry_words
 from ..interfaces.types import AssistUse, EventKind, FailureClass, slot_presence_refusal
 from ..model.lane_data import identity_key
 from .edge_feed import MotionProgress, UNREADABLE_SETTLE_S
-from .typed_failure import OutcomeClass as C, TypedFailure, classes_of, shortfall, slot_presence_failure
+from .typed_failure import (OutcomeClass as C, TELEMETRY_CAUSES, TypedFailure, classes_of, shortfall,
+                            slot_presence_failure)
 from .operations import Commit
 from .unit_caps import assist_probe_travel, assist_required_while_loading, measures_travel
 
@@ -422,7 +423,15 @@ class AdaptiveSwapMixin:
             while not progress.done:
                 amount = progress.next_mm()
                 if not amount:
-                    result["reason"] = progress.refusal("%s:%d retract" % (unit_id, slot))
+                    # RB-32: the one command is spent. A short pull-back that moved is progress, reported
+                    # as evidence (no shortfall verdict: reverse counts under-read about 5 %); only a move
+                    # without progress fails -- under min(5 mm, 10 %), or a zero reading under 5 mm.
+                    if progress.observed > 0 and not progress.no_progress:
+                        break
+                    result["reason"] = TypedFailure(
+                        frozenset((C.NO_PROGRESS,)),
+                        "%s:%d pull-back: no progress: observed %g of commanded %g mm (possible causes: %s)"
+                        % (unit_id, slot, progress.observed, progress.commanded, TELEMETRY_CAUSES))
                     break
                 after = unit.snapshot()
                 why = slot_presence_refusal(unit_id, slot, after.slots)

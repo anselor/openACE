@@ -8127,9 +8127,9 @@ class OpenACE:
             self.operation = None
         if not result["ok"]:
             raise gcmd.error("openace: " + result["reason"])
-        gcmd.respond_info("openace: %s retract commanded %d mm, observed %g mm; "
-                         "stop confirmed; head state unknown, assess before loading"
-                         % (slot_label(self.store.unit_letters, unit, slot), mm, result["actual_mm"]))
+        # RB-32: evidence only. Reverse counts under-read about 5 %, so a shortfall is not a verdict.
+        gcmd.respond_info("openace: %s pull-back commanded %d mm, observed %g mm; stop confirmed"
+                          % (slot_label(self.store.unit_letters, unit, slot), mm, result["actual_mm"]))
 
     def cmd_UNIT_FEED(self, gcmd):
         """The counterpart of OPENACE_UNIT_RETRACT: the ACE alone pushes a slot forward, including a
