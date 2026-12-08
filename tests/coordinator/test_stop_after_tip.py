@@ -139,7 +139,7 @@ def test_the_records_after_a_stop_at_the_tip(rig):
     load = rig['loaded'].get('h0')
     assert load.state != 'empty' and load.destination == Destination('h0', 'ace0', 0)
     assert load.moving                                     # in transit with the outgoing source
-    old, target, e_after = c._tip_shaped['h0']
+    old, target, e_after = c._tip_shaped['h0'][:3]          # RB-33: the shape's net rides as a 4th field
     assert old == Destination('h0', 'ace0', 0) and target > 0 and e_after == e['h0']
     assert c.loaded.parked(Destination('h0', 'ace0', 1)) == parked_before
     assert c.unload_status['state'] == 'tip_shaped'

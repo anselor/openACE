@@ -452,9 +452,8 @@ class StateStore:
         if head_mm is None:
             head_hi_mm = None
         elif head_hi_mm is not None:
+            # RB-33: kept even when equal to head_mm, so a learned larger count is told from none learned
             head_hi_mm = max(int(head_mm), int(head_hi_mm))
-            if head_hi_mm == int(head_mm):
-                head_hi_mm = None
         entry = validated_slot_distance(key, {"head": destination.head, "unit": destination.unit,
                                               "slot": destination.slot, "hub_mm": hub_mm,
                                               "head_mm": head_mm, "fingerprint": fingerprint,

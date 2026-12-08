@@ -493,6 +493,17 @@ class AutoUnloadMixin:
                 # hot end (owner on hardware, 2026-11-28: "it seems to have pushed the filament forward
                 # into the head"). Pick up where it stopped: only the pull runs.
                 recipe["reverse_target"] = target
+                # RB-33 (B2): the shape's net pull, remembered with it, so `before` (the near origin) counts it
+                remembered = shaped.get(old.head) or ()
+                if "tip_net_mm" not in recipe:
+                    if len(remembered) > 3 and remembered[3] is not None:
+                        recipe["tip_net_mm"] = float(remembered[3])
+                    else:
+                        # the tip WAS shaped (its memory stands): the frozen profile's net (code review L2)
+                        tip = recipe.get("tip")
+                        net = tip.get("net_mm") if isinstance(tip, dict) else None
+                        if isinstance(net, (int, float)) and not isinstance(net, bool):
+                            recipe["tip_net_mm"] = float(net)
                 retry = True
         why = self._automatic_unload_steps(recipe, op, retry, clearance_only)
         if not why:
@@ -580,6 +591,10 @@ class AutoUnloadMixin:
             owner = self.buffer_owners.get(old.head)
             if matches and self.unload_status.get("inlet_clear_edge_phase") is None:
                 self.unload_status["inlet_clear_edge_phase"] = self.unload_status.get("phase")
+            if matches and not recipe.get("clear_since"):
+                # RB-33 rev 2c: from here on, ACE-counted reverse is credited to the far origin (x f)
+                recipe["clear_since"] = True
+                recipe["post_clear_lo"] = 0.0
             if matches and recipe["mode"] == "rollback_assist" and owner is not None and not edge_stop["issued"]:
                 # Immediate safety STOP, no wait from the sensor callback. The action's barrier
                 # and a separately correlated confirmed assist-off follow in the normal flow.
@@ -647,7 +662,7 @@ class AutoUnloadMixin:
                 # extruder position the shape left is kept with it (UX-07 R3): a later forward push
                 # invalidates it.
                 self.__dict__.setdefault("_tip_shaped", {})[old.head] = (
-                    old, target, self._extruder_position(old.head))
+                    old, target, self._extruder_position(old.head), self._tip_net(recipe))
                 if getattr(self, "_tip_window", None) == op:
                     # UX-07: the checkpoint between the tip window and the pull-back window. One step,
                     # no yield: a stop requested before it is taken here, one after it is a pull-back stop.
@@ -1183,7 +1198,7 @@ class AutoUnloadMixin:
                     self._cancel_rollback_window(window, "finishing raised")
                 try:
                     self._record_try(old, caps, result, commanded, completed, sensor_before, edge_before,
-                                     slot_before)
+                                     slot_before, recipe=recipe)
                 except Exception:
                     logging.exception("openace: recording the unload try failed")
         return error
@@ -1310,10 +1325,27 @@ class AutoUnloadMixin:
         except Exception:
             logging.exception("openace: logging the unload try's samples failed")
 
-    def _record_try(self, old, caps, result, commanded, completed, sensor_before, edge_before, slot_before):
-        """One try's evidence and verdict (UNLOAD-01 §2.2), the running totals, and a log line."""
+    def _record_try(self, old, caps, result, commanded, completed, sensor_before, edge_before, slot_before,
+                    recipe=None):
+        """One try's evidence and verdict (UNLOAD-01 §2.2), the running totals, and a log line. RB-33 rev 2c: a try
+        that ran wholly after the inlet clear credits its ACE reverse (the smaller of its clean window's encoder
+        and motor lower bounds) to the far origin; one that started with the sensor present restarts the sum."""
         status = self.unload_status
         sensor_after = self._presence(old.head, caps)
+        if recipe is not None:
+            if sensor_before is True:
+                recipe["clear_since"] = False
+                recipe["post_clear_lo"] = 0.0
+                if sensor_after is False:
+                    recipe["clear_since"] = True      # it cleared during this try: credit from the next one
+            elif sensor_before is False and recipe.get("clear_since"):
+                clean_window = result is not None and not getattr(result, "gaps", 0)
+                lows = [getattr(result, "decoder_lower_bound_mm", None), getattr(result, "length_lower_bound_mm", None)] \
+                    if clean_window else []
+                lows = [float(v) for v in lows if isinstance(v, (int, float)) and not isinstance(v, bool)
+                        and math.isfinite(v) and v >= 0]
+                if clean_window and len(lows) == 2:
+                    recipe["post_clear_lo"] = float(recipe.get("post_clear_lo") or 0.0) + min(lows)
         edge = edge_before is None and status.get("inlet_clear_edge_phase") is not None
         # A change counts only between two readings that say something: present -> unreadable is not one.
         readable = sensor_before in (True, False) and sensor_after in (True, False)

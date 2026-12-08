@@ -430,7 +430,13 @@ class HubCheckMixin:
             if head_o is not None:
                 # At the sensor: exactly its head distance from rest. Home by it directly (RB-34 F1); the
                 # head's record names it until it is home and the sensor reads clear.
-                why = self._home_from_sensor(o, op)
+                # RB-33 rev 2e (code review low): the hub check runs inside a selection: it parks behind the hub
+                previous = self.__dict__.get("_park_behind_hub")
+                self.__dict__["_park_behind_hub"] = True
+                try:
+                    why = self._home_from_sensor(o, op)
+                finally:
+                    self.__dict__["_park_behind_hub"] = previous
                 if why:
                     return "failed", why, None
                 caps = self.printer.capabilities().heads[d.head]

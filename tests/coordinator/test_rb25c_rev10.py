@@ -644,11 +644,18 @@ def test_resume_after_no_progress_does_not_step_the_occupant_again(rig):
     c, u, p, tube, store = head4(rig, snag=300.0, printing=True)
     assert not c.select_tool(1).ok
     assert c.paused
+    # RB-33 rev 2c (ruling c): A's hub-plan record is a far end at the sensor less only ACE-counted post-clear
+    # reverse; the rig's ~296 mm before the withdrawal is extruder / pre-clear travel, so it stays an upper bound
+    # (>= the real tip) that no longer proves A behind its hub: RESUME takes A home by its near end (the hub-jam
+    # rule) before anything else moves. What must not happen again is the pair stepping the occupant.
+    record = c.loaded.parked(A) or {}
+    assert record.get("out_mm") is not None and record["out_mm"] >= tube.pos[0], (record, tube.pos)
     steps_before = len(tube.occupant_cmds)
     tool = c.resume()
     out = c.select_tool(tool) if tool is not None else None
     assert out is None or not out.ok
-    assert len(tube.occupant_cmds) == steps_before, tube.occupant_cmds[steps_before:]
+    after = [op for op, _pos in tube.occupant_cmds[steps_before:]]
+    assert not [op for op in after if ":pair:step" in op], after
     assert_clean(tube)
 
 

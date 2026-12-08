@@ -203,7 +203,7 @@ def test_an_unload_interrupted_after_tip_shaping_remembers_that_the_tip_is_shape
     rig['printer'].extruder_position = lambda head: -12.5
     out = c.unload_head('h0')
     assert not out.ok and shapes == ['h0']
-    old, target, e_after = c._tip_shaped['h0']
+    old, target, e_after = c._tip_shaped['h0'][:3]          # RB-33: the shape's net rides as a 4th field
     assert (old.unit, old.slot) == ('ace0', 0) and target > 0
     assert e_after == -12.5                                   # UX-07 R3: where the shape left the extruder
 

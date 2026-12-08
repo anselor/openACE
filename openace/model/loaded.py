@@ -255,7 +255,8 @@ class LoadedRegistry:
         if p1_net_back:
             # RB-28 P1: kept only by identification's own writes; any other move rewrites the record.
             entry["p1_net_back"] = max(0.0, float(p1_net_back))
-        if "back_mm" in entry and back_hi_mm is not None and float(back_hi_mm) > entry["back_mm"]:
+        if "back_mm" in entry and back_hi_mm is not None and float(back_hi_mm) >= entry["back_mm"]:
+            # (RB-33: an equal larger count is kept, so "both counts known and equal" is told from "unknown")
             # RB-34: the larger ACE count of the same withdrawal (near-rest and eject uses only)
             entry["back_hi_mm"] = float(back_hi_mm)
         # RB-34 (N3): written under the smaller/larger counting rule (see persistence.counts_rule_record)

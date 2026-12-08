@@ -691,11 +691,17 @@ class AdaptiveFlowMixin:
             # RB-25: no per-head clearance is written any more. An occupant pulled back further than its
             # hub distance said corrects that distance (the smaller one is kept).
             head = rb.get("head_mm")
-            if extended and head:
-                withdrawn = float(recipe.get("clearance_observed_mm", 0.0) or 0.0)
-                out = max(0.0, float(head) - withdrawn)
-                self._rb25_pending_hub = (occupied, out + float(self.config.hub_margin_mm),
-                                          self._withdrawal_origin(occupied, head, recipe), withdrawn)
+            if extended and head and self._tip_net(recipe) is not None:
+                # RB-33 (B3): the occupant's tip when the incoming slot passed, as a LOWER bound: the near origin less
+                # the withdrawal by max(larger, smaller / f), so the hub is learned short (the safe side). With the
+                # tip shaping's net unknown (B2) nothing is learned.
+                w_lo = float(recipe.get("clearance_observed_mm", 0.0) or 0.0)
+                w_hi = max(w_lo, float(recipe.get("clearance_high_mm") or w_lo))
+                near = self._withdrawal_origin(occupied, head, recipe)
+                far = self._withdrawal_origin_far(occupied, recipe)
+                far = max(near, far if far is not None else near)
+                out = max(0.0, near - self._near_back(w_lo, w_hi))
+                self._rb25_pending_hub = (occupied, out + float(self.config.hub_margin_mm), near, far, w_lo, w_hi)
             return
 
     def _start_out(self, target) -> float:

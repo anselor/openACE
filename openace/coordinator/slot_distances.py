@@ -284,7 +284,8 @@ class SlotDistanceMixin:
         stored_hi = self._head_hi(d) if head is not None else None
         if head is not None:
             if abs(new - head) < 1:
-                if new_hi is not None and new_hi > (stored_hi or head):
+                learned_hi = self._head_hi_learned(d)
+                if new_hi is not None and (new_hi > (stored_hi or head) or not learned_hi):
                     return self._write_distances(d, hub, head, "head %d mm, by the larger count %d mm"
                                                  % (head, new_hi), head_hi=new_hi)
                 return False
@@ -304,7 +305,9 @@ class SlotDistanceMixin:
         high = max([v for v in (new, new_hi, stored_hi) if v is not None])
         if high > new:
             note += " (%d mm by the larger count)" % high
-        return self._write_distances(d, hub, new, note, head_hi=high if high > new else None)
+        # RB-33 L1: written whenever a larger count is known, equal included, so "learned equal" is told from none
+        known_hi = new_hi is not None or self._head_hi_learned(d)
+        return self._write_distances(d, hub, new, note, head_hi=high if known_hi else None)
 
     # ----- positions (filament records) -------------------------------------------------------------
     def _position(self, d):
@@ -360,9 +363,10 @@ class SlotDistanceMixin:
         return answer is not False
 
     def _withdrawal_origin(self, a, head_mm, recipe) -> float:
-        """Where the departing slot's withdrawal started, from rest: its head distance plus what the
-        capture fed past the sensor, less what the tip shaping and the inlet clear already took back.
-        RB-34 (#37): given `head_mm` the far end (`head_hi_mm`), it is the far origin; given `head_mm`, the near."""
+        """RB-33 `origin_near`: where the departing slot's withdrawal started, as a LOWER bound from rest: its head
+        distance (`head_mm`, the smaller count) plus what the capture fed past the sensor, less every reverse the
+        tip shaping and the extruder took since (most of it while the tip was still past the sensor, so the tip
+        is at least this far out). The eject side reads it."""
         try:
             capture = float(self.printer.capabilities().heads[a.head].capture_mm or 0)
         except Exception:
@@ -371,6 +375,54 @@ class SlotDistanceMixin:
         if before is None:
             before = self._reverse_before_clearance(recipe)
         return max(0.0, float(head_mm) + capture - float(before))
+
+    def _withdrawal_origin_far(self, a, recipe=None):
+        """RB-33 `origin_far`: where the departing slot's withdrawal started, as an UPPER bound: the head's sensor
+        reads clear when the withdrawal starts, so the tip is at most at the sensor, `head_hi_mm` (the route by the
+        larger count) from rest; with no larger count learned, `head_mm / f`. None when no head distance is known.
+        The hub side reads it."""
+        _hub, head = self._distances(a)
+        if head is None:
+            return None
+        high = None
+        reader = getattr(self.config, "read_slot_head_hi", None)
+        if reader is not None:
+            try:
+                high = _distance(reader(a, self._slot_fingerprint(a)))
+            except Exception:
+                high = None
+        base = float(max(int(head), int(high))) if high is not None else float(head) / self._fraction()
+        # RB-33 rev 2c (ruling c): ACE-counted reverse since the sensor last cleared moved the tip back from it
+        credited = 0.0
+        if recipe and recipe.get("clear_since"):
+            try:
+                credited = max(0.0, float(recipe.get("post_clear_lo") or 0.0))
+            except (TypeError, ValueError):
+                credited = 0.0
+        return max(0.0, base - self._fraction() * credited)
+
+    def _head_hi_learned(self, d) -> bool:
+        """Whether a `head_hi_mm` is stored for `d` (equal to `head_mm` included)."""
+        reader = getattr(self.config, "read_slot_head_hi", None)
+        if reader is None:
+            return False
+        try:
+            return _distance(reader(d, self._slot_fingerprint(d))) is not None
+        except Exception:
+            return False
+
+    def _tip_net(self, recipe):
+        """RB-33 (B2): the tip shaping's net pull of this filament, as the unload recorded it: set by the shape itself
+        (`tip_shaping`), or restored on a retry of a shaped tip (from its memory, else its frozen profile; code
+        review L2: never the profile's for a tip that was not shaped). None when not known."""
+        if not recipe:
+            return None
+        value = recipe.get("tip_net_mm")
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) and value >= 0 else None
 
     def _near_back(self, back_lo, back_hi=None) -> float:
         """RB-34 §3.1: what a reverse took off a near-rest end: its larger count, and never less than the smaller
@@ -559,7 +611,7 @@ class SlotDistanceMixin:
         attempts = (getattr(self, "unload_status", None) or {}).get("attempts", [])
         ext = sum(float(a.get("mm", 0) or 0) for a in attempts
                   if a.get("motor") == "ext" and a.get("outcome") in ("done", "stopped"))
-        return max(0.0, float(recipe.get("tip_net_mm", 0.0) or 0.0) + ext)
+        return max(0.0, float(self._tip_net(recipe) or 0.0) + ext)
 
     def _record_withdrawal(self, recipe) -> None:
         """After the departing slot's withdrawal completed: where it is now."""
@@ -577,10 +629,13 @@ class SlotDistanceMixin:
             # the upper estimate is widened by it (this session; after a restart it is not known).
             # RB-34 (#36-#37): far end from the route's larger count less the clearance's smaller count; near end
             # from the route's smaller count less the clearance's larger count
-            origin_hi = self._withdrawal_origin(a, rb.get("head_hi_mm") or rb["head_mm"], recipe)
+            # RB-33: the far end from origin_far (at most the sensor), less the smaller count x f (RB-34 §3.1); the
+            # near end from origin_near (a lower bound), less max(larger, smaller / f)
             origin = self._withdrawal_origin(a, rb["head_mm"], recipe)
+            origin_hi = self._withdrawal_origin_far(a, recipe)
+            origin_hi = max(origin, origin_hi if origin_hi is not None else origin)
             error = float(self.__dict__.get("_head_error", {}).get(a, 0.0))
-            upper = max(0.0, origin_hi + error - withdrawn)
+            upper = max(0.0, origin_hi + error - withdrawn * self._fraction())
             lower = max(0.0, origin - self._near_back(withdrawn, withdrawn_hi))
             self._set_parked(a, upper, exact=True, approx=True, low_mm=min(lower, upper))
         elif rb["plan"] == "clear":
@@ -594,8 +649,10 @@ class SlotDistanceMixin:
         elif rb["plan"] == "rest":
             # Near rest (approximate: never shrinks head_mm); what it took is kept to judge the next load.
             # RB-34 L5: the far origin too, so the rest record's far end is from_hi - back x f (`_rest_upper`)
+            # RB-33: from_mm the near origin (lower bound), from_hi_mm the far one (at most the sensor)
             origin = self._withdrawal_origin(a, rb["head_mm"], recipe)
-            origin_hi = max(origin, self._withdrawal_origin(a, self._head_hi(a) or rb["head_mm"], recipe))
+            far = self._withdrawal_origin_far(a, recipe)
+            origin_hi = max(origin, far if far is not None else origin)
             self._set_parked(a, 0.0, exact=True, back_mm=withdrawn, cmd_mm=recipe.get("path_clear_mm"),
                              from_mm=origin, from_hi_mm=origin_hi, back_hi_mm=withdrawn_hi)
         else:
@@ -788,6 +845,30 @@ class SlotDistanceMixin:
         return float(actual), hi
 
     # ----- the hub-jam rule for parked slots ---------------------------------------------------------
+    def _near_end_of_rest(self, record) -> float:
+        """RB-33 rev 2d: the near end of a near-rest record (all that is surely still out):
+        from_mm - max(back_hi_mm, back_mm / f)."""
+        start = record.get("from_mm")
+        back = record.get("back_mm")
+        if start is None or back is None:
+            return 0.0
+        return max(0.0, float(start) - self._near_back(float(back), record.get("back_hi_mm")))
+
+    def _take_home_cap(self, d, record, near_end):
+        """RB-33 rev 2d: (the most a take-home pull may command by the smaller count, the bound on its larger count):
+        the record's near end; and, when the record carries how far the slot was withdrawn from the sensor
+        (`back_hi_mm`), U on the larger count less that."""
+        bound_hi = None
+        withdrawn_hi = record.get("back_hi_mm")
+        if withdrawn_hi is not None and hasattr(self, "_slot_bound"):
+            u, _source = self._slot_bound(d)
+            if u is not None:
+                bound_hi = max(0.0, float(u) - float(withdrawn_hi))
+        cap = max(0.0, float(near_end))
+        if bound_hi is not None:
+            cap = min(cap, bound_hi / max(1.0, self._r_max(d) or 1.0)) if hasattr(self, "_r_max") else min(cap, bound_hi)
+        return cap, bound_hi
+
     def _rest_upper(self, d) -> float:
         """How far out a near-rest slot may still be: a withdrawal home of `from_mm` (upper `from_hi_mm`)
         read as `back_mm` was commanded `rest_withdraw_fraction` of the way, so at most
@@ -901,8 +982,18 @@ class SlotDistanceMixin:
             if hub is None or upper <= float(hub):
                 return ""
             record = dict(self.loaded.parked(d) or {})
-            total, total_hi, why = self._pull_back_counts(d, op, (upper - float(hub)) / self._fraction(), "home",
-                                                          full=True)
+            # RB-33 rev 2d: never more than the record's near end (all that is surely out), nor past U on the larger
+            # count; a cap that cannot bring the far end behind the hub localizes instead of pulling blind
+            want = (upper - float(hub)) / self._fraction()
+            cap, bound_hi = self._take_home_cap(d, record, self._near_end_of_rest(record))
+            if cap < want:
+                if cap < 1.0:
+                    return self._localize(d, op, 0.0, None)
+                total, total_hi, why = self._pull_back_counts(d, op, cap, "home", full=True, bound_hi=bound_hi)
+                if why:
+                    return self._pull_back_failed(d, total, why)
+                return self._localize(d, op, 0.0, None)
+            total, total_hi, why = self._pull_back_counts(d, op, want, "home", full=True, bound_hi=bound_hi)
             back = float(record.get("back_mm") or 0.0) + total
             back_hi = float(record.get("back_hi_mm") or record.get("back_mm") or 0.0) + total_hi
             extra = {"from_hi_mm": record["from_hi_mm"]} if record.get("from_hi_mm") is not None else {}
@@ -923,10 +1014,20 @@ class SlotDistanceMixin:
                 target = upper - (hub - margin)
                 if target <= 10.0:
                     return ""
-                total, total_hi, why = self._pull_back_counts(d, op, target, "home", full=True)
+                # RB-33 rev 2d: capped at the near end (and U on the larger count when known)
+                cap, bound_hi = self._take_home_cap(d, record, lower)
+                capped = cap < target
+                target = min(target, cap)
+                if target < 1.0:
+                    return self._localize(d, op, lower, upper)
+                total, total_hi, why = self._pull_back_counts(d, op, target, "home", full=True, bound_hi=bound_hi)
                 upper, lower = max(0.0, upper - total), max(0.0, lower - self._near_back(total, total_hi))
                 self._set_parked(d, upper, exact=True, approx=True, low_mm=min(lower, upper))
-                return self._pull_back_failed(d, total, why) if why else ""
+                if why:
+                    return self._pull_back_failed(d, total, why)
+                if capped and upper > hub:
+                    return self._localize(d, op, lower, upper)     # still maybe past the hub: find it, never blind
+                return ""
             # Home: its nearest-rest estimate only, so it never passes rest by more than a reading error.
             if lower <= 10.0:
                 self._set_parked(d, 0.0, exact=True, back_mm=0.0, from_mm=0.0)
@@ -948,6 +1049,7 @@ class SlotDistanceMixin:
         full = False
         if behind_hub_only and hub is not None and high - (hub - margin) < withdraw:
             withdraw, full = max(0.0, high - (hub - margin)), True
+        withdraw = min(withdraw, max(0.0, low))          # RB-33 rev 2d: never past the near end
         if withdraw > 0:
             total, total_hi, why = self._pull_back_counts(d, op, withdraw, "home", full=full)
             if why:
@@ -1044,6 +1146,22 @@ class SlotDistanceMixin:
         head = float(head)
         head_hi = float(self._head_hi(d) or head)
         self._set_parked(d, head, exact=True)
+        clear = self._routes(d)[0] if self.__dict__.get("_park_behind_hub") and self._rb25(d) else None
+        if clear is not None:
+            # RB-33 rev 2e (ruling d on N1): a selection's hub-jam check found it at the sensor: it parks behind the
+            # hub by the clearance that was proven, stopped by U on the larger count, recorded as plan "clear" does
+            # (unproven until a passage). Going home would leave a near-rest record whose far end (~(1 - f^2) x
+            # route) is past a hub near rest, so every later action would localize it again.
+            bound = self._slot_bound(d)[0] if hasattr(self, "_slot_bound") else None
+            total, total_hi, why = self._pull_back_counts(d, op, float(clear), "park", full=True, bound_hi=bound)
+            if why:
+                upper = max(0.0, head_hi - total)
+                lower = max(0.0, head - self._near_back(total, total_hi))
+                self._set_parked(d, upper, exact=True, approx=True, low_mm=min(lower, upper))
+                return self._pull_back_failed(d, total, why)
+            self._set_parked(d, None, clear=True, unproven=True, back_mm=total if total > 0 else None,
+                             back_hi_mm=total_hi if total > 0 else None)
+            return ""
         total, total_hi, why = self._pull_back_counts(d, op, head, "home")
         if why:
             upper = max(0.0, head_hi - total)
@@ -1285,7 +1403,16 @@ class SlotDistanceMixin:
 
     def _clear_path_for(self, head, op, home=False, requested=None) -> str:
         """Before anything moves at `head`: every parked slot that may reach the shared hub goes back
-        first (hub-jam rule: whatever could meet the moving filament in the hub is clear of it)."""
+        first (hub-jam rule: whatever could meet the moving filament in the hub is clear of it). RB-33 rev 2e: in a
+        selection (`home` False) a slot found at the head's sensor parks behind the hub by its `clear_mm`."""
+        previous = self.__dict__.get("_park_behind_hub")
+        self.__dict__["_park_behind_hub"] = not home
+        try:
+            return self._clear_path_for_impl(head, op, home, requested)
+        finally:
+            self.__dict__["_park_behind_hub"] = previous
+
+    def _clear_path_for_impl(self, head, op, home=False, requested=None) -> str:
         for other, kind, mm in self._parked_in_the_way(requested or Destination(head, None, None)):
             if self.stop_deferred() or getattr(self, "_rb25_replan", False):
                 return ""                # a held stop / a slot found at the head: nothing more here
@@ -2042,9 +2169,13 @@ class SlotDistanceMixin:
                              self._label(d), span)
         correction, self._rb25_pending_hub = getattr(self, "_rb25_pending_hub", None), None
         if correction is not None:
-            source, measured, head, withdrawn = correction
+            # RB-33: (source, the measured hub (learned short), origin_near, origin_far, W by the smaller count, W by
+            # the larger); the occupant's range: far end origin_far - W_lo x f, near end origin_near - max(W_hi, W_lo / f)
+            source, measured, near, far, w_lo, w_hi = correction
             self._learn_hub(source, measured, correction=True)
-            self._set_parked_from_reverse(source, head, withdrawn)
+            upper = max(0.0, float(far) - float(w_lo) * self._fraction())
+            lower = max(0.0, float(near) - self._near_back(w_lo, w_hi))
+            self._set_parked(source, upper, exact=True, approx=True, low_mm=min(lower, upper))
         self._rb25c_after_commit(d)
         self._clear_parked(d)
 
