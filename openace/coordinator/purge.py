@@ -6,7 +6,7 @@ measured `sensor_to_nozzle_mm`) arrive through the configuration and the printer
 import logging
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Mapping, Optional
 
 from ..domain.purge_rule import is_clear, material_base, normalise_colour, purge_rule
 
@@ -17,6 +17,8 @@ class PurgePlan:
     t_high: float       # capture, push and purge run here
     t_new: float        # the new filament's own temperature; a step-down when below `t_high`
     rule: str           # what decided the volume, for the load log
+    from_text: str = ""  # RB-35: the outgoing slot's label ("A2", "the hand-fed filament"; "" when not known)
+    to_text: str = ""    # RB-35: the incoming slot's label
 
 
 def _same_filament(a, b) -> bool:
@@ -49,7 +51,8 @@ class PurgeMixin:
                 pass
         return _number(self.config.max_temp)
 
-    def resolve_purge(self, head: str, identity, in_print: bool, tool=None, t_new: float = 0.0) -> PurgePlan:
+    def resolve_purge(self, head: str, identity, in_print: bool, tool=None, t_new: float = 0.0,
+                      outgoing=None, incoming=None, outgoing_identity=None) -> PurgePlan:
         """§B: the purge for loading `identity` into `head`, from the filament last through it. In a print:
         the same filament again is the minimum prime (PURGE-03 D1); else the slicer's own purge, its
         table entry as written, from the head's filament to the filament sliced `tool` selects, in that
@@ -75,12 +78,10 @@ class PurgeMixin:
             if found["case"] == "identical":
                 words = "same filament"
             else:
-                before = (old or {}).get("material") or "unknown"
-                after = new["material"] or "unknown"
                 clear = is_clear((old or {}).get("color")) or is_clear(new["color"])
                 words = "colour formula, %s%s" % ("clear, " if clear else "",
-                                                   "same %s" % after if found["material_mm3"] == 0
-                                                   else "%s to %s" % (before, after))
+                                                   _change_words(old, new, identity, outgoing_identity,
+                                                                 found["material_mm3"] == 0))
             if why:
                 words += " (%s)" % why
             multiplier = self._openace_multiplier(head)
@@ -95,7 +96,18 @@ class PurgeMixin:
             t_high = max(min(t_high, cap - 5), t_new)
         if t_old is None and t_new:
             words += "; last temperature unknown, purging at %.0f" % t_new
-        return PurgePlan(mm3, t_high, t_new, words)
+        return PurgePlan(mm3, t_high, t_new, words, self._purge_side(outgoing), self._purge_side(incoming))
+
+    def _purge_side(self, destination) -> str:
+        """RB-35: a slot's label for the purge line ("" when not known)."""
+        if destination is None:
+            return ""
+        if getattr(destination, "is_direct", False) or getattr(destination, "unit", None) is None:
+            return "the hand-fed filament"
+        try:
+            return self._label(destination)
+        except Exception:
+            return ""
 
     def _slicer_entry(self, old: dict, tool: int):
         """PURGE-03: (mm3, None) from the print's table, as written: the block of the extruder Orca gave
@@ -146,6 +158,108 @@ class PurgeMixin:
         return push
 
     def _purge_log(self, head: str, plan: PurgePlan) -> None:
-        text = "openace: head %s: purge %.0f mm3, %s" % (head, plan.mm3, plan.rule)
-        logging.info("%s", text)
-        self._say_console(text)
+        """RB-35 §1: the resolved plan, at DEBUG only (never the console: a plan is not a purge)."""
+        logging.debug("openace: head %s: purge plan %.0f mm3, %s", head, plan.mm3, plan.rule)
+
+    def _purge_planned(self, plan: PurgePlan) -> str:
+        sides = ("%s to %s, " % (plan.from_text, plan.to_text)) if plan.from_text and plan.to_text else ""
+        return "planned %.0f mm3: %s%s" % (plan.mm3, sides, plan.rule)
+
+    def _purge_done(self, head: str, plan: PurgePlan, result) -> None:
+        """RB-35 §2: after `printer.finish_load` returned, one console line for the purge it reports, or none
+        (a failure during the push, nothing past it, nothing reported on a failure)."""
+        data = getattr(result, "data", None) or {}
+        data = data if isinstance(data, Mapping) else {}
+        extrusion = data.get("extrusion")
+        extrusion = extrusion if isinstance(extrusion, Mapping) else {}
+        step = data.get("step_down")
+        extruded = _finite_or_none(extrusion.get("extruded_mm"))
+        pushed = _finite_or_none(extrusion.get("pushed_mm"))
+        staged = "pushed_mm" in extrusion
+        planned = self._purge_planned(plan)
+        prime = ""
+        if isinstance(step, Mapping) and step.get("done") is False:
+            prime = "; the last prime did not finish at %.0f C (%s)" % (
+                float(step.get("target") or 0.0), step.get("reason") or "no reason given")
+        if getattr(result, "ok", False):
+            if extruded is None:
+                if prime:
+                    text = "purged at the purge position (%s)%s: amount unknown; the next heat-up sets its " \
+                           "temperature" % (planned, prime)
+                else:
+                    text = "purged at the purge position (%s; the purge macro does not report what it extruded)" \
+                           % planned
+            elif not staged:
+                text = "purged %.1f mm of filament including the load push at the purge position (%s)%s" % (
+                    extruded, planned, prime)
+            else:
+                text = "purged %.1f mm of filament at the purge position (%s)%s" % (
+                    max(0.0, extruded - (pushed or 0.0)), planned, prime)
+            if prime and extruded is not None:
+                text += "; the next heat-up sets its temperature"
+        else:
+            if extruded is None:
+                return
+            if not staged:
+                if extruded <= 0:
+                    return
+                text = "the purge stopped after %.1f mm of filament including the load push (%s)" % (
+                    extruded, planned)
+            else:
+                if not pushed or pushed <= 0 or extruded <= pushed:
+                    return             # RB-35 blocker 1: a failure during the push is not a purge
+                text = "purge stopped after %.1f mm of filament (%s)" % (extruded - pushed, planned)
+        line = "openace: head %s: %s" % (head, text)
+        logging.info("%s", line)
+        self._say_console(line)
+
+    def _tail_purge_said(self, head, source, pushed, why, reason="") -> str:
+        """RB-35 §3: a tail purge's line, with labels ("" when nothing was pushed)."""
+        if not pushed:
+            return ""
+        whose = ("%s's filament" % self._label(source)) if source is not None and not \
+            getattr(source, "is_direct", False) and getattr(source, "unit", None) is not None else "the head's filament"
+        if reason:
+            text = "%s purge stopped after %d mm of %s (%s)" % (why, pushed, whose, reason)
+        else:
+            text = "purged %d mm of %s at the purge position (%s)" % (pushed, whose, why)
+        line = "openace: head %s: %s" % (head, text)
+        logging.info("%s", line)
+        self._say_console(line)
+        return text
+
+
+def _finite_or_none(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _colour_label(identity, colour):
+    """RB-35 §5: a colour as a person names it: the identity's colour name, else its filament name, else the hex."""
+    for name in (getattr(identity, "color_name", None), getattr(identity, "name", None)):
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    if isinstance(colour, str) and colour:
+        return colour if colour.startswith("#") else "#" + colour
+    return "unknown colour"
+
+
+def _change_words(old, new, identity, out_ident, same_base):
+    """RB-35 §5: what changed, from the rule's own `old` (last_through) to the identity being loaded."""
+    to_colour = _colour_label(identity, new.get("color"))
+    after = new.get("material") or "unknown material"
+    if old is None:
+        return "last filament unknown, %s (%s)" % (material_base(new.get("material")) or after, to_colour)
+    from_hex = old.get("color")
+    if out_ident is not None and normalise_colour(getattr(out_ident, "color", None)) == from_hex and from_hex:
+        from_colour = _colour_label(out_ident, from_hex)
+    else:
+        from_colour = _colour_label(None, from_hex)
+    colours = "colour change: %s to %s" % (from_colour, to_colour)
+    differ = normalise_colour(from_hex) != normalise_colour(new.get("color"))
+    if same_base:
+        base = material_base(new.get("material")) or after
+        return "same material (%s)%s" % (base, (", " + colours) if differ else "")
+    before = old.get("material") or "unknown material"
+    return "%s to %s%s" % (before, after, (", " + colours) if differ else "")

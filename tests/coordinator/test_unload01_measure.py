@@ -548,7 +548,8 @@ def test_the_operation_note_names_the_amount_and_the_slot(rig):
         return real_extrude(head, mm, op_id)
     p.extrude = extrude
     c.unload_head('h0')
-    assert 'head h0: purged 230 mm of ace0:0\'s filament' in c.last_note, c.last_note
+    # RB-35 §3: the note is the purge's own labelled words, with no head id ("purged N mm of <slot>'s filament ...")
+    assert "purged 230 mm of ace0:0's filament" in c.last_note and "head h0" not in c.last_note, c.last_note
 
 
 def test_raw_samples_are_logged_capped_at_64(rig, caplog):

@@ -567,7 +567,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
             return Outcome(False, "sensor", self._preload_unreadable_text(head), op)
         if self.operation_manager.blocks_submission():
             return Outcome(False, "reserve", "another operation is in progress; wait for it to finish, then try again", op)
-        plan = self.resolve_purge(head, identity, False, t_new=t_new)
+        plan = self.resolve_purge(head, identity, False, t_new=t_new, incoming=d)
         problems = list(self.printer.preflight(("change_tool", "park", "purge", "wipe")))
         if not math.isfinite(plan.mm3) or plan.mm3 < 0:
             problems.append("purge volume %r for head %s is not a finite, non-negative number of mm^3"
@@ -632,6 +632,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
                     head, plan.mm3, sub, push_mm=push, step_down_c=step_down,
                     prime_mm3=self.config.purge_minimum_mm3,
                     on_step=lambda key: self._progress("step", (key, None))))
+            self._purge_done(head, plan, finished)          # RB-35 §2
             if self._closed(op):
                 return self._fail("finish_load", self._closed(op), op, head)
             if not finished.ok:
@@ -653,11 +654,10 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
                 return self._fail("persist", "head %s is loaded, but the record could not be saved" % head, op, head)
             step = (getattr(finished, "data", None) or {}).get("step_down")
             if isinstance(step, dict) and step.get("done") is False:
-                text = ("openace: head %s is loaded and purged, but cooling to %.0f C for the last prime did "
-                        "not finish (%s)" % (head, float(step.get("target") or 0.0),
-                                             step.get("reason") or "no reason given"))
-                logging.warning("%s", text)
-                self._say_console(text)
+                # RB-35: said once, in the purge's own console line
+                logging.warning("openace: head %s is loaded and purged, but cooling to %.0f C for the last prime "
+                                "did not finish (%s)", head, float(step.get("target") or 0.0),
+                                step.get("reason") or "no reason given")
             note = self.operation_manager.restore_quieted(op)
             held = operation.finish(Commit())
             if held:
@@ -873,8 +873,10 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
             self.unload_status["purge"] = {"case": case, "purged_mm": pushed,
                                            "cleared_at_mm": pushed if cleared else None}
         if reason:
+            self._tail_purge_said(head, source, pushed, "it did not pull back")     # RB-35 §3 (the alert has the reason)
             return reason
         if not cleared:
+            self._tail_purge_said(head, source, pushed, "it did not pull back")             # RB-35 §3
             if checked:
                 return self._retained_cap_text(head, source, case, pushed, words)
             return self._retained_text(head, source, pushed)
@@ -883,13 +885,14 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
         if checked:
             self.unload_status["purge"]["purged_mm"] = pushed + more
         if reason:
+            self._tail_purge_said(head, source, pushed + more, "it did not pull back")  # RB-35 §3 (the alert has it)
             return reason
         self.loaded.set(head, HeadLoad.empty(Evidence.TOOLHEAD_SENSOR))
         self._head_tool.pop(head, None)
-        label = self._label(source) if source is not None and not source.is_direct else ""
-        self.last_note = (self.last_note + "; " if self.last_note else "") + (
-            ("head %s: purged %d mm of %s's filament" % (head, pushed + more, label)) if case is not None and label
-            else "head %s: filament %s did not pull back was purged (%d mm)" % (head, label, pushed + more))
+        # RB-35 §3: one console line after the purge, and the same labelled words in the note
+        said = self._tail_purge_said(head, source, pushed + more, "it did not pull back")
+        if said:
+            self.last_note = (self.last_note + "; " if self.last_note else "") + said
         if broken and source is not None and not source.is_direct:
             # The spool-side piece is still gripped by its slot, its tip anywhere below the hub: find it
             # forward (the head is empty, so its sensor stops it) and take it home before another slot
@@ -1004,8 +1007,8 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
             else:
                 pushed, _cleared, reason = self._purge_tail(head, op, total, temp, stop_on_clear=False,
                                                             step_mm=step_mm)
-                if reason == "tail purge aborted":
-                    reason = ""
+                # RB-35 §3: the purge said once, after it, with labels
+                self._tail_purge_said(head, load.destination, pushed, "runout tail", reason)
             if self._closed(op) or self._aborting(op):
                 return self._fail("runout", "tail purge aborted", op, head)
             # Whatever was pushed, the source is gone from the head's sensor: the head is empty of it.
@@ -1208,8 +1211,11 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
         if why:
             return Outcome(False, "preflight", why, op)
         # PURGE-02 §B: resolved once per selection; the preflight and the load use the same plan.
+        outgoing = load.destination if load.state == "loaded" and load.destination != d else None
         self._purge_plan = self.resolve_purge(d.head, ident, self._slicer_change(), tool,
-                                              selection_temperature(ident, self.expectations.get(tool)))
+                                              selection_temperature(ident, self.expectations.get(tool)),
+                                              outgoing=outgoing, incoming=d,
+                                              outgoing_identity=load.identity if outgoing is not None else None)
         if self.buffer_owners or self._buffer_required(d):
             exp = self.expectations.get(tool)
             temp = selection_temperature(ident, exp)
@@ -2613,6 +2619,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
                 unit.cancel_assist_window(verify_context["window"], "finish_load raised")
             raise
         verification = self._finish_load_verification(verify_context, finish_load, attempt)
+        self._purge_done(d.head, plan, finish_load)         # RB-35 §2: what this finish_load purged, once
         if assist_on:
             # The assist-off stop runs even when the operation closed meanwhile: it ends motion.
             expired = self.operation_manager.pop_assist_token(d.unit, d.slot) is None
@@ -2653,12 +2660,11 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
                                                         run_mm, start_back_mm))
         step = (getattr(finish_load, "data", None) or {}).get("step_down")
         if isinstance(step, dict) and step.get("done") is False:
-            # PURGE-02: pushed and purged, so the load stands; only the cool-down prime did not finish.
-            text = ("openace: head %s is loaded and purged, but cooling to %.0f C for the last prime did not "
-                    "finish (%s); the next heat-up sets its temperature" % (
-                        d.head, float(step.get("target") or 0.0), step.get("reason") or "no reason given"))
-            logging.warning("%s", text)
-            self._say_console(text)
+            # PURGE-02: pushed and purged, so the load stands; only the cool-down prime did not finish (RB-35: said
+            # once, in the purge's own console line)
+            logging.warning("openace: head %s is loaded and purged, but cooling to %.0f C for the last prime did "
+                            "not finish (%s)", d.head, float(step.get("target") or 0.0),
+                            step.get("reason") or "no reason given")
         self.loaded.clear_strand(d.head)          # RB-28 P3: filament reached the sensor; the tube is clear
         if self._rb25(d):
             self._distances_save_success(d)

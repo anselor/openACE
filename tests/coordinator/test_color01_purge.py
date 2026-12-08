@@ -20,7 +20,7 @@ def test_white_then_clear_outside_a_print_is_the_white_formula_not_the_minimum_p
     assert coord.select_tool(0).ok
     assert coord.select_tool(1).ok
     assert rig["printer"].last_purge_mm3 == 60
-    assert any("colour formula, clear, same PLA" in s for s in said), said
+    assert any("colour formula, clear, same material (PLA)" in s for s in said), said   # RB-35 wording
 
 
 def test_clear_again_is_the_same_filament(rig):
