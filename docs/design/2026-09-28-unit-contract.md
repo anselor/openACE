@@ -77,6 +77,7 @@ Existing fields stay: `slots`, `max_feed_mm`, `max_feed_s`, `concurrent_slots`, 
 | `speeds` | `None`, or `SpeedCaps(min_mm_s, max_mm_s, default_mm_s)`, meaning `feed`/`retract` accept `speed_mm_s` (finding 3) |
 | `max_feed_chunk_mm` | the largest single move the unit considers safe when feeding toward a sensor. The core uses `min(core_policy_chunk, max_feed_chunk_mm)` (finding 18). |
 | `recovers_errors` | the unit can clear its own latched slot errors with `recover_error` |
+| `feeds_unflagged` | `feed_regardless` feeds a slot that reads empty, as a tracked, measured move (`OPENACE_UNIT_FEED`; ACE 2 yes, live 2026-11-27) |
 | `park` | `None`, or `ParkCaps(native_unload, reports_parked)`: the unit has its own unload-to-park operation, or reports parked as a state (finding 16) |
 | `experimental` | the declarations are unverified on hardware. Shown in status, never used for control. |
 

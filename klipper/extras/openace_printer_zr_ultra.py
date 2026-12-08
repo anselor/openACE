@@ -163,6 +163,29 @@ DOCK_LANE_VARIABLE = "dock_lane_y"
 DEFAULT_DOCK_LANE_Y = 260.0
 DESCRIBE_MAX_CHARS = 60
 
+# RB-25C rev 10 (docs/design/2026-12-07-rb25-unknown-routes-converge.md §3.4.4): dev-time route values for
+# heads whose slots share one hub. Core asks for them only while nothing is measured: E (the expected clear
+# point of an occupant) only while the head has no measured route and no learned `clear_mm`; a slot's
+# `route_mm` (rest -> head sensor, forward count) only while that slot has no run, reach or `head_mm`; the
+# occupant bound U only while no route length is shipped. Keyed by head id and slot label.
+#
+# Head 2 (h1: A1, A2, A4 through one hub) is INTERIM: E 1500 is the int-13 dev-time measurement, U 1700 is
+# E + the 200 mm no-progress window. H0 (spec §8, on hardware, before deploy) measures A1, A2 and A4's route
+# lengths from a clean REST and ships the SMALLER of two readings, rounded DOWN to 25 mm, in `route_mm`.
+# tools/deploy_check_rb25c.py refuses a deploy while an interim entry lacks any of those route lengths.
+ROUTE_DEFAULTS = {
+    "h1": {
+        "interim": True,                     # E is still interim (H7 refines it); routes are measured (H0)
+        "expected_clear_mm": 1500,           # INTERIM: int-13 (2026-12-06), H7 refines it
+        "occupant_bound_mm": 1700,           # INTERIM fallback only; route_mm - 100 applies per slot now
+        "route_slots": ("A1", "A2", "A4"),   # the slots H0 measures
+        # H0 2026-12-07 on int-16, rest -> Head 2 sensor by the unit's count, from the owner's seat; the
+        # smaller reading of two, rounded down to 25 mm: A1 1619/1632, A2 1652/1681, A4 1634 (later A4
+        # readings 1714/1787 started behind the seat: A4's reverse count under-reads).
+        "route_mm": {"A1": 1600, "A2": 1650, "A4": 1625},
+    },
+}
+
 
 def _describe(value):
     """A short, never-raising rendering of a saved value for a log line or status text (`repr` of a
@@ -220,6 +243,32 @@ class ZrUltraPrinter(KlipperPrinterBase):
     # returns to, where the last park actually went, with the lane that park used. Re-reading
     # mid-operation would make the first leg a straight move from the old spot to a new one, across
     # the bed at print height.
+
+    # ------------------------------------------------------------------ route defaults (RB-25C rev 10)
+    @staticmethod
+    def _route_entry(head):
+        entry = ROUTE_DEFAULTS.get(head)
+        return entry if isinstance(entry, dict) else None
+
+    def expected_clear_mm(self, head):
+        """Where an occupant on `head` is expected to have cleared the shared hub, withdrawn from the head's
+        sensor (mm), for a head with nothing measured; None when this target ships none."""
+        entry = self._route_entry(head)
+        value = entry.get("expected_clear_mm") if entry else None
+        return float(value) if _finite(value) and value > 0 else None
+
+    def route_mm(self, head, label):
+        """The shipped route length of slot `label` on `head`, rest -> head sensor (mm); None when not shipped."""
+        entry = self._route_entry(head)
+        value = (entry.get("route_mm") or {}).get(label) if entry else None
+        return float(value) if _finite(value) and value > 0 else None
+
+    def interim_occupant_bound_mm(self, head):
+        """The interim occupant bound (mm from the head's sensor) for a head whose route lengths are not shipped
+        yet; None otherwise."""
+        entry = self._route_entry(head)
+        value = entry.get("occupant_bound_mm") if entry and entry.get("interim") else None
+        return float(value) if _finite(value) and value > 0 else None
 
     def target_status(self):
         status = {}

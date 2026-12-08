@@ -127,6 +127,7 @@ class UnitCapabilities:
     speeds: Optional[SpeedCaps] = None        # None: `speed_mm_s` is refused
     max_feed_chunk_mm: Optional[int] = None   # the core feeds min(its own chunk, this)
     recovers_errors: bool = False             # `recover_error` can clear a latched slot error
+    feeds_unflagged: bool = False             # `feed_regardless` feeds a slot that reads empty, as a tracked move
     park: ParkCaps = ParkCaps()
     counter_sampling: CounterSamplingCaps = CounterSamplingCaps()
     experimental: bool = False                # unverified declarations; shown, never used for control

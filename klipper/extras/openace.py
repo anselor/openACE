@@ -197,6 +197,16 @@ def _load_adapter(name):
 runtime = _load_sibling("openace_runtime")
 
 
+
+def _with_next_step(reason, step):
+    """RB-25C §3.0.4: `reason`, ended with `step` unless it already ends with its own next step (hardware
+    2026-12-07: "... then try again. Try again."). One sentence end, never two."""
+    text = str(reason or "").rstrip().rstrip(".").rstrip()
+    tail = text.lower()[-40:]
+    if tail.endswith("try again") or tail.endswith("press resume") or "resume to try again" in tail:
+        return text + "."
+    return "%s. %s" % (text, step)
+
 class _ToolMaps:
     """In-process port for a screen: `apply(expected_revision, changes)` commits several tool rows as
     one edit. Returns {"ok", "state": "committed"|"refused", "reason", "config_revision"}."""
@@ -4879,9 +4889,9 @@ class OpenACE:
         finally:
             self.operation = None
         if why:
-            raise gcmd.error(self._say("openace: %s on head %s: %s. %s" % (
-                name, head.id, why, "Press Resume to try again."
-                if self.job_active and self.lifecycle._print_state() == "printing" else "Try again.")))
+            raise gcmd.error(self._say("openace: %s on head %s: %s" % (
+                name, head.id, _with_next_step(why, "Press Resume to try again."
+                if self.job_active and self.lifecycle._print_state() == "printing" else "Try again."))))
 
     def _make_T(self, n):
         def handler(gcmd):
@@ -5060,9 +5070,9 @@ class OpenACE:
                 raise gcmd.error("openace: %s" % self._stopped_text({"head": d.head, "kind": "select"}))
             logging.info("%s", message)                # the stage, for the log
             # Plain words (owner rule 7): what failed and why, and the next press; no command names.
-            raise gcmd.error(self._say("openace: %s failed (at %s): %s. %s" % (
-                self._change_words(tool, d), outcome.stage, outcome.reason,
-                "Press Resume to try again." if in_job and from_file else "Try again.")))
+            raise gcmd.error(self._say("openace: %s failed (at %s): %s" % (
+                self._change_words(tool, d), outcome.stage,
+                _with_next_step(outcome.reason, "Press Resume to try again." if in_job and from_file else "Try again."))))
         self._current_tool = tool
         # C4: the selection yielded on the unit, so a fault may have landed during it. Consume it BEFORE
         # reporting success, because the caller's next statement is the one that heats and purges.
@@ -8056,8 +8066,8 @@ class OpenACE:
             if stopped and not self.job_active:
                 raise gcmd.error("openace: %s" % self._stopped_text({"head": head, "kind": "unload"}))
             logging.info("openace: unloading %s failed at %s: %s", head, outcome.stage, outcome.reason)
-            raise gcmd.error(self._say("openace: head %s could not be unloaded: %s. %s" % (
-                head, outcome.reason, "Try again.")))   # a person's own Unload: pressing it again retries
+            raise gcmd.error(self._say("openace: head %s could not be unloaded: %s" % (
+                head, _with_next_step(outcome.reason, "Try again."))))   # a person's own Unload: pressing it again retries
         gcmd.respond_info(self._relabel("openace: %s unloaded%s" % (head, (" (%s)" % outcome.reason) if outcome.reason else "")))
 
     def cmd_RECOVER(self, gcmd):
@@ -8123,13 +8133,17 @@ class OpenACE:
 
     def cmd_UNIT_FEED(self, gcmd):
         """The counterpart of OPENACE_UNIT_RETRACT: the ACE alone pushes a slot forward, including a
-        slot it reads as empty -- the way to push the last of a spool out of the unit's gears, or to
-        hear whether a slot's feeder turns. Nothing is measured and no record changes."""
+        slot it reads as empty -- the way to push the last of a spool out of the unit's gears, to hear
+        whether a slot's feeder turns, or to measure a route (H0). One tracked move: openACE waits for it,
+        confirms its stop and reports what the unit measured (hardware 2026-12-07: the untracked feed was
+        stopped as unexpected motion within a second and still reported as accepted)."""
         self._reconcile_print_state()
         if self.job_active and self.lifecycle._print_state() != "paused":
             raise gcmd.error("openace: ACE-only feed refused while a print is running (pause it first)")
         if self.operation is not None:
             raise gcmd.error("openace: %s is in progress" % self.operation)
+        if self.coordinator is None or self.routing is None:
+            raise gcmd.error("openace: runtime not ready")
         if set(gcmd.get_command_parameters()) - {"UNIT", "SLOT", "MM", "CONFIRM"}:
             raise gcmd.error("openace: expected UNIT SLOT MM CONFIRM only")
         if gcmd.get("CONFIRM", None) != "1":
@@ -8137,28 +8151,19 @@ class OpenACE:
         unit_id = gcmd.get("UNIT")
         slot = gcmd.get_int("SLOT", minval=0)
         mm = gcmd.get_int("MM", minval=1, maxval=300)
-        runtime = self.units.get(unit_id)
-        driver = getattr(runtime, "driver", None)
-        if driver is None or not hasattr(driver, "feed_emptied"):
-            raise gcmd.error("openace: unit %s is not connected or cannot do this" % unit_id)
-        answered = []
-        sent = driver.feed_emptied(slot, mm, "ace-feed:%s:%d:%d" % (unit_id, slot, int(self.reactor.monotonic())),
-                                   answered.append)
-        if not sent.ok:
-            raise gcmd.error("openace: " + sent.reason)
-        deadline = self.reactor.monotonic() + 5.0
-        while not answered and self.reactor.monotonic() < deadline:
-            self.reactor.pause(self.reactor.monotonic() + 0.1)
-        reply = answered[0] if answered else None
-        response = getattr(reply, "response", None)
-        code, text = getattr(response, "code", None), getattr(response, "msg", "")
-        if reply is None:
-            raise gcmd.error("openace: the unit did not answer the feed request")
-        if code != 0:
-            raise gcmd.error("openace: the unit refused the feed on %s slot %d: %s (code %s)"
-                             % (unit_id, slot + 1, text, code))
-        gcmd.respond_info("openace: %s: unit accepted a %d mm feed"
-                          % (slot_label(self.store.unit_letters, unit_id, slot), mm))
+        self.operation = "ACE-only feed"
+        try:
+            self.routing.refresh()
+            result = self.coordinator.ace_feed(unit_id, slot, mm, confirm=True)
+        finally:
+            self.operation = None
+        label = slot_label(self.store.unit_letters, unit_id, slot)
+        if not result["ok"]:
+            raise gcmd.error(self._say("openace: %s feed: %s" % (label, result["reason"])))
+        early = (": it stopped early, %g mm short of the command" % (mm - result["actual_mm"])
+                 if result.get("stopped_early") else "")
+        gcmd.respond_info("openace: %s feed commanded %d mm, observed %g mm; stop confirmed%s"
+                          % (label, mm, result["actual_mm"], early))
 
     def cmd_ASSIST_OFF(self, gcmd):
         self._reconcile_print_state()

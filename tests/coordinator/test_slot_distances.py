@@ -74,7 +74,11 @@ class Tube:
             if self.pos[slot] < OUT_BELOW and slot not in self.out_of_unit:
                 self.out_of_unit.add(slot)
                 self.rig["clock"].schedule(self.rig["clock"].now(), lambda: self.u.remove(slot))
-            return -asked * self.under_read
+            # The ACE reports both counts: the decoder (here `under_read` of the real travel) and the motor
+            # length, which tracks the commanded length (RB-25C rev 10 reads both).
+            return {"travel_mm": -asked * self.under_read,
+                    "detail": {"decoder_mm": -asked * self.under_read, "motor_length_mm": asked,
+                               "motor_steps": int(asked * 10)}}
         return None
 
 
@@ -155,8 +159,17 @@ def wire_store(c, store, disk=None):
         candidate = store.slot_distance_candidate(d, fingerprint, hub_mm=hub_mm, head_mm=head_mm)
         disk["doc"] = repr(to_document(candidate))
         store.apply_slot_distances(candidate)
+    def save_routes(d, fingerprint, clear_mm, reach_mm):
+        hub, head = store.read_slot_distances(d, fingerprint)
+        candidate = store.slot_distance_candidate(d, fingerprint, hub_mm=hub, head_mm=head, clear_mm=clear_mm,
+                                                  reach_mm=reach_mm)
+        disk["doc"] = repr(to_document(candidate))
+        store.apply_slot_distances(candidate)
     c.config.read_slot_distances = lambda d, fingerprint: store.read_slot_distances(d, fingerprint)
     c.config.save_slot_distances = save
+    # RB-25C: the binding's route callbacks (openace_runtime.build_coordinator), wired the same way
+    c.config.read_slot_routes = lambda d, fingerprint: store.read_slot_routes(d, fingerprint)
+    c.config.save_slot_routes = save_routes
     return disk
 
 
@@ -571,7 +584,7 @@ def test_slot_distances_persist_and_validate(rig):
     fp = "f" * 64
     candidate = store.slot_distance_candidate(A, fp, hub_mm=1200, head_mm=1650)
     doc = to_document(candidate)
-    assert doc["features"] == 11         # 7: RB-28 strands, 8: dryer_derated, 9: drying, 10: RB-26, 11: PURGE-02
+    assert doc["features"] == 12         # ... 10: RB-26, 11: PURGE-02, 12: RB-25C
     assert doc["slot_distances"]["h0<-ace0:0"] == {"head": "h0", "unit": "ace0", "slot": 0, "hub_mm": 1200,
                                                    "head_mm": 1650, "fingerprint": fp}
     store.apply_slot_distances(candidate)

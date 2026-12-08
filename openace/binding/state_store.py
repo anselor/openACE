@@ -408,13 +408,34 @@ class StateStore:
             return None, None
         return entry["hub_mm"], entry["head_mm"]
 
-    def slot_distance_candidate(self, destination, fingerprint, hub_mm=None, head_mm=None) -> RuntimeState:
+    def read_slot_routes(self, destination, fingerprint):
+        """RB-25C: (clear_mm, reach_mm) for this route when its fingerprint still matches, else (None, None)."""
+        if self.document_status in ("corrupt", "incompatible") or destination.is_direct:
+            return None, None
+        key = route_key(destination.head, destination.unit, destination.slot)
+        try:
+            entry = validated_slot_distance(key, self.slot_distances.get(key))
+        except (PersistenceError, ValueError, OverflowError, TypeError, AttributeError):
+            return None, None
+        if not self._route_wired(entry, self.topology) or entry["fingerprint"] != fingerprint:
+            return None, None
+        return entry.get("clear_mm"), entry.get("reach_mm")
+
+    _KEEP = object()
+
+    def slot_distance_candidate(self, destination, fingerprint, hub_mm=None, head_mm=None, clear_mm=_KEEP,
+                                reach_mm=_KEEP) -> RuntimeState:
+        """`clear_mm`/`reach_mm` (RB-25C) are kept from the stored entry (same fingerprint) unless given."""
         if self.document_status in ("corrupt", "incompatible"):
             raise PersistenceError("cannot record slot distances while openace_state is %s" % self.document_status)
         key = route_key(destination.head, destination.unit, destination.slot)
+        kept_clear, kept_reach = self.read_slot_routes(destination, fingerprint)
+        clear_mm = kept_clear if clear_mm is StateStore._KEEP else clear_mm
+        reach_mm = kept_reach if reach_mm is StateStore._KEEP else reach_mm
         entry = validated_slot_distance(key, {"head": destination.head, "unit": destination.unit,
                                               "slot": destination.slot, "hub_mm": hub_mm,
-                                              "head_mm": head_mm, "fingerprint": fingerprint})
+                                              "head_mm": head_mm, "fingerprint": fingerprint,
+                                              "clear_mm": clear_mm, "reach_mm": reach_mm})
         if not self._route_wired(entry, self.topology):
             raise PersistenceError("route %s is not configured" % key)
         candidate = self.snapshot()

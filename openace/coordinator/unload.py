@@ -371,6 +371,14 @@ class AutoUnloadMixin:
                                         TELEMETRY_CAUSES))
             observed = abs(travel)
             telemetry_entry["actual_mm"] = observed
+            # RB-25C rev 10: both reverse counts (the decoder and the motor), for the larger-count bound and the
+            # slot's highest reverse ratio (§3.4.1)
+            motor = (getattr(_seen, "detail", None) or {}).get("motor_length_mm")
+            motor = abs(float(motor)) if isinstance(motor, (int, float)) and not isinstance(motor, bool) \
+                and math.isfinite(motor) else observed
+            telemetry_entry["motor_mm"] = motor
+            if hasattr(self, "_note_reverse"):
+                self._note_reverse(old, mm, observed, motor)
             recipe["last_reverse_observation"] = telemetry_entry
             record["telemetry"] = telemetry_entry["telemetry"]
             # Live 2026-09-20: a 1094 mm clearance read a few mm over, a 3 mm band rejected it, nothing
@@ -798,6 +806,10 @@ class AutoUnloadMixin:
                 recipe["path_clear_mm"] = self._to_rest_mm(self._withdrawal_origin(old, head, recipe))
             else:
                 recipe["path_clear_mm"] = max(1, int(math.ceil(recipe["path_clear_mm"] - before)))
+        cap = self._rb25c_cap(recipe)[0] if hasattr(self, "_rb25c_cap") else None
+        if cap is not None and recipe["path_clear_mm"] > cap:
+            # RB-25C §3.4: never behind where the slot's current load started.
+            recipe["path_clear_mm"] = max(1, int(math.floor(cap)))
         remaining = int(math.ceil(max(0.0, recipe["path_clear_mm"] - done)))
         if remaining <= 0:
             remaining = 0
@@ -1308,6 +1320,9 @@ class AutoUnloadMixin:
             # Credit what was observed even when the step then failed: a retry must continue from
             # where the filament IS, never repeat the whole clearance (live 2026-09-20).
             recipe["clearance_observed_mm"] = recipe.get("clearance_observed_mm", 0.0) + record["actual_mm"]
+            # RB-25C rev 10 (§3.4.3): the withdrawal by the larger reverse count, which only the bound U reads
+            recipe["rb25c_w_max"] = float(recipe.get("rb25c_w_max") or 0.0) + max(
+                float(record["actual_mm"]), float(record.get("motor_mm") or record["actual_mm"]))
             self.unload_status["clearance_observed_mm"] = recipe["clearance_observed_mm"]
             self.unload_status.setdefault("clearance_observations", []).append(record)
         if why:

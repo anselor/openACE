@@ -881,7 +881,10 @@ def test_nit_a_narrow_bound_contact_record_stays_a_true_upper_bound_at_an_over_r
     seed(c, store, A, hub=412, head=1650)
     c._probe_forward = lambda *a, **k: {"forward": 100.0, "arrived": False, "stalled": True, "held": False,
                                         "why": ""}
-    c._stage_withdraw = lambda d, op, tag, mm, frozen: 84.0      # reading of an 80 mm real back-off (1.05)
+    def backoff(d, op, tag, remaining, account, **kw):
+        account(84.0, 80.0, 80)                  # the decoder's reading of an 80 mm real back-off (1.05)
+        return ""
+    c._sized_reverse = backoff
     assert c._localize(A, "op", 900.0, 1000.0) == ""
     record = c.loaded.parked(A)
     real_upper = 1000.0 + 100.0 - 84.0 / 1.05

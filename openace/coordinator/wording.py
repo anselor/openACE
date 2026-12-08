@@ -11,3 +11,14 @@ def retry_words(coordinator) -> str:
     except Exception:
         printing = False
     return "press Resume to try again" if printing else "try again"
+
+
+def job_retry_words(coordinator) -> str:
+    """The next step after a failure inside a print's job (a swap or a recovery it needs): "press Resume"
+    while a print job is running or paused for it, "try again" otherwise (RB-25C §3.0.4: never Resume
+    outside a print)."""
+    try:
+        in_print = bool(coordinator._in_print())
+    except Exception:
+        in_print = False
+    return "press Resume" if in_print else "try again"

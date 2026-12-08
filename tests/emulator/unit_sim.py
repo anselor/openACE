@@ -365,12 +365,19 @@ class UnitSim:
         self._subs.append(callback)
 
     # --- internals ---
-    def _move(self, slot: int, length_mm: int, timeout_s: float, op_id: str, kind: str) -> OpResult:
+    def feed_regardless(self, slot, length_mm, timeout_s, op_id, speed_mm_s=None):
+        """The ACE's tracked feed whatever the slot's flag says (OPENACE_UNIT_FEED); `feeds_unflagged`."""
+        if not self._caps.feeds_unflagged:
+            return OpResult(False, op_id, UNSUPPORTED)
+        return self._move(slot, length_mm, timeout_s, op_id, "feeding", allow_empty=True)
+
+    def _move(self, slot: int, length_mm: int, timeout_s: float, op_id: str, kind: str,
+              allow_empty: bool = False) -> OpResult:
         self.calls.append(("feed" if kind == "feeding" else "retract", slot, op_id))
         self.moves.append(("feed" if kind == "feeding" else "retract", slot, length_mm, op_id))
         if not self._connected:
             return OpResult(False, op_id, "disconnected")
-        if self._present[slot] is None:
+        if self._present[slot] is None and not allow_empty:
             return OpResult(False, op_id, "slot %d empty" % slot)
         self._motion[slot] = kind
         self._active_op[slot] = op_id

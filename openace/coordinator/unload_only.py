@@ -38,6 +38,7 @@ class UnloadOnlyMixin:
         self._in_transit_recycle = None
         self._in_transit_reseat = None
         self._in_transit_blocked = None
+        self._found_in_tube = self._guard_refusal = self._pair_refusal = None
         load = self._corroborate_persisted(head, self.printer.capabilities().heads[head])
         if self._needs_identify(head, load, self.printer.capabilities().heads[head]):
             # RB-28 P1: identify the filament openACE did not load, then unload it like any other.
@@ -139,7 +140,8 @@ class UnloadOnlyMixin:
                 # head's own filament moves (an interrupted staging can leave one there).
                 why = self._clear_path_for(head, op, home=True)
                 if why:
-                    self._pause(None, old, "unload", why)
+                    if not self._is_idle_refusal(why):
+                        self._pause(None, old, "unload", why)   # §3.0.1: an idle refusal leaves no pause
                     return self._fail("unload", why, op, head)
             self._progress("phase", "heat")
             if not self.motion_executor.heater_ready(
@@ -173,7 +175,8 @@ class UnloadOnlyMixin:
                 why = str(why)                     # status and pause carry plain JSON text
                 self.unload_status["state"] = "failed"
                 self.unload_status["reason"] = why
-                self._pause(None, old, pause_stage, why)
+                if not self._is_idle_refusal(why):
+                    self._pause(None, old, pause_stage, why)   # RB-25C: an idle pair stop is a refusal
                 return self._fail("unload", why, op, head)
             if (not purged and recipe.get("adaptive")
                     and float(recipe.get("clearance_observed_mm", 0.0) or 0.0) <= 0):

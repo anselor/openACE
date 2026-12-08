@@ -883,3 +883,26 @@ def test_a_new_session_announces_presence_again_even_when_it_matches_the_old_one
     assert r.run(lambda: len(r.kinds(EventKind.SLOT_PRESENCE_CHANGED)) > before
                  and r.kinds(EventKind.SLOT_PRESENCE_CHANGED)[-1].data.get("present") is not None)
     assert r.driver.snapshot().slots[1].present is True
+
+
+def test_a_feed_regardless_of_the_flag_is_tracked_motion_not_motion_after_a_stop(rig):
+    """Hardware 2026-12-07 (OPENACE_UNIT_FEED, H0): the untracked feed was stopped as unexpected motion within
+    about a second, under the slot's previous op id, and moved 7-27 of 300 mm. It is now a tracked move."""
+    r = rig()
+    r.device.insert(0)
+    assert r.open().ok
+    assert r.driver.feed(0, 20, 10.0, "op-1").ok
+    assert r.run(lambda: r.kinds(EventKind.MOTION_DONE))
+    assert r.driver.stop(0, "op-1:stop").ok
+    assert r.run(lambda: r.kinds(EventKind.MOTION_STOPPED))
+    faults = len(r.kinds(EventKind.MOTION_FAULT))
+    done = len(r.kinds(EventKind.MOTION_DONE))
+    assert r.driver.feed_regardless(0, 40, 30.0, "ace-feed-1").ok
+    assert 0 in r.driver._moves and r.driver._moves[0].op_id == "ace-feed-1"
+    r.driver._apply_status({"status": "busy",
+                            "slots": [{"index": 0, "slot_status": "feeding", "status": "ready", "filament_state": 2,
+                                       "filament_word": "identified"}]}, poll_id=r.driver._poll + 1)
+    assert len(r.kinds(EventKind.MOTION_FAULT)) == faults
+    assert 0 not in r.driver._unexpected_motion
+    assert r.run(lambda: len(r.kinds(EventKind.MOTION_DONE)) > done)
+    assert r.kinds(EventKind.MOTION_DONE)[-1].op_id == "ace-feed-1"

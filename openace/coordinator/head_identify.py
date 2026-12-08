@@ -19,6 +19,7 @@ from ..model.topology import Destination
 from .operations import Abort, Commit
 from .reservations import unit_keys
 from .unit_caps import accepts_speed, measures_travel
+from .wording import job_retry_words, retry_words
 
 MOVED, STALLED, PARTIAL = "moved", "stalled", "partial"
 
@@ -219,5 +220,5 @@ class HeadIdentifyMixin:
                 parts.append("%s moved %s mm forward and %s mm back" % (label, r.get("forward_mm"),
                                                                        r.get("back_mm")))
         return ("head %s has filament openACE did not load and could not match to a spool: %s. Remove "
-                "the filament from head %s, or check those spools, then press Resume"
-                % (head, ", ".join(parts), head))
+                "the filament from head %s, or check those spools, then %s"
+                % (head, ", ".join(parts), head, job_retry_words(self)))

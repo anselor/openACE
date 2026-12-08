@@ -243,7 +243,7 @@ def test_unknown_preclear_source_that_does_not_move_pauses_naming_the_slot(rig):
     probes[:]=[short()]*6
     why = c._adaptive_arrive(b,None,recipe,[a,b],'swap')
     assert calls==[('back',0,50)]                 # nothing after it: not b's pre-clear, no probe
-    assert 'slot ace0:0 did not retract' in why and 'check the hub' in why
+    assert 'ace0:0 did not retract' in why and 'check the hub' in why
     assert OutcomeClass.INSPECT in why.classes and OutcomeClass.NO_PROGRESS in why.classes
     assert c.adaptive_status['state'] == 'preclear_stuck'
 

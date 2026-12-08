@@ -102,7 +102,7 @@ def test_a_preclear_source_that_does_not_move_pauses_and_nothing_else_moves(rig)
     out = c.select_tool(1)
     assert not out.ok
     assert c.paused and c.paused['stage'] == 'feed'
-    assert 'slot ace0:0 did not retract' in c.paused['reason'] and 'check the hub' in c.paused['reason']
+    assert 'ace0:0 did not retract' in c.paused['reason'] and 'check the hub' in c.paused['reason']
     first = next(i for i, m in enumerate(u.moves) if m[0] == 'retract' and m[1] == 0)
     after = u.moves[first:]
     assert after and all(m[1] == 0 and m[0] == 'retract' for m in after), after

@@ -25,7 +25,9 @@ import math
 from ..model.loaded import Evidence, HeadLoad
 from ..model.persistence import DISTANCE_MAX_MM, DISTANCE_MIN_MM
 from ..model.topology import Destination
+from .pair_bounds import REST_BOUND_STEP_SHARE, REVERSE_RESOLUTION_MM, is_pair_stop
 from .unit_caps import measures_travel
+from .wording import job_retry_words, retry_words
 
 REST = "rest"
 EXACT = "exact"
@@ -50,6 +52,12 @@ ARRIVAL_AGREEMENT_MM = 25
 STAGE_RECORD_SPAN_MM = 200
 # A bounded position is narrow enough to pull home only when its bounds are this close.
 BOUNDED_SPAN_MAX_MM = 250
+# RB-25C (docs/design/2026-12-07-rb25-unknown-routes-converge.md): the shipped margin added to the retract that
+# was proven to clear the hub (owner 2026-12-07: "measured retracts until the hub clears").
+CLEAR_MARGIN_MM = 25
+# Steps past a plan, on a bound measured from REST, stop at this share of it: only the feeder's grip lies
+# behind rest, so the worst measured reverse under-read (0.92) must not carry a slot past it (rev 6 delta).
+# (REST_BOUND_STEP_SHARE, 0.92, lives in pair_bounds: U is computed there, §3.4.4 rev 11b)
 
 
 def _distance(value):
@@ -150,6 +158,55 @@ class SlotDistanceMixin:
                         "head_mm": head, "note": note})
         del learned[:-20]
         return True
+
+    # ----- RB-25C: clear_mm and reach_mm (a cache, same fingerprint) ------------------------------------
+    def _routes(self, d):
+        """(clear_mm, reach_mm), each None when not learned (or the route's geometry changed)."""
+        reader = getattr(self.config, "read_slot_routes", None)
+        if reader is None or not self._rb25(d):
+            return None, None
+        try:
+            clear, reach = reader(d, self._slot_fingerprint(d))
+        except Exception:
+            logging.exception("openace: reading the learned routes of %s failed", d)
+            return None, None
+        return _distance(clear), _distance(reach)
+
+    def _write_routes(self, d, clear, reach, note) -> bool:
+        saver = getattr(self.config, "save_slot_routes", None)
+        if saver is None or not self._rb25(d):
+            return False
+        try:
+            saver(d, self._slot_fingerprint(d), _distance(clear), _distance(reach))
+        except Exception as exc:
+            logging.warning("openace: %s: %s not saved (%s); learning skipped", self._label(d), note, exc)
+            return False
+        logging.info("openace: %s: %s", self._label(d), note)
+        learned = self.__dict__.setdefault("distance_log", [])
+        learned.append({"source": "%s:%d" % (d.unit, d.slot), "head": d.head, "clear_mm": _distance(clear),
+                        "reach_mm": _distance(reach), "note": note})
+        del learned[:-20]
+        return True
+
+    def _retract_bound(self, a):
+        """RB-25C §3.4: how far back (ACE reverse count from the head's sensor) `a` may be retracted without
+        going behind where its current load started: (bound_mm, from_rest) or (None, False) when nothing
+        is known (then today's behaviour). `from_rest`: the bound is a run that started at rest, where only
+        the feeder's grip lies behind it (steps past the plan then stop at REST_BOUND_STEP_SHARE of it)."""
+        try:
+            load = self.loaded.get(a.head)
+        except KeyError:
+            load = None
+        run = sb = None
+        if load is not None and load.destination == a and load.state == "loaded":
+            run, sb = getattr(load, "run_mm", None), getattr(load, "start_back_mm", None)
+        reach = self._routes(a)[1]
+        values = [float(v) for v in (run, sb, reach) if v]
+        if not values:
+            return None, False
+        bound = max(values)
+        from_rest = run is not None and sb is None and bound <= float(run)
+        return bound, from_rest
 
     def _learn_hub(self, d, measured, correction=False) -> bool:
         """Keep the measurement furthest from the head (the smallest)."""
@@ -314,8 +371,13 @@ class SlotDistanceMixin:
         behind the hub when both distances are known; "rest": home to rest (explicit Unload). Never 0 mm: unknown distances fall back to the normal rollback."""
         hub, head = self._distances(a)
         margin = int(self.config.hub_margin_mm)
+        clear = self._routes(a)[0]
         if purpose == "swap" and hub is not None and head is not None:
             mm, plan = max(1, head - hub + margin), "hub"
+        elif clear is not None and (purpose == "swap" or head is None):
+            # RB-25C: retracted by the count that was proven to clear the hub (plus its margin); an Unload
+            # with no head distance parks it there too (owner decision 2026-12-07).
+            mm, plan = clear, "clear"
         elif head is not None:
             mm, plan = self._to_rest_mm(head), "rest"
         else:
@@ -339,7 +401,27 @@ class SlotDistanceMixin:
         recipe.update(path_clear_mm=int(mm), clearance_known=plan != "fallback", stepped=True,
                       to_rest=plan == "rest",
                       rb25={"plan": plan, "hub_mm": hub, "head_mm": head, "purpose": purpose})
+        # §3.4 / rev 11b: the departing slot's own load bound, frozen with the plan (the head record names the incoming
+        # slot once the load begins); U is computed from it and the rest-anchored sources (pair_bounds)
+        recipe["rb25c_own"] = self._retract_bound(a)
         return recipe
+
+    def _rb25c_cap(self, recipe):
+        """The occupant's bound U (§3.4.4 rev 11b), for the plan withdrawal and for the steps past it: one number,
+        a distance from the head's sensor (the inlet clear), which is where the withdrawal's count starts. (None,
+        None) with no U, or for a to-rest plan (bounded by rest)."""
+        if not recipe:
+            return None, None
+        cap = recipe.get("rb25c_cap")
+        if cap is not None:
+            return cap, recipe.get("rb25c_step_cap")
+        if (recipe.get("rb25") or {}).get("plan") == "rest" or recipe.get("source") is None:
+            return None, None
+        u, _source = self._occupant_bound(recipe["source"], recipe)
+        if u is None:
+            return None, None
+        recipe["rb25c_cap"] = recipe["rb25c_step_cap"] = max(1.0, float(u))
+        return recipe["rb25c_cap"], recipe["rb25c_step_cap"]
 
     def _route_hint_for(self, d):
         """This session's measured route of `d` (lo, hi), while the route's geometry is unchanged
@@ -363,11 +445,15 @@ class SlotDistanceMixin:
                 continue
             hub, head_mm = self._distances(other)
             if hub is not None and head_mm is not None:
-                shared.append(float(head_mm - hub))
+                shared.append(float(head_mm - hub) + float(self.config.hub_margin_mm))
+            else:
+                clear = self._routes(other)[0]
+                if clear is not None:
+                    shared.append(float(clear))          # RB-25C: already the retract that clears, with margin
         floor = int(self.config.retract_mm)
         if not shared:
             return floor
-        return max(floor, int(math.ceil(min(shared) + float(self.config.hub_margin_mm))))
+        return max(floor, int(math.ceil(min(shared))))
 
     def _longest_other_route(self, d):
         """The longest head distance among the other slots of `d`'s head (an arrival bound only)."""
@@ -401,6 +487,11 @@ class SlotDistanceMixin:
             upper = max(0.0, origin + error - withdrawn)
             lower = max(0.0, origin - withdrawn / self._fraction())
             self._set_parked(a, upper, exact=True, approx=True, low_mm=min(lower, upper))
+        elif rb["plan"] == "clear":
+            # RB-25C: behind the hub by the count proven to clear it; how far it came back is kept (it bounds
+            # the next load's start: `start_back_mm`).
+            self._set_parked(a, None, clear=True, back_mm=withdrawn if withdrawn > 0 else None,
+                             unproven=rb.get("purpose") != "swap")    # a swap's passage proves it at the commit
         elif rb["plan"] == "rest":
             # Near rest (approximate: never shrinks head_mm); what it took is kept to judge the next load.
             self._set_parked(a, 0.0, exact=True, back_mm=withdrawn, cmd_mm=recipe.get("path_clear_mm"),
@@ -816,7 +907,8 @@ class SlotDistanceMixin:
             if before is None:
                 self._clear_parked(d)
             else:
-                extra = {k: before[k] for k in ("low_mm", "approx", "back_mm", "from_mm", "from_hi_mm", "cmd_mm", "clear", "clean")
+                extra = {k: before[k] for k in ("low_mm", "approx", "back_mm", "from_mm", "from_hi_mm", "cmd_mm", "clear", "clean",
+                                                "unproven")
                          if k in before}
                 self._set_parked(d, before.get("out_mm"), before.get("exact", False), **extra)
 
@@ -838,6 +930,13 @@ class SlotDistanceMixin:
             if head_mm is not None:
                 self._set_parked(d, float(head_mm), exact=True)
                 return self._pull_home(d, op, EXACT, float(head_mm))
+            stranded = self._stranded_sibling(d)
+            if stranded is not None and not getattr(self, "_rb25_may_replan", False):
+                # RB-25C §3.0.2: `d` reached the sensor while the head's record names another slot in transit:
+                # `d` is the filament in the shared tube (two strands cannot share it past the hub). The
+                # stranded slot backs off first by what its load fed (hub-jam rule), then `d` is withdrawn
+                # from the sensor; it is never put back where it was.
+                return self._withdraw_found_in_tube(d, stranded, op, forward)
             if not getattr(self, "_rb25_may_replan", False):
                 # Nothing can re-plan here (an Unload, the strand probe): it goes back exactly what it was
                 # fed, into the range it came from, and that record stands. Where a re-plan is possible it
@@ -858,13 +957,29 @@ class SlotDistanceMixin:
             if self.loaded.mark_in_transit(d.head, d, ident, outgoing=True) is False:
                 return ("%s was found at head %s's sensor, but that could not be recorded on disk; fix "
                         "persistence (save_variables), then %s"
-                        % (self._label(d), d.head, "press Resume" if self._in_print() else "try again"))
+                        % (self._label(d), d.head, job_retry_words(self)))
             self._clear_parked(d)
             self._rb25_replan = True
             return ""
         if stalled:
             status["result"] = "contact"
-            back = self._stage_withdraw(d, op, "locate", margin + spring, frozen)
+            # RB-25C rev 10: backed off until it is `hub_margin_mm + hub_spring_mm` behind the contact by the
+            # smaller reverse count (the pair's clearance rule, §3.4.1)
+            counts = {"max": 0.0, "min": 0.0, "decoder": 0.0}
+
+            def account(decoder, motor, _commanded):
+                counts["max"] += max(decoder, motor)
+                counts["min"] += min(decoder, motor)
+                counts["decoder"] += decoder
+            # by the larger count never further back than it was fed, except that the hub-jam back-off of rev 7
+            # (`hub_margin_mm + hub_spring_mm`) is always made: a contact that came within 80 mm of the start still
+            # leaves the slot clear of the hub before anything else moves (code review N2, kept as rev 7 did)
+            limit = max(margin + spring, forward)
+            why = self._sized_reverse(d, op, "locate:backoff",
+                                      lambda: min(margin + spring - counts["min"] + REVERSE_RESOLUTION_MM,
+                                                  limit - counts["max"]),
+                                      account, require_clear=False, frozen=frozen)
+            back = None if why or counts["max"] <= 0 else counts["decoder"]
             if back is None:
                 record(forward)
                 return self._pull_back_failed(d, 0.0, "the back-off did not move", finding=True)
@@ -974,9 +1089,9 @@ class SlotDistanceMixin:
         if finding:
             cause = cause.replace("did not keep moving back", "did not move")
             return ("openACE could not find where %s is in its tube (%s); check it, then %s"
-                    % (self._label(d), cause, "press Resume" if self._in_print() else "try again"))
+                    % (self._label(d), cause, job_retry_words(self)))
         return ("%s could not be pulled back from the hub (it came back %.0f mm; %s); check it, then %s"
-                % (self._label(d), total, cause, "press Resume" if self._in_print() else "try again"))
+                % (self._label(d), total, cause, job_retry_words(self)))
 
     def _clear_path_for(self, head, op, home=False, requested=None) -> str:
         """Before anything moves at `head`: every parked slot that may reach the shared hub goes back
@@ -1001,8 +1116,307 @@ class SlotDistanceMixin:
                         "about %.0f mm on, with head %s empty); nothing else on head %s moves until it is clear. "
                         "Check %s's tube, then %s"
                         % (self._label(other), head, float(status.get("forward_mm") or 0.0), head, head,
-                           self._label(other), "press Resume" if self._in_print() else "try again"))
+                           self._label(other), job_retry_words(self)))
+        if self.stop_deferred() or getattr(self, "_rb25_replan", False):
+            return ""
+        # RB-25C §3.0.1: no slot of this head moves while a sibling is not proven clear of its hub.
+        for other, kind, mm in self._not_proven_clear(head, skip=requested):
+            why = self._guard_text(head, other, kind, mm)
+            self.__dict__["_guard_refusal"] = why
+            return why
         return ""
+
+    # ----- RB-25C Part 1: a slot found in the shared tube; siblings not proven clear (§3.0) ---------------
+    def _stranded_sibling(self, d):
+        """The slot the head's record names in transit, when it is not `d` (an interrupted change)."""
+        try:
+            load = self.loaded.get(d.head)
+        except KeyError:
+            return None
+        if load is None or not load.moving or load.destination is None or load.destination == d \
+                or load.destination.is_direct:
+            return None
+        return load.destination
+
+    def _withdraw_found_in_tube(self, d, stranded, op, forward) -> str:
+        """§3.0.2 steps 1-2. Returns '' or the reason to stop."""
+        load = self.loaded.get(d.head)
+        fed = getattr(load, "fed_mm", None)
+        back_off = min(float(fed or 0.0), float(self.config.hub_margin_mm) + float(self.config.hub_spring_mm)
+                       + HUB_BLOCK_SLACK_MM)
+        if fed is None:
+            # Rev 9/10 (B1, S-b): no count says where the stranded slot is (an interrupted unload, or a crash before
+            # its load counted anything). It is localized while `d` still fills the shared tube, so it can only meet
+            # `d` at or behind its own merge, and backed off from there before `d` moves.
+            why = self._localize_outgoing(stranded, d, op)
+            if why:
+                self.__dict__["_pair_refusal"] = why
+                return why
+            back_off = 0.0
+        if back_off >= 1:
+            # by the larger reverse count, so it never goes behind where its load started (rev 10, §3.4.1 sizing)
+            counts = {"max": 0.0, "decoder": 0.0}
+
+            def account(decoder, motor, _commanded):
+                counts["max"] += max(decoder, motor)
+                counts["decoder"] += decoder
+            why = self._sized_reverse(stranded, op, "stranded:backoff", lambda: back_off - counts["max"], account,
+                                      require_clear=False)
+            if why or counts["max"] <= 0:
+                return self._pull_back_failed(stranded, counts["decoder"], why or "the back-off did not move")
+            self.loaded.set_fed(d.head, stranded, max(0.0, float(fed) - counts["decoder"] / self._fraction()))
+        mm = self._found_withdrawal_mm(d)
+        total, why = self._pull_back(d, op, mm, "found", full=True)
+        self._set_parked(d, None, back_mm=total if total > 0 else None)
+        if why:
+            return self._pull_back_failed(d, total, why)
+        self.__dict__["_found_in_tube"] = (d.head, d, total, stranded)
+        logging.info("openace: %s was found at head %s's sensor while %s is stranded: pulled back %.0f mm from "
+                     "the sensor after %s backed off %.0f mm", self._label(d), d.head, self._label(stranded),
+                     total, self._label(stranded), back_off)
+        return ""
+
+    def _localize_outgoing(self, y, x, op) -> str:
+        """§3.0.2 (rev 9 B1, rev 10 S-b): `y`, on the head's record with no count of where it is, is fed toward
+        the head in bounded chunks while `x` is at the head's sensor; it can only meet `x` at or behind its own
+        merge. From that contact it backs off 150 mm by the larger reverse count where there is room (with its
+        `hub_mm` known the merge is a known point and the back-off stays ahead of rest; with it unknown, never
+        behind where the localization began), and must end at least `hub_margin_mm + hub_spring_mm` behind the
+        contact by the smaller count. Otherwise `x` is not withdrawn and this stops with the evidence."""
+        from .pair_bounds import OUT_BACKOFF_MM
+        frozen = self._adaptive_freeze(y)
+        hub, _head = self._distances(y)
+        margin, spring = float(self.config.hub_margin_mm), float(self.config.hub_spring_mm)
+        need = margin + spring
+        budget = self._localize_budget(y, 0.0, None)
+        status = {"state": "localizing", "source": str(y), "chunks": [], "result": None, "budget_mm": budget,
+                  "while_at_sensor": str(x)}
+        self.localize_status = status
+        empty = []
+
+        def before_chunk(_position):
+            if self._slot_reads_empty(y):
+                empty.append(y)
+                return False
+            return True
+        probe = self._probe_forward(y, op, budget, frozen, before_chunk=before_chunk, status=status, tag="outlocate")
+        forward = float(probe["forward"])
+        status["forward_mm"] = forward
+        counts = {"max": 0.0, "min": 0.0}
+
+        def account(decoder, motor, _commanded):
+            counts["max"] += max(decoder, motor)
+            counts["min"] += min(decoder, motor)
+        if empty or (probe["why"] and self._slot_reads_empty(y)):
+            status["result"] = "slot empty"
+            return self._outgoing_text(y, x, forward, "empty")
+        if probe["why"] or probe["held"] or not probe["stalled"]:
+            status["result"] = "failed" if probe["why"] else "held stop" if probe["held"] else "bound"
+            if forward >= REVERSE_RESOLUTION_MM:
+                # what it fed comes back (never further than that: its start is not known)
+                self._sized_reverse(y, op, "outlocate:return", lambda: forward - counts["max"], account,
+                                    require_clear=False, frozen=frozen)
+            if probe["held"]:
+                return ""
+            return self._outgoing_text(y, x, forward, "budget", str(probe["why"] or ""))
+        status["result"] = "contact"
+        room = min(OUT_BACKOFF_MM, float(hub) + margin) if hub is not None else min(OUT_BACKOFF_MM, forward)
+        why = self._sized_reverse(y, op, "outlocate:backoff", lambda: room - counts["max"], account,
+                                  require_clear=False, frozen=frozen)
+        status["backoff_max_mm"], status["backoff_min_mm"] = round(counts["max"], 1), round(counts["min"], 1)
+        logging.info("openace: %s met resistance %.0f mm toward head %s with %s at its sensor; backed off %.0f mm "
+                     "(%.0f by the smaller count)", self._label(y), forward, y.head, self._label(x), counts["max"],
+                     counts["min"])
+        if why:
+            return why if not self._slot_reads_empty(y) else self._outgoing_text(y, x, forward, "empty")
+        if counts["min"] < need - 1e-6:
+            return self._outgoing_text(y, x, forward, "at_merge")
+        return ""
+
+    def _outgoing_text(self, y, x, forward, kind, why=""):
+        from .pair_bounds import pair_stop
+        head = y.head
+        yl, xl = self._label(y), self._label(x)
+        if kind == "empty":
+            seen = "%s's slot in %s reads empty" % (yl, y.unit)
+            causes = "%s's filament has left its unit" % yl
+            check = "Check %s's spool" % yl
+        elif kind == "at_merge":
+            seen = ("%s met resistance about %d mm after it started moving toward head %s, while %s is at head %s's "
+                    "sensor, and could not be pulled back clear of that point" % (yl, round(forward), head, xl, head))
+            causes = "%s's tip already at the hub with %s's filament in the shared tube; something in %s's tube" % (
+                yl, xl, yl)
+            check = "Check where %s and %s join the hub" % (xl, yl)
+        else:
+            seen = ("%s was fed %d mm toward head %s while %s is at head %s's sensor and met nothing" %
+                    (yl, round(forward), head, xl, head))
+            causes = "%s's filament not in its tube; head %s's filament sensor not reading" % (yl, head)
+            check = "Check %s's tube" % yl
+            if why:
+                logging.info("openace: localizing %s stopped: %s", y, why)
+        text = ("head %s could not be unloaded: %s. %s was not moved. Possible causes: %s. %s, then %s"
+                % (head, seen, xl, causes, check, job_retry_words(self)))
+        return pair_stop("localize", text)
+
+    def _bound_reached_text(self, target, occupied, done) -> str:
+        """§3.4: the occupant is back as far as where its load started and the incoming slot still meets it."""
+        head = target.head
+        return ("%s could not get past %s at the shared hub: %s was pulled back %.0f mm from head %s's sensor "
+                "(as far as openACE pulls it back) and %s still met resistance. Possible causes: something in "
+                "%s's tube; %s's filament still in the shared tube. Check where %s and %s join the hub, then %s"
+                % (self._label(target), self._label(occupied), self._label(occupied), done, head,
+                   self._label(target), self._label(target), self._label(occupied), self._label(occupied),
+                   self._label(target), job_retry_words(self)))
+
+    def _rb25c_fed_now(self, d) -> None:
+        """§3.0.2 step 0: after each forward command of a load, how far it has fed is on the head's record
+        (a lower bound), so an interruption at any point leaves it."""
+        try:
+            load = self.loaded.get(d.head)
+        except (KeyError, AttributeError):
+            return
+        if load is not None and load.moving and load.destination == d and load.evidence == Evidence.IN_TRANSIT:
+            self._record_stranded_fed(d.head)
+
+    def _record_stranded_fed(self, head) -> None:
+        """An interrupted load of an in-transit slot: how far it moved its filament forward from where this
+        attempt started, as a lower bound (reverse readings at the most they can have been)."""
+        try:
+            load = self.loaded.get(head)
+            d = load.destination if load is not None and load.moving else None
+            if d is None or d.is_direct or not self._rb25(d) or load.evidence != Evidence.IN_TRANSIT:
+                return                            # an outgoing record keeps the count its load left
+            forward, back = 0.0, 0.0
+            for row in self._feed_rows(d):
+                for key in ("fast_leg", "probe", "nudge"):
+                    part = row.get(key)
+                    travel = part.get("travel_mm") if isinstance(part, dict) else None
+                    if isinstance(travel, (int, float)) and math.isfinite(travel):
+                        forward += max(0.0, float(travel))
+                for key in ("overfeed_retract", "backoff"):
+                    part = row.get(key)
+                    actual = part.get("actual_mm") if isinstance(part, dict) else None
+                    if isinstance(actual, (int, float)) and math.isfinite(actual):
+                        back += max(0.0, float(actual))
+            if forward > 0:                       # nothing fed: the record stands as it was
+                self.loaded.set_fed(head, d, max(0.0, forward - back / self._fraction()))
+        except Exception:
+            logging.exception("openace: how far the interrupted load fed could not be recorded")
+
+    def _reseat_through_pair(self, head, stranded, found, op) -> str:
+        """§3.0.2 step 3: `stranded` is brought to the head's sensor as the incoming slot of a swap pair whose
+        occupant is the slot found in the shared tube. Its arrival is passage evidence: the occupant is
+        behind the merge (CLEAR, with how far it came back from the sensor)."""
+        x, total = found[1], float(found[2])
+        recipe = {"source": x, "clearance_observed_mm": total, "clearance_known": False, "path_clear_mm": int(total),
+                  "stepped": True, "rb25": {"plan": "fallback", "hub_mm": None, "head_mm": None, "purpose": "swap"}}
+        reach = self._routes(x)[1]
+        if reach is not None:
+            # its own run started inside the tube: only the route's reach bounds it (rev 6 delta 2)
+            recipe["rb25c_cap"] = recipe["rb25c_step_cap"] = float(reach)
+        recipe["rb25c_w_max"] = total * (self._r_max(x) or 1.0)        # rev 10: by the larger count, at most
+        self.__dict__["_pair_recipe"] = recipe
+        self._rb25c_start = self._rb25c_forward = None
+        self._pair_context = "unload"
+        try:
+            why = self._adaptive_arrive(stranded, x, recipe, [stranded, x], op)
+        finally:
+            self._pair_context = None
+        if why:
+            return why if is_pair_stop(why) else str(why)
+        self._rb25c_start = self._rb25c_forward = None
+        self._rb25c_after_commit(stranded)               # x's clear_mm from this passage; x CLEAR
+        self.__dict__["_found_in_tube"] = None
+        return ""
+
+    def _found_withdrawal_mm(self, d) -> float:
+        """How far a slot found at the head's sensor is withdrawn (the swap's plan for it): its `clear_mm`, else
+        the fallback floor; never past its route's reach (its own run here started inside the tube)."""
+        clear, reach = self._routes(d)
+        mm = float(clear) if clear is not None else float(self._fallback_floor(d))
+        return min(mm, float(reach)) if reach is not None else mm
+
+    def _found_in_tube_for(self, head):
+        found = self.__dict__.get("_found_in_tube")
+        return found if found is not None and found[0] == head else None
+
+    def _unproven(self, d) -> bool:
+        record = self.loaded.parked(d) or {}
+        return bool(record.get("clear") and record.get("unproven"))
+
+    def _not_proven_clear(self, head, skip=None, unproven=False):
+        """Siblings on `head` whose record does not show them clear of the shared hub (§3.0.1): UNKNOWN; with
+        `unproven`, also a parking by its learned clearance that nothing has passed since (evidence only)."""
+        out = []
+        found = self._found_in_tube_for(head)
+        for (unit, slot), fed in sorted(self.topology.wiring.items()):
+            other = Destination(fed, unit, slot)
+            if fed != head or other == skip or not self._rb25(other):
+                continue
+            if found is not None and found[1] == other:
+                continue                          # §3.0.2: the pairing that follows proves it (or reports it)
+            kind, mm = self._position(other)
+            if kind == UNKNOWN or (unproven and kind == CLEAR and self._unproven(other)):
+                # (a measured position past the hub is taken back by `_pull_home` before this runs; only a
+                # position nobody knows stops the head)
+                out.append((other, kind, mm))
+        return out
+
+    def _sibling_evidence(self, head, moving=None):
+        """[(slot, plain words)] for every sibling of `head` that is not proven clear of the hub (§3.0.3)."""
+        parts = []
+        found = self._found_in_tube_for(head)
+        if found is not None and found[1] != moving:
+            parts.append((found[1], "%s was found in the shared tube and pulled back %.0f mm from head %s's sensor, "
+                                    "which does not show it is clear of the hub"
+                          % (self._label(found[1]), found[2], head)))
+        for other, kind, mm in self._not_proven_clear(head, skip=moving, unproven=True):
+            record = self.loaded.parked(other) or {}
+            back = record.get("back_mm")
+            if kind == CLEAR:
+                words = ("%s was parked %.0f mm back from head %s's sensor by its learned hub clearance, and "
+                         "nothing has passed the hub since to show it clear" % (self._label(other), float(back or 0.0),
+                                                                                 head))
+            elif kind == UNKNOWN and back:
+                words = ("%s was last pulled back %.0f mm from head %s's sensor, which does not show it is clear "
+                         "of the shared hub" % (self._label(other), float(back), head))
+            elif kind == UNKNOWN:
+                words = "where %s's filament is in head %s's tube is not known" % (self._label(other), head)
+            else:
+                words = "%s's filament may still reach the shared hub (%.0f mm out)" % (self._label(other), float(mm or 0.0))
+            parts.append((other, words))
+        return parts
+
+    def _resistance_text(self, head, moving, measured):
+        """§3.0.3: `moving` met resistance (`measured`: what it did, in plain words); every sibling that may
+        be the cause is named with what its record says, and the causes are listed without choosing one.
+        None when no sibling is in doubt (the caller's own text stands)."""
+        others = self._sibling_evidence(head, moving)
+        if not others:
+            return None
+        names = [self._label(o) for o, _w in others]
+        causes = ["%s's filament still in the shared tube" % n for n in names]
+        causes.append("something in %s's tube" % self._label(moving))
+        return ("%s %s. %s. Possible causes: %s. Check where %s join the hub, then %s"
+                % (self._label(moving), measured, "; ".join(w for _o, w in others), "; ".join(causes),
+                   " and ".join(names + [self._label(moving)]), job_retry_words(self)))
+
+    def _guard_text(self, head, other, kind, mm):
+        status = getattr(self, "localize_status", None) or {}
+        fed = float(status.get("forward_mm") or 0.0) if status.get("source") == str(other) else 0.0
+        record = self.loaded.parked(other) or {}
+        back = record.get("back_mm")
+        last = (" (it was last pulled back %.0f mm from head %s's sensor)" % (float(back), head)) if back else ""
+        if kind == UNKNOWN:
+            seen = ("openACE fed it %.0f mm toward head %s and it neither met anything nor reached the sensor%s"
+                    % (fed, head, last)) if fed else "its position is not known%s" % last
+        else:
+            seen = "it is %.0f mm out, past where the hub may be" % float(mm or 0.0)
+        return ("%s may still be in head %s's shared tube: %s. Nothing else on head %s moves until it is found. "
+                "Possible causes: %s's filament in the shared tube; head %s's filament sensor not reading. Check "
+                "%s's tube and head %s's sensor, then %s"
+                % (self._label(other), head, seen, head, self._label(other), head, self._label(other), head,
+                   job_retry_words(self)))
 
     def _pull_home_head(self, head, op, skip=None) -> str:
         """Explicit Unload: every slot of the head waiting at the hub goes home too (owner decision
@@ -1062,6 +1476,7 @@ class SlotDistanceMixin:
         attempt of the same load is kept (`_rb25_pending_head`): the hardware case of 2026-11-30 (B1
         reached the sensor on attempt 1, the capture missed, attempt 2 loaded) learns from attempt 1."""
         start = getattr(self, "_rb25_start", None)
+        self._rb25c_note_start(d, attempt)
         self._hub_track_attempt(d, attempt)          # RB-26: where it starts, for the hub check only
         self._rb25_attempt = None
         self._rb25_retreat = 0.0
@@ -1098,6 +1513,8 @@ class SlotDistanceMixin:
         """The feed of this attempt reached the head's sensor `forward` mm (net, from where it started)
         beyond its start. A feed that retreated more than a hub back-off on the way learns nothing: its
         net travel rests on reverse readings."""
+        if isinstance(forward, (int, float)) and math.isfinite(forward) and forward > 0:
+            self._rb25c_forward = (d, float(forward))     # RB-25C: this attempt's run to the sensor
         attempt = getattr(self, "_rb25_attempt", None)
         if attempt is None or attempt[0] != d:
             return
@@ -1226,6 +1643,125 @@ class SlotDistanceMixin:
             lo = hi = float(anchor) - float(forward)
         self._rb27_next_start = (d, lo + forward - reverse / f, hi + forward - reverse * f)
 
+    # ----- RB-25C: run, reach and clear_mm learned at the commit ----------------------------------------------
+    def _rb25c_note_start(self, d, attempt) -> None:
+        """Where attempt 1 starts, when that is known to be behind its merge or at rest: the start a run may
+        bound (never a start inside the shared tube: an UNKNOWN or a slot found there, rev 6 delta 2)."""
+        self._rb25c_forward = None
+        if attempt != 1:
+            self._rb25c_start = None
+            return
+        start = getattr(self, "_rb25_start", None)       # where the selection found it (the head record now
+        if start is None or start[0] != d:               # names it in transit)
+            self._rb25c_start = None
+            return
+        kind, out = start[1], start[2]
+        record = self.loaded.parked(d) or {}
+        if kind == REST:
+            self._rb25c_start = (d, REST, None)
+        elif kind == CLEAR:
+            back = (self.__dict__.get("_rb25c_sel_back") or {}).get(d)
+            if back is None:
+                back = record.get("back_mm")
+            self._rb25c_start = (d, CLEAR, float(back) if back else None)
+        elif kind in (EXACT, BOUNDED) and self._behind_hub(d, kind, out):
+            self._rb25c_start = (d, kind, None)
+        else:
+            self._rb25c_start = None
+
+    def _rb25c_run(self, d):
+        """(run_mm, start_back_mm) of the load being committed, for its head record (§3.4)."""
+        start = getattr(self, "_rb25c_start", None)
+        forward = getattr(self, "_rb25c_forward", None)
+        if start is None or start[0] != d or forward is None or forward[0] != d or not self._rb25(d):
+            return None, None
+        if start[1] == REST:
+            return forward[1], None
+        # behind a merge: `start_back_mm` 0 when the count that put it there is not known (still "behind a
+        # merge", which is what the bound needs to know)
+        return forward[1], float(start[2]) if start[2] is not None else 0.0
+
+    def _rb25c_after_commit(self, d) -> None:
+        """After the committed load of `d`: its route's reach, and the occupant's `clear_mm` (passage proof)."""
+        start = getattr(self, "_rb25c_start", None)
+        forward = getattr(self, "_rb25c_forward", None)
+        self._rb25c_start = self._rb25c_forward = None
+        if start is not None and start[0] == d and start[1] != REST and forward is not None and forward[0] == d:
+            clear, reach = self._routes(d)
+            if reach is None or forward[1] > reach + 0.5:
+                self._write_routes(d, clear, forward[1], "longest run to head %s %d mm" % (d.head, round(forward[1])))
+        self._rb25c_prove_siblings(d)
+        pending, self._rb25c_pending_clear = getattr(self, "_rb25c_pending_clear", None), None
+        if pending is None:
+            return
+        occupant, withdrawn, known, raise_it = pending
+        clear, reach = self._routes(occupant)
+        value = int(math.ceil(withdrawn)) + (0 if known else CLEAR_MARGIN_MM)
+        if raise_it and (clear is None or value > clear):
+            note = ("clears the hub after %d mm from head %s (saved %d mm)" % (round(withdrawn), occupant.head, value)
+                    if clear is None else "hub clearance raised %d -> %d mm" % (clear, value))
+            self._write_routes(occupant, value, reach, note)
+        # passage: the occupant is behind the merge
+        if self._position(occupant)[0] in (UNKNOWN, CLEAR):
+            self._set_parked(occupant, None, clear=True, back_mm=withdrawn if withdrawn > 0 else None)
+
+    def _rb25c_prove_siblings(self, d) -> None:
+        """`d` reached the head's sensor through the shared tube: every sibling parked unproven is behind the
+        merge. One stepped back to let `d` through has its clearance raised to where it is now."""
+        stepped = self.__dict__.pop("_rb25c_stepped", {}) or {}
+        for (unit, slot), fed in sorted(self.topology.wiring.items()):
+            other = Destination(fed, unit, slot)
+            if fed != d.head or other == d or not self._rb25(other) or not self._unproven(other):
+                continue
+            back = (self.loaded.parked(other) or {}).get("back_mm")
+            self._set_parked(other, None, clear=True, back_mm=back)
+            if other in stepped and back:
+                clear, reach = self._routes(other)
+                if clear is None or back > clear:
+                    self._write_routes(other, int(math.ceil(back)), reach, "hub clearance raised %s -> %d mm (%s passed "
+                                       "after it was stepped back)" % (clear, math.ceil(back), self._label(d)))
+
+    def _rb25c_step_unproven(self, d, op) -> bool:
+        """A load of `d` met resistance: each sibling parked unproven is stepped back one
+        `hub_backoff_step_mm`, never past its bound U (§3.4.4 rev 11b: rest-anchored first, its route's reach only
+        without one; with no U it is only named). True when one moved (the retry then tries again past it)."""
+        moved = False
+        step = float(self.config.hub_backoff_step_mm)
+        for (unit, slot), fed in sorted(self.topology.wiring.items()):
+            other = Destination(fed, unit, slot)
+            if fed != d.head or other == d or not self._rb25(other) or not self._unproven(other):
+                continue
+            back = float((self.loaded.parked(other) or {}).get("back_mm") or 0.0)
+            bound, _source = self._slot_bound(other)
+            if bound is None or back + step > float(bound):
+                continue
+            total, why = self._pull_back(other, op, step, "unproven", full=True)
+            self._set_parked(other, None, clear=True, back_mm=back + total, unproven=True)
+            if total > 0:
+                self.__dict__.setdefault("_rb25c_stepped", {})[other] = back + total
+                moved = True
+            if why:
+                break
+        return moved
+
+    def _rb25c_note_passage(self, occupant, recipe, extended=True) -> None:
+        """The incoming slot reached the head's sensor through the shared tube after `occupant` was retracted
+        `clearance_observed_mm` from the sensor: that retract cleared the hub (§3.1). A known clearance is
+        raised only when steps past it ran (`extended`; review 2026-12-07: it crept up on every swap)."""
+        if occupant is None or recipe is None or not self._rb25(occupant):
+            return
+        withdrawn = float(recipe.get("clearance_observed_mm", 0.0) or 0.0)
+        if withdrawn <= 0:
+            return
+        rb = recipe.get("rb25") or {}
+        if rb.get("plan") == "hub":
+            return                                        # the rest-anchored pair learns its own way
+        known = rb.get("plan") == "clear"
+        if known and not extended:
+            self._rb25c_pending_clear = (occupant, withdrawn, True, False)
+            return
+        self._rb25c_pending_clear = (occupant, withdrawn, known, True)
+
     def _distances_save_success(self, d) -> None:
         """After a committed load of `d`. What is learned:
 
@@ -1271,6 +1807,7 @@ class SlotDistanceMixin:
             source, measured, head, withdrawn = correction
             self._learn_hub(source, measured, correction=True)
             self._set_parked_from_reverse(source, head, withdrawn)
+        self._rb25c_after_commit(d)
         self._clear_parked(d)
 
     # ----- the departing slot's unload, staging and withdrawal (spec S1-S3) -----------------------------

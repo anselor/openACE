@@ -39,7 +39,10 @@ SCHEMA_VERSION = 1
 # withdrawal home). Optional and additive: an older build drops them (its warning names them).
 # 11 (2026-12-05): PURGE-02 `last_through` (per head, the filament last through its nozzle: material,
 # colour, nozzle temperature). Optional and additive.
-FEATURE_LEVEL = 11
+# 12 (2026-12-07): RB-25C: a load record's optional `fed_mm` (in transit), `run_mm` and `start_back_mm`
+# (loaded); a slot distance entry's optional `clear_mm` and `reach_mm`; `back_mm` also on a `clear` parked
+# record. Optional and additive.
+FEATURE_LEVEL = 12
 
 _ROOT_KEYS = {"schema", "features", "layout", "wiring", "default_map", "identities", "loads",
               "units", "unit_identities", "registrations", "source_settings",
@@ -51,12 +54,12 @@ _DRYER_DERATED_KEYS = {"nominal", "cap"}
 _DEST_KEYS = {"head", "unit", "slot"}
 _IDENTITY_KEYS = {"material", "color", "nozzle_temp", "bed_temp", "name", "spool_id", "weight", "source",
                   "vendor", "line", "color_name"}
-_LOAD_KEYS = {"state", "destination", "identity", "evidence", "cause"}
+_LOAD_KEYS = {"state", "destination", "identity", "evidence", "cause", "fed_mm", "run_mm", "start_back_mm"}
 _UNIT_KEYS = {"id", "name"}
 _UNIT_IDENTITY_KEYS = {"location", "adapter", "device", "awaiting_uid"}
-_SLOT_DISTANCE_KEYS = {"head", "unit", "slot", "hub_mm", "head_mm", "fingerprint"}
+_SLOT_DISTANCE_KEYS = {"head", "unit", "slot", "hub_mm", "head_mm", "fingerprint", "clear_mm", "reach_mm"}
 _PARKED_KEYS = {"head", "unit", "slot", "out_mm", "exact", "low_mm", "approx", "clean", "back_mm", "from_mm", "from_hi_mm", "cmd_mm",
-                "clear"}
+                "clear", "unproven"}
 # Learned distances are whole millimetres within these bounds (RB-25).
 DISTANCE_MIN_MM = 20
 DISTANCE_MAX_MM = 5000
@@ -151,8 +154,16 @@ def validated_slot_distance(key, entry):
     fingerprint = entry.get("fingerprint")
     if not isinstance(fingerprint, str):
         raise PersistenceError("slot distance fingerprint must be a string")
-    return {"head": head, "unit": unit, "slot": slot, "hub_mm": hub, "head_mm": to_head,
-            "fingerprint": fingerprint}
+    out = {"head": head, "unit": unit, "slot": slot, "hub_mm": hub, "head_mm": to_head,
+           "fingerprint": fingerprint}
+    # RB-25C: how far a retract from the head's sensor clears the hub (`clear_mm`, ACE reverse count, with
+    # its margin) and the route's longest measured forward run to the sensor from behind a merge
+    # (`reach_mm`). Written only when set, so an entry without them reads the same to an older build.
+    for name in ("clear_mm", "reach_mm"):
+        value = _whole_distance(entry.get(name), name)
+        if value is not None:
+            out[name] = value
+    return out
 
 
 def exact_at_rest(entry, out):
@@ -196,7 +207,7 @@ def validated_parked(key, entry):
     if command is not None and not (exact_at_rest(entry, out) and back is not None):
         raise PersistenceError("cmd_mm belongs with back_mm on an at-rest record")
     flags = {}
-    for name in ("exact", "approx", "clean", "clear"):
+    for name in ("exact", "approx", "clean", "clear", "unproven"):
         value = entry.get(name, False)
         if not isinstance(value, bool):
             raise PersistenceError("parked %s must be a boolean" % name)
@@ -207,7 +218,7 @@ def validated_parked(key, entry):
     at_rest = exact and out == 0.0
     if flags["clean"] and not at_rest:
         raise PersistenceError("a clean-rest record must be exact at 0 mm")
-    unknown_back = out is None and not flags["clear"] and back is not None and start is None
+    unknown_back = out is None and back is not None and start is None
     if (back is not None or start is not None) and not unknown_back and \
             not (at_rest and back is not None and start is not None):
         raise PersistenceError("back_mm/from_mm belong together on an at-rest record (or back_mm alone "
@@ -216,6 +227,8 @@ def validated_parked(key, entry):
         raise PersistenceError("approx belongs on a measured position")
     if flags["clear"] and out is not None:
         raise PersistenceError("clear belongs on a record with no distance")
+    if flags["unproven"] and not flags["clear"]:
+        raise PersistenceError("unproven belongs on a clear record")
     if low is not None:
         if out is None or low > out or (exact and not flags["approx"]):
             raise PersistenceError("low_mm needs an upper bound or an approximate position above it")
@@ -225,7 +238,7 @@ def validated_parked(key, entry):
                         ("p1_net_back", net_back)):
         if value is not None:
             record[name] = value
-    for name in ("approx", "clean", "clear"):
+    for name in ("approx", "clean", "clear", "unproven"):
         if flags[name]:
             record[name] = True
     return record
@@ -370,6 +383,10 @@ def _load_to(l):
              "evidence": l.evidence.value}
     if getattr(l, "cause", None):
         entry["cause"] = l.cause
+    # RB-25C: written only when set, so a record without them reads the same to an older build.
+    for key in ("fed_mm", "run_mm", "start_back_mm"):
+        if getattr(l, key, None) is not None:
+            entry[key] = getattr(l, key)
     return entry
 
 
@@ -528,10 +545,23 @@ def from_document(doc: Dict[str, Any]) -> RuntimeState:
             # rb26-review: a cause only on an in-transit record, and only one this build writes.
             cause = cause if cause in LOAD_CAUSES and evidence in (Evidence.IN_TRANSIT, Evidence.IN_TRANSIT_OUT) \
                 else None
+            moving = evidence in (Evidence.IN_TRANSIT, Evidence.IN_TRANSIT_OUT)
+
+            def mm(key, allowed):
+                # RB-25C: a malformed distance, or one on a record kind this build never writes it on, is
+                # dropped (the record stands; a bound it would have given is simply not known).
+                value = l.get(key)
+                if not allowed or isinstance(value, bool) or not isinstance(value, (int, float)) \
+                        or not math.isfinite(value) or not 0 <= value <= PARKED_MAX_MM:
+                    return None
+                return float(value)
             loads[h] = HeadLoad(l["state"],
                                 _dest_from(l["destination"]) if l.get("destination") else None,
                                 _ident_from(l["identity"]) if l.get("identity") else None,
-                                evidence, cause)
+                                evidence, cause,
+                                mm("fed_mm", moving),
+                                mm("run_mm", l["state"] == "loaded" and not moving),
+                                mm("start_back_mm", l["state"] == "loaded" and not moving))
         unit_names = {}
         for entry in doc.get("units", []):
             unit_names[entry["id"]] = str(entry.get("name", ""))

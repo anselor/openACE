@@ -9,7 +9,7 @@ from functools import wraps
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
-from .wording import retry_words
+from .wording import job_retry_words, retry_words
 from ..interfaces import defaults as D
 from ..interfaces.filament_unit import FilamentUnit
 from ..interfaces.printer import Printer
@@ -31,6 +31,7 @@ from .adaptive import AdaptiveSwapMixin
 from .adaptive_flow import AdaptiveFlowMixin
 from .purge import PurgeMixin
 from .slot_distances import SlotDistanceMixin
+from .pair_bounds import PairBoundsMixin, is_pair_stop
 from .hub_check import HubCheckMixin, tip_walk
 from .assist import BufferAssistMixin
 from .assist_state import ASSIST_ENABLED
@@ -90,6 +91,9 @@ class CoordinatorConfig:
     # learned; save(destination, fingerprint, hub_mm, head_mm) persists both (the binding's store).
     read_slot_distances: Optional[Callable] = None
     save_slot_distances: Optional[Callable] = None
+    # RB-25C: (destination, fingerprint) -> (clear_mm, reach_mm); (destination, fingerprint, clear_mm, reach_mm)
+    read_slot_routes: Optional[Callable] = None
+    save_slot_routes: Optional[Callable] = None
     hub_margin_mm: int = D.HUB_MARGIN_MM
     shared_stall_band_mm: int = D.SHARED_STALL_BAND_MM   # RB-26: two slots' stalls this close: the shared tube
     source_label: Optional[Callable] = None     # destination -> "A2", for the learned-distance log lines
@@ -204,7 +208,7 @@ FAST_LEG_MARGIN_MM = 150
 FAST_LEG_MIN_REMAINING_MM = 300
 
 
-class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, TipShapingMixin, HeadIdentifyMixin, AutoUnloadMixin, UnloadOnlyMixin, BufferAssistMixin, RecoveryMixin):
+class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMixin, HubCheckMixin, AdaptiveFlowMixin, AdaptiveSwapMixin, TipShapingMixin, HeadIdentifyMixin, AutoUnloadMixin, UnloadOnlyMixin, BufferAssistMixin, RecoveryMixin):
     @property
     def paused(self):
         return self._pause_port.get_pause() if self._pause_port is not None else self._local_pause
@@ -727,8 +731,8 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         """RB-28 P2's alert: a physical problem and what to check; never a question."""
         return ("head %s still reads filament after pulling %s back and purging %d mm. There may be "
                 "broken filament in head %s's tube, or head %s's filament sensor may be faulty. Check "
-                "them, then press Resume" % (head, self._label(source) if source is not None and
-                                              not source.is_direct else "its filament", purged, head, head))
+                "them, then %s" % (head, self._label(source) if source is not None and
+                                    not source.is_direct else "its filament", purged, head, head, job_retry_words(self)))
 
     def _purge_spot_problem(self, head):
         """'' when the head is at the target's purge position, else why not."""
@@ -938,8 +942,8 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
             what = ("%s's filament may still be in it" % self._label(lost) if lost.unit
                     else "a loose strand may still be in it")
             return ("something blocks head %s's tube about %.0f mm from %s's spool (%s). Check head %s's feed "
-                    "tube, then press Resume"
-                    % (d.head, float(status.get("forward_mm") or 0.0), self._label(d), what, d.head))
+                    "tube, then %s"
+                    % (d.head, float(status.get("forward_mm") or 0.0), self._label(d), what, d.head, job_retry_words(self)))
         if self._position(d)[0] != "rest" and status.get("result") != "head":
             self.loaded.clear_parked(d)
         return ""
@@ -955,8 +959,8 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
 
     def _broken_strand_text(self, head, source):
         return ("head %s is clear, but %s's filament broke and the piece it still holds could not be found "
-                "safely. There may be broken filament in head %s's tube; check it, then press Resume"
-                % (head, self._label(source), head))
+                "safely. There may be broken filament in head %s's tube; check it, then %s"
+                % (head, self._label(source), head, job_retry_words(self)))
 
     def purge_runout_tail(self, head: str, step_mm: int = 10) -> Outcome:
         """The spool feeding `head` ran out and its tail has passed the head sensor (operator,
@@ -1106,9 +1110,12 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         # (only a first attempt from rest may set it) and for the arrival bound of a hub-parked slot.
         self._rb25_start = None
         self._rb25_attempt = self._rb25_pending_head = self._rb25_pending_hub = None
+        self._found_in_tube = self._guard_refusal = self._rb25c_last_stall = self._pair_refusal = None
         if self._rb25(d):
             kind, out = self._position(d)
             self._rb25_start = (d, kind, out, self._rest_kind(d), self._rest_info(d))
+            # RB-25C: the count that put it where it starts (a parked record is cleared once it loads)
+            self._rb25c_sel_back = {d: (self.loaded.parked(d) or {}).get("back_mm")}
         load = self._corroborate_persisted(d.head, caps, requested=d)
         blocked = self._in_transit_blocked
         self._in_transit_blocked = None
@@ -1452,7 +1459,8 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
                    and not slot_presence_refusal(load.destination.unit, load.destination.slot,
                                                  self.units[load.destination.unit].snapshot().slots))
         if load.state == "loaded" and present is True and slot_ok:
-            load = HeadLoad.loaded(load.destination, load.identity, Evidence.TOOLHEAD_SENSOR)
+            load = HeadLoad.loaded(load.destination, load.identity, Evidence.TOOLHEAD_SENSOR,
+                                   load.run_mm, load.start_back_mm)      # RB-25C: where its load started
             self.loaded.set(head, load)
         elif load.state == "empty" and present is False:
             load = HeadLoad.empty(Evidence.TOOLHEAD_SENSOR)
@@ -1483,7 +1491,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         where = "%s:%d's filament may still be in head %s's path from an interrupted change" % (
             held.unit, held.slot, head)
         return "%s, and %s is disconnected; reconnect it, then %s" % (
-            where, held.unit, "press Resume" if self._in_print() else "try again")
+            where, held.unit, job_retry_words(self))
 
     def _preflight(self, d: Destination, caps, needs_change, unloading, load_temp, purge_mm3):
         """Ask the printer adapter for everything this change will need, before it starts (R34), and
@@ -1550,7 +1558,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         if not d.is_direct:
             if self._unit_stop_refusal(d.unit):
                 # Resume's own recovery confirms the stop; the person only has to press it again.
-                problems.append("unit %s has a stop that is not confirmed yet; press Resume to try again" % d.unit)
+                problems.append("unit %s has a stop that is not confirmed yet; %s" % (d.unit, retry_words(self)))
             presence = "" if self._on_tail(d) else self._load_presence_refusal(d)
             if presence:
                 problems.append(presence)
@@ -1559,7 +1567,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
                 if (owner is None or owner.state != ASSIST_ENABLED or owner.destination != d
                         or owner.direction != "feed"
                         or owner.session != self.units[d.unit].snapshot().session):
-                    problems.append("the feed assist for %s did not start; press Resume to try again" % d)
+                    problems.append("the feed assist for %s did not start; %s" % (d, retry_words(self)))
         return problems
 
     def _manual_identity_problems(self, head: str) -> List[str]:
@@ -1887,6 +1895,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
                 # learned as 1430 from that stale rest).
                 kind, out = self._position(d)
                 self._rb25_start = (d, kind, out, None, None)
+                self._rb25c_sel_back = {d: (self.loaded.parked(d) or {}).get("back_mm")}
         if adaptive_sources:
             self._selection_adaptive_deadline = self.clock.now() + self.config.adaptive_timeout_s
         if self._rb25(d):
@@ -1902,7 +1911,8 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
             held = self._take_deferred_stop(op)
             if why:
                 self._rb25_replan = False
-                self._pause(tool, d, "unload", why)
+                if not self._is_idle_refusal(why):
+                    self._pause(tool, d, "unload", why)     # §3.0.1: an idle refusal leaves no pause behind
                 return self._fail("unload", why, op, d.head)
             if held is not None:
                 # A held stop is obeyed first (rule 4): never a re-plan over it. A slot found at the head
@@ -1917,6 +1927,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
                 # The requested slot may have been taken back: it starts from wherever it is now.
                 kind, out = self._position(d)
                 self._rb25_start = (d, kind, out, None, None)
+                self._rb25c_sel_back = {d: (self.loaded.parked(d) or {}).get("back_mm")}
         if old is not None:
             unload_temp = float(load.identity.nozzle_temp) if load.identity and load.identity.nozzle_temp else load_temp
             self._progress("phase", "heat")
@@ -2067,6 +2078,10 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
                 # attempt is still made, because a later try can succeed (owner, 2026-11-27).
                 stalled = self._feed_stall_mm()
                 if stalled is not None:
+                    self._rb25c_last_stall = stalled
+                if stalled is not None and "Possible causes:" not in reason:
+                    # (a reason that already names every possible cause, with what each record says, stands
+                    # alone: never behind the generic text)
                     reason = ("the filament stopped about %d mm from the unit; check that part of the "
                               "path for a broken piece, a kink or a blocked hub. %s" % (round(stalled), reason))
             # Every feeding error (operator, 2026-09-28): pull the filament back and try again, up to
@@ -2080,7 +2095,12 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
                 self.load_retry_status = {"source": str(d), "attempt": attempt + 1,
                                           "of": int(self.config.load_attempts), "retries": list(retries)}
                 self._progress("detail", "pull_back")
+                met = result.stage == "feed" and self._rb25(d) and self._feed_met_resistance(d)
                 why = self._pull_back_for_retry(d, ident, load_temp, op, adaptive_sources, result.stage)
+                if not why and met and not self._closed(op) and not self._aborting(op):
+                    # RB-25C: a sibling parked by its learned clearance that nothing has passed since may be what
+                    # this feed met: stepped back once (within its bound) before the retry.
+                    self._rb25c_step_unproven(d, op)
                 incoming = (self._incoming_behind_hub(d, hub_stall)
                             if hub_stall is not None and not why and not self._closed(op)
                             and not self._aborting(op) else None)
@@ -2153,6 +2173,13 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
                 # rb26-review: this record now stands for a load that used its attempts, not an interrupted
                 # change, so the next press words it as that.
                 self.loaded.mark_in_transit(d.head, d, ident, cause="failed_load")
+            stall = getattr(self, "_rb25c_last_stall", None)
+            evidence = (self._resistance_text(d.head, d, "fed about %d mm from its unit toward head %s and met resistance"
+                                              % (round(stall), d.head))
+                        if result.stage == "feed" and stall is not None and self._rb25(d) else None)
+            if evidence:
+                # RB-25C §3.0.3: a sibling may be what it met; every candidate named, with what its record says.
+                reason = evidence
             seen = self._hub_failure_text(d)
             if seen:
                 reason = "%s; %s" % (seen, reason)
@@ -2460,9 +2487,14 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
                 why = self._adaptive_arrive(d, old, self._selection_unload_recipe, adaptive_sources, op)
                 if why:
                     self.adaptive_status["failure_classes"] = sorted(classes_of(why))
+                    stop = is_pair_stop(why)
                     why = str(why)                 # status and pause carry plain JSON text
                     self.adaptive_status["state"] = "failed"
                     self.adaptive_status["reason"] = why
+                    if stop:
+                        # RB-25C rev 10: a stop of the swap pair is not retried (another try would step the
+                        # occupant again on the same evidence); idle it is a refusal, in a print a pause.
+                        return _LoadFailure("pair", why, pause="feed" if self._in_print() else None)
                     return _LoadFailure("feed", why, pause="feed")
             elif self._buffer_required(d) and getattr(self.config, "adaptive_probe_mode", "assist") == "assist" \
                     and measures_travel(unit):
@@ -2595,7 +2627,9 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         snag = path_check(d.head) if path_check is not None else ""
         if snag:
             return _LoadFailure("finish_load", snag, pause="tangle")
-        self.loaded.commit_load(d.head, HeadLoad.loaded(d, ident or FilamentIdentity(), evidence))
+        run_mm, start_back_mm = self._rb25c_run(d) if self._rb25(d) else (None, None)
+        self.loaded.commit_load(d.head, HeadLoad.loaded(d, ident or FilamentIdentity(), evidence,
+                                                        run_mm, start_back_mm))
         step = (getattr(finish_load, "data", None) or {}).get("step_down")
         if isinstance(step, dict) and step.get("done") is False:
             # PURGE-02: pushed and purged, so the load stands; only the cool-down prime did not finish.
@@ -2715,7 +2749,19 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
             return ""
         self._in_transit_reseat = None
         self.unload_status = {"state": "reseat", "source": str(old)}
-        why = self._reseat_for_unload(old, load, temp, op)
+        found = self._found_in_tube_for(head) if self._rb25(old) else None
+        if found is not None and found[3] == old:
+            # RB-25C §3.0.2 step 3: the slot found in the shared tube is the occupant of a swap pair; the
+            # stranded slot comes in as its incoming slot (contacts retreat it first, then the occupant).
+            why = self._reseat_through_pair(head, old, found, op)
+            if is_pair_stop(why):
+                return UnloadFailure({FC.INSPECT}, str(why))     # its own evidence text (§3.0.3, rev 8)
+        else:
+            why = self._reseat_for_unload(old, load, temp, op)
+            if not why and self._rb25(old):
+                # §3.0.2 sensor outcome: it reached the head's sensor through the shared tube, which is passage
+                # past every merge: a sibling parked unproven is behind it.
+                self._rb25c_prove_siblings(old)
         if not why:
             return ""
         logging.info("openace: bringing %s back to head %s's sensor failed: %s", old, head, why)
@@ -2726,9 +2772,17 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
             seen = "it %s about %d mm on" % ("met resistance" if met else "stopped", round(far))
         else:
             seen = "it did not move toward the head"
-        resume = "press Resume" if self._in_print() else "try again"
+        resume = job_retry_words(self)
         cause = getattr(self, "_in_transit_cause", None)
         self._in_transit_cause = None
+        moved = ("fed about %d mm toward head %s and met resistance" % (round(far), head) if met and far
+                 else "fed about %d mm toward head %s and stopped" % (round(far), head) if far
+                 else "did not move toward head %s" % head)
+        evidence = self._resistance_text(head, old, moved) if self._rb25(old) else None
+        if evidence:
+            # RB-25C §3.0.3: another slot may be what it met; every candidate is named (hardware 2026-12-07:
+            # "Check A4's spool and tube" while A1 sat in the shared tube).
+            return UnloadFailure({FC.INSPECT}, evidence)
         if cause is not None and cause[0] == head and cause[1] == "failed_load":
             return UnloadFailure({FC.INSPECT}, (
                 "%s did not reach head %s on the last load and still cannot be brought to head %s's sensor "
@@ -2895,6 +2949,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
         if why:
             return why
         forward += travel
+        self._rb25c_fed_now(d)
         if arrived:
             self.adaptive_status["state"] = "arrived"
             self._note_head_arrival(d, forward)
@@ -2903,8 +2958,9 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
             serial, why = self._load_pull_back(d, op, serial, forward, frozen)
             if why:
                 return why
-            return ("%s:%d met resistance after %.0f mm on the fast leg before reaching the %s inlet; "
-                    "filament pulled back; inspect the path, then RESUME" % (d.unit, d.slot, forward, d.head))
+            return ("%s met resistance after %.0f mm on the fast leg before reaching the %s inlet; "
+                    "filament pulled back; inspect the path, then %s" % (self._label(d), forward, d.head,
+                                                                         job_retry_words(self)))
         while forward_left() >= 1:
             if self._closed(op):
                 return self._closed(op)
@@ -2925,6 +2981,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
             if travel is None or not math.isfinite(travel) or travel < 0:
                 return "load probe has no reliable measured forward travel"
             forward += travel
+            self._rb25c_fed_now(d)
             if obs["arrived"]:
                 self.adaptive_status["state"] = "arrived"
                 self._note_head_arrival(d, forward)
@@ -2960,6 +3017,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
                     # it was, and move nothing further (Codex, 2026-09-27).
                     return "the nudge toward the %s inlet failed: %s" % (d.head, reason or "unknown")
                 forward += float(nudge.travel_mm or 0.0)
+                self._rb25c_fed_now(d)
                 if float(nudge.travel_mm or 0.0) >= 10.0:
                     continue                     # it moves after all: the auto-advance carries on
             if obs.get("contact"):
@@ -2986,8 +3044,9 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, HubCheckMixin
                     self.adaptive_status["load_retries"] = done + 1
                     forward = 0.0
                     continue
-                return ("%s:%d met resistance before reaching the %s inlet on %d attempts; filament pulled back; "
-                        "inspect the spool and path, then RESUME" % (d.unit, d.slot, d.head, done + 1))
+                return ("%s met resistance before reaching the %s inlet on %d attempts; filament pulled back; "
+                        "inspect the spool and path, then %s" % (self._label(d), d.head, done + 1,
+                                                                 job_retry_words(self)))
             if forward > expected:
                 serial, why = self._load_pull_back(d, op, serial, forward, frozen)
                 if why:

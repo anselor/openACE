@@ -475,6 +475,97 @@ class AdaptiveSwapMixin:
             self.abort(op, result["reason"], head)
             return result
 
+    ACE_FEED_MAX_MM = 300
+    ACE_FEED_SHORT_MM = 10.0       # a feed observed more than this short of its command stopped early
+
+    def ace_feed(self, unit_id, slot, mm, confirm=False):
+        """Operator-authorized ACE-only forward move (OPENACE_UNIT_FEED), also on a slot that reads empty: ONE
+        command, registered with the unit as this operation's own motion (so its status samples are expected,
+        never "motion after a stop"), waited for, its stop confirmed and its travel measured. Hardware
+        2026-12-07: the untracked feed was stopped as unexpected motion and moved 7-27 of 300 mm."""
+        from .reservations import unit_keys
+        from ..model.topology import Destination
+        result = dict(ok=False, reason="", actual_mm=None, commanded_mm=mm, stopped_early=False)
+        def refuse(why):
+            result["reason"] = why
+            return result
+        if confirm is not True:
+            return refuse("CONFIRM=1 is required")
+        unit = self.units.get(unit_id)
+        if unit is None or not self._whole(slot) or not 0 <= slot < unit.capabilities().slots:
+            return refuse("unknown unit or invalid slot")
+        if not self._whole(mm) or not 1 <= mm <= self.ACE_FEED_MAX_MM:
+            return refuse("MM must be an integer in 1..%d" % self.ACE_FEED_MAX_MM)
+        if not unit.capabilities().feeds_unflagged:
+            return refuse("unit %s cannot feed a slot regardless of its filament flag" % unit_id)
+        if self.operation_manager.has_workflows():
+            return refuse("an operation is in progress")
+        snap = unit.snapshot()
+        why = self._unit_stop_refusal(unit_id)
+        if why or self._aborting():
+            return refuse(why or "abort/recovery pending")
+        if not snap.connected or snap.fault or not snap.slots[slot].known_idle:
+            return refuse("unit disconnected, faulted or slot not idle; stop assist/recover first")
+        if not measures_travel(unit):
+            return refuse("attributable motion telemetry is required")
+        prefix = "unit:%s" % unit_id
+        keys = unit_keys(unit_id, slot, unit.capabilities())
+        if any(k == prefix or k == prefix + ":slot:%d" % slot
+               or (not unit.capabilities().concurrent_slots and k.startswith(prefix + ":"))
+               for k in self.operation_manager.reservation_keys()):
+            return refuse("unit/slot is reserved; stop assist or recover first")
+        op = self._op("ace-feed")
+        head = self.topology.head_for_slot(unit_id, slot)
+        operation = self.operation_manager.open(op, head, "ace-feed", keys)
+        if operation is None:
+            return refuse("unit/slot is reserved")
+        d = Destination(head or "", unit_id, slot)
+        operation.track_slot(unit_id, slot)
+        timeout = float(self.config.retract_timeout_s)
+        sub = op + ":feed"
+        try:
+            # The slot moves forward: a loaded record is uncertain, a parked one is no longer where it says
+            # (found again at its next use: the hub-jam rule never trusts a stale behind-the-hub record).
+            # Inside the try, so a failure here still ends the operation (code review).
+            if head is not None:
+                if self.loaded.get(head).destination == d:
+                    self.loaded.mark_uncertain(head, d, moved=True)
+                    self._head_tool.pop(head, None)
+                else:
+                    self.loaded.set_parked(d, None)
+            completed = False
+            try:
+                motion = self._motion(unit, slot, sub, lambda token: unit.feed_regardless(slot, mm, timeout, token), timeout)
+                completed = motion.ok
+                if not completed:
+                    result["reason"] = "ACE feed did not complete: " + str(motion.reason)
+            finally:
+                stopped = self._adaptive_stop_completed(unit, slot, sub + ":stop", op, snap.session, completed,
+                                                        result)
+            if not stopped:
+                result["reason"] = result["reason"] or ("the unit did not confirm the feed stopped; %s"
+                                                        % retry_words(self))
+            if not result["reason"]:
+                travel, why, seen = self._measured_travel(unit_id, snap.session, sub)
+                result["telemetry"] = self._observation_record(seen)
+                if why:
+                    result["reason"] = "the feed's travel was not measured: %s" % why
+                elif travel < 0:
+                    result["reason"] = "wrong telemetry direction for a feed (%g mm)" % travel
+                else:
+                    result["actual_mm"] = float(travel)
+                    result["stopped_early"] = float(travel) < float(mm) - self.ACE_FEED_SHORT_MM
+            if result["reason"]:
+                self.abort(op, result["reason"], head)
+                return result
+            operation.finish(Commit())
+            result["ok"] = True
+            return result
+        except Exception as exc:
+            result["reason"] = "ACE feed failed: " + str(exc)
+            self.abort(op, result["reason"], head)
+            return result
+
     def _adaptive_stop_completed(self, unit, slot, sub, op, session, completed, result):
         """One extra guarded confirmation window for an already-completed finite move.
 
@@ -650,5 +741,8 @@ class AdaptiveSwapMixin:
             else:
                 actual=abs(decoded)
                 result['actual_mm']=actual
+                if hasattr(self,'_note_reverse'):
+                    from .pair_bounds import reverse_counts
+                    self._note_reverse(d,mm,*reverse_counts(result,mm))   # RB-25C rev 10: the slot's ratio
         result['reason']=why
         return result

@@ -55,6 +55,20 @@ def slot_position(parked, unit_id, slot) -> str:
         return "unknown"
     return "hub" if any(float(r.get("out_mm") or 0.0) > 10.0 for r in records) else "rest"
 
+def _with_next_step(text, job_active) -> str:
+    """`text` ending with one next step worded for the context: "press Resume" inside a print, "try again"
+    outside one (RB-25C §3.0.4)."""
+    body = str(text or "").strip().rstrip(".").rstrip()
+    lowered = body.lower()
+    for ending in ("press resume to try again", "press resume", "try again"):
+        if lowered.endswith(ending):
+            body = body[:len(body) - len(ending)].rstrip()
+            break
+    else:
+        body = body + ". Then" if body else "Then"
+    return "%s %s." % (body, "press Resume" if job_active else "try again")
+
+
 def user_text(text, unit_ids, head_ids, unit_letters=None) -> str:
     """Internal ids in a message a person will read, reworded with the labels and numbers they use
     (owner, 2026-11-27: "favor 1-based index for communications"; 2026-11-28: units are letters and
@@ -392,9 +406,19 @@ def build_ui(session: str, config_revision: int, store, operation: Optional[str]
                 alert, _sep, evidence = detail.partition(" (what openACE saw: ")
                 attention["detail"] = evidence.rstrip(")") if evidence else detail
                 detail = alert if alert.endswith(".") else alert + "."
+            elif sensors.get(attention["head"]) is False:
+                # Hardware 2026-12-07: the head's sensor reads clear, so the filament is NOT at the head; the
+                # failure's own evidence (already in labels) is the message, with the next step for the context.
+                detail = _with_next_step(detail, job_active)
             else:
                 detail = ("%s could not unload the filament%s: it is still at the head. Check that its spool "
-                          "can turn and take the filament back, then press Resume." % (where, slot_text))
+                          "can turn and take the filament back, then %s." % (
+                              where, slot_text, "press Resume" if job_active else "try again"))
+            if not job_active:
+                # Outside a print there is no print to resume: the next press of Unload is the way on, and the
+                # words say so too (code review N4: the held, unreadable and retained alerts said "press Resume").
+                attention["resume"] = False
+                detail = _with_next_step(detail, False)
         attention["message"] = detail
         if paused and paused.get("resume_reason"):
             # AUD-05 D4: a resume that failed after taking the pause keeps the pause's stage and code;

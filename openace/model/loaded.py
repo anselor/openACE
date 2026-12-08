@@ -1,5 +1,6 @@
 """Per-head loaded state. Never derived from maps; carries the evidence it rests on."""
 import enum
+import math
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, Optional
 
@@ -57,6 +58,13 @@ def last_through_status(record: Optional[dict]) -> dict:
             "appearance": record.get("appearance"), "nozzle_temp": record.get("nozzle_temp"), "known": True}
 
 
+def _mm(value):
+    """A load record's optional distance: a finite number >= 0, else None (never an error)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        return None
+    return float(value)
+
+
 #: Why an in-transit record exists when it is not an interrupted change (see HeadLoad.cause).
 LOAD_CAUSES = ("failed_load",)
 
@@ -70,6 +78,14 @@ class HeadLoad:
     # An in-transit record only: why it is in transit when that was not an interrupted change.
     # "failed_load": a load that used all its attempts without reaching the head's sensor (rb26-review).
     cause: Optional[str] = None
+    # RB-25C (docs/design/2026-12-07-rb25-unknown-routes-converge.md). In transit: `fed_mm`, a lower bound
+    # of how far this load moved the filament forward from where it started (never behind its start).
+    # Loaded: `run_mm`, the load's measured forward run from its start to the head's sensor, and
+    # `start_back_mm`, the ACE's reverse count from this head's sensor to that start when openACE's own
+    # retract put it there. Both bound any later retract (a slot never goes behind where its load started).
+    fed_mm: Optional[float] = None
+    run_mm: Optional[float] = None
+    start_back_mm: Optional[float] = None
 
     @classmethod
     def unknown(cls) -> "HeadLoad":
@@ -80,14 +96,16 @@ class HeadLoad:
         return cls("empty", None, None, evidence)
 
     @classmethod
-    def loaded(cls, destination: Destination, identity: FilamentIdentity, evidence: Evidence) -> "HeadLoad":
-        return cls("loaded", destination, identity, evidence)
+    def loaded(cls, destination: Destination, identity: FilamentIdentity, evidence: Evidence,
+               run_mm: Optional[float] = None, start_back_mm: Optional[float] = None) -> "HeadLoad":
+        return cls("loaded", destination, identity, evidence, None, None, _mm(run_mm), _mm(start_back_mm))
 
     @classmethod
     def in_transit(cls, destination: Destination, identity: Optional[FilamentIdentity],
-                   outgoing: bool = False, cause: Optional[str] = None) -> "HeadLoad":
+                   outgoing: bool = False, cause: Optional[str] = None,
+                   fed_mm: Optional[float] = None) -> "HeadLoad":
         return cls("unknown", destination, identity, Evidence.IN_TRANSIT_OUT if outgoing else Evidence.IN_TRANSIT,
-                   cause if cause in LOAD_CAUSES else None)
+                   cause if cause in LOAD_CAUSES else None, _mm(fed_mm))
 
     @property
     def moving(self) -> bool:
@@ -201,7 +219,7 @@ class LoadedRegistry:
                    low_mm: Optional[float] = None, approx: bool = False, clean: bool = False,
                    back_mm: Optional[float] = None, from_mm: Optional[float] = None, clear: bool = False,
                    cmd_mm: Optional[float] = None, p1_net_back: Optional[float] = None,
-                   from_hi_mm: Optional[float] = None):
+                   from_hi_mm: Optional[float] = None, unproven: bool = False):
         """Persisted at once (before the next motion). Returns the owner's answer, as `mark_unknown`:
         True saved, False refused, None when nothing could save it. See persistence.validated_parked."""
         if out_mm is not None:
@@ -216,6 +234,13 @@ class LoadedRegistry:
             entry["clean"] = True
         if out_mm is None and clear:
             entry["clear"] = True
+            if back_mm is not None:
+                # RB-25C: behind the hub, and how far it came back from the head's sensor (ACE count).
+                entry["back_mm"] = max(0.0, float(back_mm))
+            if unproven:
+                # RB-25C: parked by its learned clearance with nothing passing after it (an Unload): behind
+                # the hub only as far as the count says, until another slot passes the merge.
+                entry["unproven"] = True
         elif out_mm is None and back_mm is not None:
             entry["back_mm"] = max(0.0, float(back_mm))
         if exact and out_mm == 0.0 and back_mm is not None and from_mm is not None:
@@ -305,15 +330,29 @@ class LoadedRegistry:
         return self._replace(head, HeadLoad("loaded", destination, identity, Evidence.PERSISTED), interrupted=True)
 
     def mark_in_transit(self, head: str, destination: Destination, identity: Optional[FilamentIdentity],
-                        outgoing: bool = False, cause: Optional[str] = None):
+                        outgoing: bool = False, cause: Optional[str] = None, fed_mm: Optional[float] = None):
         """Persisted before filament moves. Returns the owner's answer, as `mark_unknown` does. With no
         `cause`, a still-in-transit record of the same slot keeps its own (rb26-review: the next press
         re-marks the head before its reseat); a loaded or empty record in between has ended it."""
-        if cause is None:
-            current = self._loads.get(head)
-            if current is not None and current.moving and current.destination == destination:
-                cause = getattr(current, "cause", None)
-        return self._replace(head, HeadLoad.in_transit(destination, identity, outgoing, cause), interrupted=True)
+        current = self._loads.get(head)
+        same = current is not None and current.moving and current.destination == destination
+        if cause is None and same:
+            cause = getattr(current, "cause", None)
+        if fed_mm is None and same:
+            # RB-25C: a re-mark (an Unload marks the stranded slot outgoing) keeps how far its load fed.
+            fed_mm = getattr(current, "fed_mm", None)
+        return self._replace(head, HeadLoad.in_transit(destination, identity, outgoing, cause, fed_mm),
+                             interrupted=True)
+
+    def set_fed(self, head: str, destination: Destination, fed_mm: Optional[float]):
+        """RB-25C: how far the in-transit load of `destination` has moved its filament forward from where
+        it started (a lower bound). Only on that slot's own in-transit (incoming) record."""
+        current = self._loads.get(head)
+        if current is None or not current.moving or current.destination != destination:
+            return None
+        return self._replace(head, HeadLoad.in_transit(destination, current.identity,
+                                                      current.evidence == Evidence.IN_TRANSIT_OUT, current.cause,
+                                                      fed_mm), interrupted=True)
 
     def demote_unit_to_persisted(self, unit_id: str) -> None:
         """A unit's link is gone but nothing moved: its heads keep their destinations as historical
@@ -322,7 +361,8 @@ class LoadedRegistry:
         into a refusal)."""
         for head, load in list(self._loads.items()):
             if load.destination is not None and load.destination.unit == unit_id and load.state == "loaded":
-                self._replace(head, HeadLoad("loaded", load.destination, load.identity, Evidence.PERSISTED))
+                self._replace(head, HeadLoad("loaded", load.destination, load.identity, Evidence.PERSISTED,
+                                             None, None, load.run_mm, load.start_back_mm))
 
     def _replace(self, head: str, load: HeadLoad, interrupted: bool = False):
         changed = self._loads.get(head) != load

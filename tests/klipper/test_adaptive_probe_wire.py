@@ -234,3 +234,41 @@ def test_assist_probe_trusts_the_fresh_reading_when_the_tip_relaxes_off_the_swit
     assert not out['arrived'] and out['inlet_disagreement']=={'event':True,'reading':False}
     assert out['travel_mm']==10 and not out['contact']
     assert not c.buffer_owners and not c.stop_pending.get('ace0')
+
+
+def test_operator_feed_command_is_tracked_waited_for_and_measured(runtime_rig,tmp_path):
+    """Hardware 2026-12-07 (H0): OPENACE_UNIT_FEED answered 'unit accepted a 300 mm feed', then the stop engine
+    stopped it as unexpected motion under the slot's previous op id. It is now one tracked move, waited for,
+    reported as commanded and observed."""
+    from types import SimpleNamespace
+    from tests.klipper.test_temp_wrapper import boot_with_heaters
+    r,d=ready(runtime_rig,arrival=False)
+    c=r['coordinator']
+    c.operation_manager.reservations.release('wire-select');c.operation_manager.resolve('wire-select')
+    r['device'].slots[0].telemetry_override=(617,50,50)
+    printer,host,gcode,heaters=boot_with_heaters(tmp_path)
+    host.coordinator=c
+    host.routing=SimpleNamespace(refresh=lambda:None)
+    host.units={}
+    gcode.run('OPENACE_UNIT_FEED UNIT=ace0 SLOT=0 MM=50 CONFIRM=1')
+    assert r['device'].moves[-1][2]==v2.FEED_MODE_FEED
+    said=gcode.responses[-1]
+    assert 'commanded 50 mm, observed 50 mm' in said and 'stopped early' not in said, said
+    assert not r['driver']._unexpected_motion
+    assert host.operation is None and not c.operation_manager.reservations.all()
+
+
+def test_operator_feed_command_says_when_the_feed_stopped_early(runtime_rig,tmp_path):
+    from types import SimpleNamespace
+    from tests.klipper.test_temp_wrapper import boot_with_heaters
+    r,d=ready(runtime_rig,arrival=False)
+    c=r['coordinator']
+    c.operation_manager.reservations.release('wire-select');c.operation_manager.resolve('wire-select')
+    r['device'].slots[0].telemetry_override=(330,27,27)
+    printer,host,gcode,heaters=boot_with_heaters(tmp_path)
+    host.coordinator=c
+    host.routing=SimpleNamespace(refresh=lambda:None)
+    host.units={}
+    gcode.run('OPENACE_UNIT_FEED UNIT=ace0 SLOT=0 MM=300 CONFIRM=1')
+    said=gcode.responses[-1]
+    assert 'commanded 300 mm, observed 27 mm' in said and 'stopped early' in said, said

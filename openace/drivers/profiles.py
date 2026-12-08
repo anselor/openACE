@@ -148,10 +148,11 @@ class AceProfile:
     dryer_humidity: bool = False          # the unit reports its box humidity (humidity drying possible)
     # H1's outcome; None until H1 has passed, which keeps humidity drying on its time fallback (§1.4).
     humidity_reading: Optional[HumidityReading] = None
+    feeds_unflagged: bool = False         # a feed on a slot read as empty is accepted (ACE 2: live 2026-11-27)
 
 
 ACE2 = AceProfile("ACE 2", "ace2", False, normalize_v2, True, True, True, True, True, True, True,
                   DelayedDuplicateStops, Ace2Identity(), ("V1.1.31",), dryer_limits=(15, 65, 1440),
-                  dryer_humidity=True)
+                  dryer_humidity=True, feeds_unflagged=True)
 ACE1 = AceProfile("ACE 1", "ace", True, normalize_v1, False, False, False, False, True, True, False,
                   QuietStops, Ace1Identity())

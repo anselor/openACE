@@ -62,6 +62,12 @@ class FilamentUnit(Protocol):
         the unit's gears). Untracked; the unit's answer goes to `on_reply`."""
         ...
 
+    def feed_regardless(self, slot: int, length_mm: int, timeout_s: float, op_id: str,
+                        speed_mm_s: Optional[int] = None) -> OpResult:
+        """`capabilities().feeds_unflagged`: a tracked, measured feed whatever the slot's filament flag says
+        (OPENACE_UNIT_FEED). Completion and stop as `feed`."""
+        ...
+
     def watch_spent_slot(self, slot: int) -> None:
         """The spool in `slot` ran out while feeding a printing head: watch the unit let go of the
         tail and push it clear of the feeder."""

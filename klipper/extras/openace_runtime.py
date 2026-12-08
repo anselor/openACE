@@ -698,14 +698,24 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
     def read_distances(destination, fingerprint):
         return host.store.read_slot_distances(destination, fingerprint)
 
-    def save_distances(destination, fingerprint, hub_mm, head_mm):
-        """RB-25: persist first, then the cache-only apply."""
+    def save_distances(destination, fingerprint, hub_mm, head_mm, **routes):
+        """RB-25: persist first, then the cache-only apply. RB-25C: `clear_mm`/`reach_mm` in `routes` (kept from
+        the stored entry when not given)."""
         if host.persistence != "ok":
             raise RuntimeError("persistence is %s" % host.persistence)
-        candidate = host.store.slot_distance_candidate(destination, fingerprint, hub_mm=hub_mm, head_mm=head_mm)
+        candidate = host.store.slot_distance_candidate(destination, fingerprint, hub_mm=hub_mm, head_mm=head_mm,
+                                                       **routes)
         from openace.model.persistence import to_document
         host._persist_candidate(repr(to_document(candidate)), host.store.config_revision)
         host.store.apply_slot_distances(candidate)
+
+    def read_routes(destination, fingerprint):
+        return host.store.read_slot_routes(destination, fingerprint)
+
+    def save_routes(destination, fingerprint, clear_mm, reach_mm):
+        """RB-25C: the same persist-first write as the distances; the rest-anchored distances are kept."""
+        hub, head = host.store.read_slot_distances(destination, fingerprint)
+        save_distances(destination, fingerprint, hub, head, clear_mm=clear_mm, reach_mm=reach_mm)
 
     import json
     # The learned hub clearance depends on the route's GEOMETRY only: which heads and units exist and
@@ -729,6 +739,7 @@ def build_coordinator(host, printer_adapter, units, clock, bridge):
         "unload_modes": sorted((k, str(v)) for k, v in (getattr(host, "unload_modes", {}) or {}).items()),
     }, sort_keys=True, default=str)
     config = CoordinatorConfig(read_slot_distances=read_distances, save_slot_distances=save_distances,
+                               read_slot_routes=read_routes, save_slot_routes=save_routes,
                                source_label=lambda d: slot_label(host.store.unit_letters, d.unit, d.slot),
                                slot_text=lambda unit_id, slot: slot_words(host.store.unit_letters, unit_id, slot),
                                hub_margin_mm=host.config.hub_margin_mm,

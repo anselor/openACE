@@ -23,6 +23,7 @@ from ..model.topology import Destination
 from .reservations import unit_keys
 from .slot_distances import (BOUNDED, BOUNDED_SPAN_MAX_MM, CLEAR, EXACT, HUB_BLOCK_SLACK_MM, REST,
                              STAGE_CHUNK_MM, STAGE_RECORD_SPAN_MM)
+from .wording import job_retry_words, retry_words
 
 # A probe that ends this close to where the slot started counts as back at rest.
 AT_REST_MM = 10.0
@@ -298,7 +299,7 @@ class HubCheckMixin:
             return ""
         return ("%s reached head %s during the hub check, but that could not be recorded on disk; fix "
                 "persistence (save_variables), then %s" % (self._label(o), d.head,
-                                                          "press Resume" if self._in_print() else "try again"))
+                                                          job_retry_words(self)))
 
     def _hub_probe(self, d, o, op, row, incoming, ident=None):
         """Probe `o` forward. (outcome, why, stall range): outcome "head", "contact", "clear", "stopped",
@@ -374,7 +375,7 @@ class HubCheckMixin:
                 return "failed", ("%s reached head %s during the hub check and is on record there; it is "
                                   "unloaded first on the next try, then %s loads; %s"
                                   % (self._label(o), d.head, self._label(d),
-                                     "press Resume" if self._in_print() else "try again")), None
+                                     job_retry_words(self))), None
             self._rb25_replan = True
             logging.info("openace: %s reached head %s during the hub check; planning the load again as a change "
                          "from it", self._label(o), d.head)
@@ -459,7 +460,7 @@ class HubCheckMixin:
                else "%s and %s all" % (", ".join(names[:-1]), names[-1]))
         return ("%s stopped %s without reaching it: something probably blocks the tube they share after the "
                 "hub (a broken piece or a kink). Check that tube, then %s"
-                % (who, where, "press Resume" if self._in_print() else "try again"))
+                % (who, where, job_retry_words(self)))
 
     def _hub_found_text(self) -> str:
         found = getattr(self, "_hub_found", None) or []

@@ -514,3 +514,74 @@ def test_plain_load_reserves_the_pull_back_command_inside_the_shared_budget(rig)
     motion=[call[0] for call in u.calls if call[0] in ('feed','retract')]
     assert motion==['feed','feed','feed','retract'],u.calls     # 3 forward + the reserved pull-back
     assert len(motion)<=c.config.adaptive_attempts
+
+
+# ----- OPENACE_UNIT_FEED (hardware 2026-12-07, H0: an untracked feed stopped as unexpected motion) ---------------
+def feed_ready(rig):
+    c,p,u,d=ready(rig)
+    u.declare(feeds_unflagged=True)
+    c.operation_manager.reservations.release('select-test');c.operation_manager.resolve('select-test')
+    return c,p,u,d
+
+
+def test_operator_ace_feed_is_one_tracked_measured_move(rig):
+    c,p,u,d=feed_ready(rig)
+    u.observed_feed={'decoder_mm':298,'motor_length_mm':300,'motor_steps':3700}
+    out=c.ace_feed('ace0',1,300,confirm=True)
+    assert out['ok'] and out['actual_mm']==298 and out['commanded_mm']==300 and not out['stopped_early'],out
+    assert u.moves[-1][:3]==('feed',1,300)
+    assert not c.operation_manager.reservations.all()
+
+
+def test_operator_ace_feed_works_on_a_slot_that_reads_empty(rig):
+    c,p,u,d=feed_ready(rig)
+    u.remove(1)
+    u.observed_feed={'decoder_mm':40,'motor_length_mm':40,'motor_steps':490}
+    out=c.ace_feed('ace0',1,40,confirm=True)
+    assert out['ok'] and out['actual_mm']==40,out
+
+
+def test_operator_ace_feed_that_stops_short_says_so(rig):
+    c,p,u,d=feed_ready(rig)
+    u.observed_feed={'decoder_mm':27,'motor_length_mm':27,'motor_steps':330}
+    out=c.ace_feed('ace0',1,300,confirm=True)
+    assert out['ok'] and out['actual_mm']==27 and out['stopped_early'],out
+
+
+def test_operator_ace_feed_moves_a_parked_slot_out_of_its_record(rig):
+    """A slot fed forward is no longer where its record says (hub-jam rule): it is found again at its next use."""
+    c,p,u,d=feed_ready(rig)
+    c.loaded.set_parked(d,None,clear=True)
+    out=c.ace_feed('ace0',1,50,confirm=True)
+    assert out['ok'],out
+    record=c.loaded.parked(d) or {}
+    assert not record.get('clear') and record.get('out_mm') is None,record
+
+
+@pytest.mark.parametrize('mm,confirm', [(0,True),(301,True),(1,False),(1.5,True)])
+def test_operator_ace_feed_requires_bounded_explicit_authorization(rig,mm,confirm):
+    c,p,u,d=feed_ready(rig)
+    before=list(u.moves)
+    assert not c.ace_feed('ace0',1,mm,confirm=confirm)['ok']
+    assert u.moves==before
+
+
+def test_operator_ace_feed_failing_record_change_still_ends_the_operation(rig):
+    """Code review: the record change runs inside the operation's try; an exception there aborts it."""
+    c,p,u,d=feed_ready(rig)
+    def broken(*a,**k):
+        raise RuntimeError("disk")
+    c.loaded.set_parked=broken
+    out=c.ace_feed('ace0',1,50,confirm=True)
+    assert not out['ok'] and 'disk' in out['reason'],out
+    assert not c.operation_manager.reservations.all()
+    assert not c.operation_manager.has_workflows()
+
+
+def test_operator_ace_feed_is_refused_by_a_unit_that_does_not_declare_it(rig):
+    c,p,u,d=feed_ready(rig)
+    u.declare(feeds_unflagged=False)
+    before=list(u.moves)
+    out=c.ace_feed('ace0',1,50,confirm=True)
+    assert not out['ok'] and 'cannot feed a slot regardless' in out['reason'],out
+    assert u.moves==before

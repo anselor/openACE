@@ -304,6 +304,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
                                     required_while_loading=self.profile.assist_required_while_loading),
                                 speeds=SpeedCaps(self.SPEEDS_MM_S[0], self.SPEEDS_MM_S[1], int(cfg.feed_speed)),
                                 recovers_errors=self.profile.recovers_errors,
+                                feeds_unflagged=self.profile.feeds_unflagged,
                                 counter_sampling=(CounterSamplingCaps(assist_bursts=True)
                                                   if self.profile.counter_sampling else CounterSamplingCaps()),
                                 experimental=self.profile.experimental)
@@ -413,6 +414,17 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         load over a known route (operator, 2026-09-20)."""
         return self._move("feed_filament", "feeding", slot, length_mm, timeout_s, op_id,
                           self._speed(speed_mm_s, self.config.feed_speed))
+
+    def feed_regardless(self, slot: int, length_mm: int, timeout_s: float, op_id: str,
+                        speed_mm_s: Optional[int] = None) -> OpResult:
+        if not self.profile.feeds_unflagged:
+            return OpResult(False, op_id, UNSUPPORTED)
+        """A tracked feed whatever the slot's filament flag says (OPENACE_UNIT_FEED): the unit accepts a feed
+        on a slot it reads as empty, which pushes the last of a spool out of its gears. Registered and settled
+        as any other move, so its status samples are this operation's motion, not motion after a stop
+        (hardware 2026-12-07: the untracked `feed_emptied` was stopped as unexpected within a second)."""
+        return self._move("feed_filament", "feeding", slot, length_mm, timeout_s, op_id,
+                          self._speed(speed_mm_s, self.config.feed_speed), allow_empty=True)
 
     def retract(self, slot: int, length_mm: int, timeout_s: float, op_id: str,
                 speed_mm_s: Optional[int] = None) -> OpResult:
@@ -692,7 +704,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
 
     # ------------------------------------------------------------------ internals
     def _move(self, method: str, kind: str, slot: int, length_mm, timeout_s, op_id: str,
-              speed: int) -> OpResult:
+              speed: int, allow_empty: bool = False) -> OpResult:
         if not self._usable(slot):
             return OpResult(False, op_id, self._unusable_reason(slot))
         bad = self._validate(length_mm, timeout_s, speed)
@@ -701,7 +713,7 @@ class AceRuntime(BurstSamplingMixin, TelemetryMixin, StopEngine):
         busy = self._busy_reason(slot)
         if busy:
             return OpResult(False, op_id, busy)
-        if not self._present[slot]:
+        if not self._present[slot] and not allow_empty:
             return OpResult(False, op_id, "slot %d reports no filament" % slot)
         bound = min(float(timeout_s), self.config.max_feed_s)
         self._moves[slot] = _Move(op_id, kind, self._now() + bound, slot=slot,

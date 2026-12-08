@@ -2,7 +2,7 @@
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
-from .wording import retry_words
+from .wording import job_retry_words, retry_words
 from ..interfaces.types import (SENSOR_MOTION, SENSOR_NONE, Event, EventKind)
 from ..interfaces.types import slot_presence_refusal
 from ..model.lane_data import identity_key
@@ -198,6 +198,10 @@ class RecoveryMixin:
             if unit.snapshot().slots[slot].motion == "assisting" and \
                     not self._confirmed_stop(unit, slot, op_id + ":abort_assist_off", assist=True):
                 unresolved.add(unit_id)
+        if head is not None and hasattr(self, "_record_stranded_fed") \
+                and getattr(self, "_record_stranded_fed_at_abort", True):
+            # RB-25C §3.0.2: an interrupted load leaves how far it fed (a lower bound) on the head's record.
+            self._record_stranded_fed(head)
         if unresolved:
             for unit_id in unresolved:
                 self.operation_manager.add_unresolved(op_id, unit_id)
@@ -592,7 +596,7 @@ class RecoveryMixin:
 
     def _unreadable_text(self, head):
         """RB-28 P5's alert: a physical problem to check, never a question."""
-        return "head %s's filament sensor cannot be read. Check it, then press Resume" % head
+        return "head %s's filament sensor cannot be read. Check it, then %s" % (head, job_retry_words(self))
 
     def _unloaded_filament_text(self, head):
         """RB-28: what a person reads about filament openACE did not put in a head. Information, not a
