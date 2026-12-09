@@ -3106,13 +3106,15 @@ class OpenACE:
 
     # ----------------------------------------------------------------- command registration
     def _labelled_command(self, name, func):
-        """An OPENACE_ command as a person may type it and read it: `UNIT=A` and `SLOT=A2` are turned
-        into the internal forms before the command runs (every existing form is untouched), and an
-        error it raises names units by their labels. OPENACE_UNIT_ADD is exempt on the way in: its
-        UNIT is the id of a unit that does not exist yet."""
+        """A command openACE registers, as a person reads it: every console line it says and every error it raises
+        names heads by number and units and slots by their labels (int-23: "h0 recorded empty" reached the console;
+        a command argument such as `HEAD=h0` keeps the id a person types). An OPENACE_ command also takes `UNIT=A`
+        and `SLOT=A2`, turned into the internal forms before it runs (every existing form is untouched);
+        OPENACE_UNIT_ADD is exempt on the way in: its UNIT is the id of a unit that does not exist yet."""
         @functools.wraps(func)
         def handler(gcmd):
-            if name != "OPENACE_UNIT_ADD":
+            self._label_responses(gcmd)
+            if name.startswith("OPENACE_") and name != "OPENACE_UNIT_ADD":
                 problem = None
                 try:
                     problem = apply_label_params(gcmd.get_command_parameters(), self.store.unit_letters)
@@ -3131,9 +3133,23 @@ class OpenACE:
                 raise
         return handler
 
+    def _label_responses(self, gcmd):
+        """`gcmd`'s console lines go out relabelled (labels, never ids)."""
+        for attr in ("respond_info", "respond_raw"):
+            original = getattr(gcmd, attr, None)
+            if original is None or getattr(original, "_openace_labelled", False):
+                continue
+
+            def labelled(msg, *args, _original=original, **kwargs):
+                return _original(self._relabel(msg), *args, **kwargs)
+            labelled._openace_labelled = True
+            try:
+                setattr(gcmd, attr, labelled)
+            except Exception:
+                logging.exception("openace: console lines of %s could not be relabelled", attr)
+
     def _register(self, name, func, desc=None):
-        if name.startswith("OPENACE_"):
-            func = self._labelled_command(name, func)
+        func = self._labelled_command(name, func)
         self.gcode.register_command(name, func, desc=desc)
         self._openace_registered.add(name)
         if not hasattr(self, "_macro_facades"):
@@ -6930,7 +6946,7 @@ class OpenACE:
         when the tail reaches the head's sensor (`_runout_after_pause`)."""
         self.gcode.respond_info(
             "openace: the spool in %s ran out; printing continues on what is left in the tube and "
-            "pauses for a new spool when it reaches head %s" % (self._slot_label(destination), head))
+            "pauses for a new spool when it reaches %s" % (self._slot_label(destination), self._head_label(head)))
 
     def _assist_fault(self, reason, unit=None):
         """`unit`: the unit the fault is on, when it is one -- its assist is switched off with the
@@ -7312,6 +7328,10 @@ class OpenACE:
                 return self.editor.read_only_reason or NO_PERSISTENCE
             return self.editor.read_only_reason or ""
         return TipProfileEditor(self.tip_book, persist, read_only)
+
+    def head_label(self, head_id):
+        """"Head 2" for `h1` (user text: numbers, never ids); the id itself for a head the topology does not know."""
+        return self._head_label(head_id)
 
     def _head_label(self, head_id):
         head = self.store.topology.heads.get(head_id)

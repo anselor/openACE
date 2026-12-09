@@ -1483,8 +1483,13 @@ class SlotDistanceMixin:
         for other, kind, mm in self._parked_in_the_way(requested or Destination(head, None, None), selection=not home):
             if self.stop_deferred() or getattr(self, "_rb25_replan", False):
                 return ""                # a held stop / a slot found at the head: nothing more here
-            logging.info("openace: %s is parked %s; taking it back before anything else moves",
-                         self._label(other), "%.0f mm out" % mm if mm is not None else "at an unknown point")
+            if kind == REST and (self.loaded.parked(other) or {}).get("pulled_home"):
+                # int-23: its record says 0 mm out; its far end is what may be in the hub
+                logging.info("openace: %s was taken home and may still be up to %.0f mm out; taking it back before "
+                             "anything else moves", self._label(other), self._rest_upper(other))
+            else:
+                logging.info("openace: %s is parked %s; taking it back before anything else moves",
+                             self._label(other), "%.0f mm out" % mm if mm is not None else "at an unknown point")
             why = self._pull_home(other, op, kind, mm, behind_hub_only=not home)
             if why:
                 return why

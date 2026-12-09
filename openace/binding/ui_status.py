@@ -96,7 +96,9 @@ def user_text(text, unit_ids, head_ids, unit_letters=None) -> str:
                   lambda m: "slot%s %s" % ("s" if "," in m.group(1) else "",
                                            ", ".join(str(int(n) + 1) for n in m.group(1).split(",") if n.strip())), text)
     if names:
-        text = re.sub(r"(?<![=\w])(?:head )?(%s)(?![\w=<])" % names, lambda m: "Head %d" % heads[m.group(1)], text)
+        # (a command argument, a config section `[openace_head h1]` and a path keep the id, as relabel_units does)
+        text = re.sub(r"(?<![=\w/])(?<!openace_head )(?:head )?(%s)(?![\w=<])" % names,
+                      lambda m: "Head %d" % heads[m.group(1)], text)
     return text
 
 

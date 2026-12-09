@@ -294,3 +294,28 @@ def test_l1_an_unload_does_not_localize_a_tagged_sibling_and_keeps_the_tag(rig, 
     assert out.ok, out.reason
     assert not located(u), u.moves
     assert (c.loaded.parked(A) or {}).get("pulled_home") is True, c.loaded.parked(A)
+
+
+# ----- int-23 wording: the take-back line of a pulled-home record ------------------------------------------------
+def test_the_take_back_line_of_a_pulled_home_record_gives_its_far_end(rig, caplog):
+    """int-23 (lead): "A1 is parked 0 mm out" misled for a pulled-home record whose far end is ~303 mm. The line says
+    "A1 was taken home and may still be up to 303 mm out; taking it back before anything else moves"."""
+    import logging
+    c, u, p, tube, store = take_home_rig(rig)
+    c.operation_manager.ensure("op", "h0", "test")
+    with caplog.at_level(logging.INFO):
+        c._clear_path_for("h0", "op", requested=B)
+    text = caplog.text
+    assert "A1 was taken home and may still be up to 303 mm out; taking it back before anything else moves" in text, text
+    assert "A1 is parked 0 mm out" not in text, text
+
+
+def test_the_take_back_line_of_other_records_is_unchanged(rig, caplog):
+    """Other records keep "A1 is parked N mm out; taking it back before anything else moves"."""
+    import logging
+    c, u, p, tube, store = take_home_rig(rig, tagged=False)
+    c.loaded.set_parked(A, 400.0, exact=True)
+    c.operation_manager.ensure("op", "h0", "test")
+    with caplog.at_level(logging.INFO):
+        c._clear_path_for("h0", "op", requested=B)
+    assert "A1 is parked 400 mm out; taking it back before anything else moves" in caplog.text, caplog.text

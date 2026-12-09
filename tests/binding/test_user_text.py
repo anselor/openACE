@@ -71,3 +71,19 @@ def test_a_dropped_link_is_a_resumable_notice_that_says_what_to_do():
     assert "unplug" not in alert["message"] and "OPENACE_RECOVER" not in alert["message"]
     unit.connected = True
     assert host.assist_alerts()[0]["message"] == "The ACE reconnected. Press Resume to continue."
+
+
+# ----- labels code review L1 (2026-12-09): a config section and a path keep the head id -------------------------
+def test_a_config_section_keeps_its_head_id():
+    text = user_text("check [openace_head h1] in openace.cfg", ["ace0"], ["h0", "h1"], {"ace0": "A"})
+    assert "[openace_head h1]" in text, text
+
+
+def test_a_path_keeps_its_head_id():
+    text = user_text("saved to /home/pi/h1/x.cfg", ["ace0"], ["h0", "h1"], {"ace0": "A"})
+    assert "/home/pi/h1/x.cfg" in text, text
+
+
+def test_a_plain_head_mention_is_still_relabelled():
+    text = user_text("head h1 reads no filament at its sensor", ["ace0"], ["h0", "h1"], {"ace0": "A"})
+    assert text == "Head 2 reads no filament at its sensor", text

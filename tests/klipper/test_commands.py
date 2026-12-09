@@ -12,7 +12,8 @@ def test_map_and_status_dump(tmp_path):
     gcode.run("OPENACE_SET_FILAMENT HEAD=h0 UNIT=ace0 SLOT=0 MATERIAL=PLA COLOR=ff0000 TEMP=210 BED=60")
     gcode.run("OPENACE_STATUS")
     dump = "\n".join(gcode.responses)
-    assert "ace0:0" in dump and "persistence: ok" in dump
+    assert "A1" in dump and "persistence: ok" in dump      # labels, never ids (console relabel, int-23)
+    assert "ace0:0" not in dump
     st = obj.get_status(0.0)
     assert st["inventory"]["ace0:0"]["color"] == "#FF0000" and st["config_revision"] == 3
 

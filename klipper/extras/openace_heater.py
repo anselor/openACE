@@ -168,7 +168,7 @@ class HeaterRouting:
             except Exception as exc:
                 # Selection succeeded; do not misreport its loaded-state evidence as a failed change.
                 raise gcmd.error("openace: selection succeeded, but standby for %s failed: %s"
-                                 % (name, exc))
+                                 % (host.head_label(name), exc))
 
     def failed_standby(self, gcmd, head, started_in_job):
         """D27: do not leave a failed idle swap's working head hot.
@@ -183,7 +183,7 @@ class HeaterRouting:
             return
         if host.heater_primitive is None:
             gcmd.respond_info("openace: failed selection left %s temperature unchanged: "
-                              "no verified physical heater primitive" % head)
+                              "no verified physical heater primitive" % host.head_label(head))
             return
         physical = host.store.topology.heads[head]
         try:
@@ -191,7 +191,7 @@ class HeaterRouting:
                 physical.extruder_index, host.config.standby_temp, False)
         except Exception as exc:
             gcmd.respond_info("openace: failed selection could not apply standby to %s: %s"
-                              % (head, exc))
+                              % (host.head_label(head), exc))
 
     def install(self):
         """Resolve the physical heater primitive, and wrap M104/M109 only if openACE owns T<n>.
@@ -334,8 +334,8 @@ class HeaterRouting:
                 return prev(gcmd)
             if action.kind == "defer":
                 host._pending_temp[action.head] = action.target
-                gcmd.respond_info("openace: deferred %.0fC for T%d until it is selected (head %s busy)"
-                                  % (action.target, tool, action.head))
+                gcmd.respond_info("openace: deferred %.0fC for T%d until it is selected (%s busy)"
+                                  % (action.target, tool, host.head_label(action.head)))
                 return None
             head = host.store.topology.heads[action.head]
             # The logical tool was resolved exactly once, here. The primitive is a PHYSICAL handler, so the

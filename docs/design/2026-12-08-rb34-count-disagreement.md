@@ -124,7 +124,7 @@ Vocabulary, defined in §2-§3:
 | 33 | slot_distances.py:996-998 | hub test | far | rev | `upper - back_lo x f <= hub` |
 | 34 | slot_distances.py:1158-1167 (stranded) | `set_fed` | near | rev | `fed - max(back_hi, back_lo / f)`; failure text quotes both |
 | 35 | slot_distances.py:324-331 `_set_parked_from_reverse` | upper / lower | far / near | rev | upper `from_hi - back_lo`; lower `from_lo - max(back_hi, back_lo / f)` |
-| 36 | slot_distances.py:476-489 `_record_withdrawal` "hub" | upper / lower | far / near | rev | upper `origin_hi + error - withdrawn_lo`; lower `origin_lo - max(withdrawn_hi, withdrawn_lo / f)`; `withdrawn_hi` = the clearance's hi sum (new `clearance_high_mm`) |
+| 36 | slot_distances.py:476-489 `_record_withdrawal` "hub" | upper / lower | far / near | rev | upper `origin_hi + error - withdrawn_lo x f` (§3.1; as built since RB-33); lower `origin_lo - max(withdrawn_hi, withdrawn_lo / f)`; `withdrawn_hi` = the clearance's hi sum (new `clearance_high_mm`) |
 | 37 | slot_distances.py:312-322 `_withdrawal_origin` | origin | far / near | fwd | far from `head_hi_mm`, near from `head_mm` (= lo) (§3.2) |
 | 38 | slot_distances.py:434-456 `_fallback_floor` | retract to clear shared tube | far, capped near | - | other slots' `head_hi_mm - hub_mm + margin`, or their `clear_mm`; then `min(that, d's own head_mm)` when d's `head_mm` is known (N7) |
 | 39 | slot_distances.py:372-404 (plan "hub"/"rest") | `path_clear_mm` | far (hub plan) / near (rest plan) | - | hub plan from `head_hi_mm`; rest plan from `head_mm` (`_to_rest_mm`) |
