@@ -46,7 +46,9 @@ SCHEMA_VERSION = 1
 # is the smaller) and a parked record's optional `back_hi_mm` (the larger count of `back_mm`) and `counts` (2: its
 # counts follow RB-34's smaller/larger rule). Optional and additive. A parked record without `counts` was written on
 # decoder-only semantics: see `_parked_from`.
-FEATURE_LEVEL = 13
+# 14 (2026-12-09): RB-36: a parked record's optional `pulled_home` (a near-rest record left by a withdrawal home from
+# the head's sensor or a failed load's pull-back home). Optional and additive.
+FEATURE_LEVEL = 14
 
 _ROOT_KEYS = {"schema", "features", "layout", "wiring", "default_map", "identities", "loads",
               "units", "unit_identities", "registrations", "source_settings",
@@ -64,7 +66,7 @@ _UNIT_IDENTITY_KEYS = {"location", "adapter", "device", "awaiting_uid"}
 _SLOT_DISTANCE_KEYS = {"head", "unit", "slot", "hub_mm", "head_mm", "fingerprint", "clear_mm", "reach_mm",
                        "head_hi_mm", "counts"}
 _PARKED_KEYS = {"head", "unit", "slot", "out_mm", "exact", "low_mm", "approx", "clean", "back_mm", "from_mm", "from_hi_mm", "cmd_mm",
-                "clear", "unproven", "back_hi_mm", "counts"}
+                "clear", "unproven", "back_hi_mm", "counts", "pulled_home"}
 # RB-34: the `counts` marker a parked record written under the smaller/larger rule carries.
 PARKED_COUNTS_RULE = 2
 # RB-34 rev 3c (§6): the counting rule's factor f for a pre-RB-34 clear_mm, re-applied as ceil(clear_mm / f). Fixed by
@@ -253,7 +255,7 @@ def validated_parked(key, entry):
     if command is not None and not (exact_at_rest(entry, out) and back is not None):
         raise PersistenceError("cmd_mm belongs with back_mm on an at-rest record")
     flags = {}
-    for name in ("exact", "approx", "clean", "clear", "unproven"):
+    for name in ("exact", "approx", "clean", "clear", "unproven", "pulled_home"):
         value = entry.get(name, False)
         if not isinstance(value, bool):
             raise PersistenceError("parked %s must be a boolean" % name)
@@ -269,6 +271,9 @@ def validated_parked(key, entry):
             not (at_rest and back is not None and start is not None):
         raise PersistenceError("back_mm/from_mm belong together on an at-rest record (or back_mm alone "
                                "on an unknown position: how far it came back from the head)")
+    if flags["pulled_home"] and not (at_rest and back is not None and start is not None):
+        # RB-36: a withdrawal home (from the sensor, or a failed load's pull-back) whose far end may be in the hub
+        raise PersistenceError("pulled_home belongs on an at-rest record with back_mm and from_mm")
     if flags["approx"] and not (exact and out > 0):
         raise PersistenceError("approx belongs on a measured position")
     if flags["clear"] and out is not None:
@@ -284,7 +289,7 @@ def validated_parked(key, entry):
                         ("p1_net_back", net_back), ("back_hi_mm", back_hi)):
         if value is not None:
             record[name] = value
-    for name in ("approx", "clean", "clear", "unproven"):
+    for name in ("approx", "clean", "clear", "unproven", "pulled_home"):
         if flags[name]:
             record[name] = True
     if counts is not None:

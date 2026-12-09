@@ -30,6 +30,8 @@ from .pair_bounds import REST_BOUND_STEP_SHARE, REVERSE_RESOLUTION_MM, is_pair_s
 from .unit_caps import measures_travel
 from .wording import job_retry_words, retry_words
 
+REST_AT_MM = 10.0          # RB-36: a near-rest far end within this is at rest (as EXACT, and hub_check.AT_REST_MM)
+
 REST = "rest"
 EXACT = "exact"
 BOUNDED = "bounded"  # between a measured lower and upper bound (an interrupted staging)
@@ -894,7 +896,45 @@ class SlotDistanceMixin:
             return hub is not None and out <= hub
         return kind == CLEAR
 
-    def _parked_in_the_way(self, d):
+    def _pulled_home_in_way(self, d) -> bool:
+        """RB-36 (iii) conditions 1-5: `d`'s near-rest record was left by a withdrawal home (`pulled_home`), its hub is
+        unknown, its head has another RB-25 slot, a park distance is known, and its far end is past REST_AT_MM."""
+        record = self.loaded.parked(d) or {}
+        if not record.get("pulled_home") or self._distances(d)[0] is not None:
+            return False
+        if not self._head_has_other_rb25(d) or self._take_home_park_mm(d) is None:
+            return False
+        return self._rest_upper(d) > REST_AT_MM
+
+    def _head_has_other_rb25(self, d) -> bool:
+        """RB-36 B1 (i): whether `d`'s head has another RB-25 slot (a single-slot head has nothing to meet)."""
+        return any(head == d.head and Destination(head, unit, slot) != d and self._rb25(Destination(head, unit, slot))
+                   for (unit, slot), head in self.topology.wiring.items())
+
+    def _take_home_park_mm(self, d):
+        """RB-36 (iii) condition 4, L2: how far to withdraw `d` from its head's sensor to put it behind the merge.
+        Its own `clear_mm` first; else the shortest of its siblings' shared stretches: `head_hi - hub + margin` as is
+        (the larger count already), or a sibling's `clear_mm / f` (learned on that slot's smaller count). None when
+        nothing is known."""
+        own = self._routes(d)[0]
+        if own is not None:
+            return float(own)
+        margin, f = float(self.config.hub_margin_mm), self._fraction()
+        shared = []
+        for (unit, slot), head in sorted(self.topology.wiring.items()):
+            other = Destination(head, unit, slot)
+            if head != d.head or other == d or not self._rb25(other):
+                continue
+            hub, head_mm = self._distances(other)
+            if hub is not None and head_mm is not None:
+                shared.append(float(self._head_hi(other)) - float(hub) + margin)
+            else:
+                clear = self._routes(other)[0]
+                if clear is not None:
+                    shared.append(float(clear) / f)
+        return min(shared) if shared else None
+
+    def _parked_in_the_way(self, d, selection=True):
         """Every parked slot of `d.head` -- the requested one included -- that may reach the shared hub:
         a measured position past its hub (or with no hub learned), a bound that is, or a position not
         known at all (localized first: owner decision N10). The requested slot of unknown position is
@@ -916,6 +956,12 @@ class SlotDistanceMixin:
             kind, mm = self._position(other)
             if kind == UNKNOWN and (other != d or occupied):
                 out.append((other, kind, mm))
+            elif kind == REST and self._pulled_home_in_way(other):
+                # (review L1: only a selection takes it back; an Unload leaves it for the next selection)
+                # RB-36 (iii) condition 6: not the slot being loaded (its own load finds it at the sensor), and
+                # only with no other slot's filament in the head (its localize then runs on an empty head)
+                if selection and other != d and not occupied:
+                    out.append((other, kind, mm))
             elif kind in (EXACT, BOUNDED, REST) and not self._behind_hub(other, kind, mm):
                 out.append((other, kind, mm))
         return out
@@ -979,7 +1025,22 @@ class SlotDistanceMixin:
             # A near-rest slot whose upper leftover may be past its hub: back just far enough that even an
             # over-read (real >= reading x f) leaves the upper end at the hub, by the ACE's count.
             upper = self._rest_upper(d)
-            if hub is None or upper <= float(hub):
+            if hub is None:
+                if not self._pulled_home_in_way(d):
+                    return ""
+                # RB-36 (iii): find it, once per slot per action; in a selection the localize parks it behind the hub
+                # (`_home_from_sensor`). Still in the way after that: left as it is, and the evidence text names it.
+                done = self.__dict__.setdefault("_localized_this_action", set())
+                if d in done:
+                    return ""
+                done.add(d)
+                previous = self.__dict__.get("_rb36_take_back")
+                self.__dict__["_rb36_take_back"] = d           # (its park may use the siblings' stretch)
+                try:
+                    return self._localize(d, op, 0.0, None)
+                finally:
+                    self.__dict__["_rb36_take_back"] = previous
+            if upper <= float(hub):
                 return ""
             record = dict(self.loaded.parked(d) or {})
             # RB-33 rev 2d: never more than the record's near end (all that is surely out), nor past U on the larger
@@ -1147,6 +1208,10 @@ class SlotDistanceMixin:
         head_hi = float(self._head_hi(d) or head)
         self._set_parked(d, head, exact=True)
         clear = self._routes(d)[0] if self.__dict__.get("_park_behind_hub") and self._rb25(d) else None
+        if clear is None and self.__dict__.get("_park_behind_hub") and self.__dict__.get("_rb36_take_back") == d:
+            # RB-36 (iii), L2: a pulled-home record taken back with no clear_mm of its own parks by its siblings'
+            # shared stretch (recorded unproven, as plan "clear" is)
+            clear = self._take_home_park_mm(d)
         if clear is not None:
             # RB-33 rev 2e (ruling d on N1): a selection's hub-jam check found it at the sensor: it parks behind the
             # hub by the clearance that was proven, stopped by U on the larger count, recorded as plan "clear" does
@@ -1168,7 +1233,8 @@ class SlotDistanceMixin:
             lower = max(0.0, head - self._near_back(total, total_hi))
             self._set_parked(d, upper, exact=True, approx=True, low_mm=min(lower, upper))
             return self._pull_back_failed(d, total, why)
-        self._set_parked(d, 0.0, exact=True, back_mm=total, from_mm=head, from_hi_mm=head_hi, back_hi_mm=total_hi)
+        self._set_parked(d, 0.0, exact=True, back_mm=total, from_mm=head, from_hi_mm=head_hi, back_hi_mm=total_hi,
+                         pulled_home=True)          # RB-36: its far end may be in the shared tube while the hub is unknown
         return ""
 
     def _localize(self, d, op, low, high, home=False) -> str:
@@ -1205,7 +1271,7 @@ class SlotDistanceMixin:
                 self._clear_parked(d)
             else:
                 extra = {k: before[k] for k in ("low_mm", "approx", "back_mm", "from_mm", "from_hi_mm", "cmd_mm", "clear", "clean",
-                                                "unproven")
+                                                "unproven", "back_hi_mm", "pulled_home")      # RB-36 R1
                          if k in before}
                 self._set_parked(d, before.get("out_mm"), before.get("exact", False), **extra)
 
@@ -1407,13 +1473,14 @@ class SlotDistanceMixin:
         selection (`home` False) a slot found at the head's sensor parks behind the hub by its `clear_mm`."""
         previous = self.__dict__.get("_park_behind_hub")
         self.__dict__["_park_behind_hub"] = not home
+        self.__dict__["_localized_this_action"] = set()       # RB-36: one localize per slot per action
         try:
             return self._clear_path_for_impl(head, op, home, requested)
         finally:
             self.__dict__["_park_behind_hub"] = previous
 
     def _clear_path_for_impl(self, head, op, home=False, requested=None) -> str:
-        for other, kind, mm in self._parked_in_the_way(requested or Destination(head, None, None)):
+        for other, kind, mm in self._parked_in_the_way(requested or Destination(head, None, None), selection=not home):
             if self.stop_deferred() or getattr(self, "_rb25_replan", False):
                 return ""                # a held stop / a slot found at the head: nothing more here
             logging.info("openace: %s is parked %s; taking it back before anything else moves",
@@ -1709,7 +1776,34 @@ class SlotDistanceMixin:
             else:
                 words = "%s's filament may still reach the shared hub (%.0f mm out)" % (self._label(other), float(mm or 0.0))
             parts.append((other, words))
+        # RB-36 (i): every near-rest sibling an openACE withdrawal left whose far end may be past its hub (words only;
+        # `_not_proven_clear` alone decides when the head stops)
+        for (unit, slot), fed in sorted(self.topology.wiring.items()):
+            other = Destination(fed, unit, slot)
+            if fed != head or other == moving or not self._rb25(other) or any(o == other for o, _w in parts):
+                continue
+            record = self.loaded.parked(other) or {}
+            if self._position(other)[0] != REST or record.get("back_mm") is None:
+                continue
+            hub, _head = self._distances(other)
+            if record.get("from_mm") is not None and self._rest_upper(other) <= (REST_AT_MM if hub is None
+                                                                                  else float(hub)):
+                continue
+            parts.append((other, self._near_rest_words(other)))
         return parts
+
+    def _near_rest_words(self, d) -> str:
+        """RB-36 (i): the evidence words of a near-rest record that may reach the hub (labels; no diagnosis)."""
+        record = self.loaded.parked(d) or {}
+        if record.get("from_mm") is None:
+            return "%s was taken home and how far out it still is is not known" % self._label(d)
+        hub, _head = self._distances(d)
+        upper = int(round(self._rest_upper(d)))
+        if hub is None:
+            return "%s was taken home and may still be up to %d mm out; the merge distance is not known" % (
+                self._label(d), upper)
+        return "%s was taken home and may still be up to %d mm out, past its merge at %d mm" % (
+            self._label(d), upper, int(hub))
 
     def _resistance_text(self, head, moving, measured):
         """§3.0.3: `moving` met resistance (`measured`: what it did, in plain words); every sibling that may
@@ -1951,7 +2045,7 @@ class SlotDistanceMixin:
         if hi <= 0.0:
             # From rest, and pulled back by `_rest_command_mm` (ends at or short of rest): the record a
             # withdrawal home writes, so the next load from it is judged the same way.
-            return 0.0, _rest_extra(reverse, reverse_hi, forward, forward_hi)
+            return 0.0, dict(_rest_extra(reverse, reverse_hi, forward, forward_hi), pulled_home=True)   # RB-36
         f = self._fraction()
         upper = max(0.0, hi + forward_hi - reverse * f)
         lower = max(0.0, lo + forward - self._near_back(reverse, reverse_hi))
@@ -1959,7 +2053,7 @@ class SlotDistanceMixin:
             # Even its farthest estimate is at rest: the near-rest record a withdrawal home writes, with
             # what it took, so the next load judges how well that start is known (`_rest_info`).
             # (`from_mm` the lower estimate of where it started, `from_hi_mm` the upper, as every writer)
-            return 0.0, _rest_extra(reverse, reverse_hi, lo + forward, hi + forward_hi)
+            return 0.0, dict(_rest_extra(reverse, reverse_hi, lo + forward, hi + forward_hi), pulled_home=True)
         if upper - lower > BOUNDED_SPAN_MAX_MM:
             return None
         return upper, {"approx": True, "low_mm": min(lower, upper)}
@@ -2193,8 +2287,8 @@ class SlotDistanceMixin:
         if why:
             return why
         recipe["staged"] = True
+        b = recipe["stage"]["target"]             # (the re-plan inside may drop the stage: B is still the target)
         why = self._stage_incoming(recipe, op)
-        b = recipe["stage"]["target"]
         kind, out = self._position(b)
         start = getattr(self, "_rb25_start", None)
         if start is not None and start[0] == b:
@@ -2205,7 +2299,7 @@ class SlotDistanceMixin:
             from .unload import UnloadFailure
             from .typed_failure import OutcomeClass as C, classes_of
             return UnloadFailure(classes_of(why) or {C.INSPECT}, "while staging %s at the hub: %s"
-                                 % (self._label(recipe["stage"]["target"]), why))
+                                 % (self._label(b), why))
         return self._automatic_unload(recipe, op, retry=True, clearance_only=True)
 
     def _arrival_length(self, d):

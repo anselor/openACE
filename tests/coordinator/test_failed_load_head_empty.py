@@ -204,7 +204,8 @@ def test_a_range_ending_at_rest_is_a_near_rest_record_with_what_it_took(rig):
     _attempt(c, (0.0, 10.0), 300.0, 350.0)
     out_mm, extra = c._failed_load_position(A)
     # `from_mm` the lower estimate of where the withdrawal started, `from_hi_mm` the upper (RB-26 F2)
-    assert out_mm == 0.0 and extra == {"back_mm": 350.0, "from_mm": 300.0, "from_hi_mm": 310.0}
+    assert out_mm == 0.0 and extra == {"back_mm": 350.0, "from_mm": 300.0, "from_hi_mm": 310.0,
+                                       "pulled_home": True}          # RB-36 rev 4: the failed-load pull-back is tagged
     assert c._save_parked(A, out_mm, exact=True, **extra)
     record = c.loaded.parked(A)
     assert record["from_hi_mm"] >= record["from_mm"], record

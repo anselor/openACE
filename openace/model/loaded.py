@@ -222,7 +222,7 @@ class LoadedRegistry:
                    back_mm: Optional[float] = None, from_mm: Optional[float] = None, clear: bool = False,
                    cmd_mm: Optional[float] = None, p1_net_back: Optional[float] = None,
                    from_hi_mm: Optional[float] = None, unproven: bool = False,
-                   back_hi_mm: Optional[float] = None):
+                   back_hi_mm: Optional[float] = None, pulled_home: bool = False):
         """Persisted at once (before the next motion). Returns the owner's answer, as `mark_unknown`:
         True saved, False refused, None when nothing could save it. See persistence.validated_parked."""
         if out_mm is not None:
@@ -252,6 +252,9 @@ class LoadedRegistry:
                 entry["cmd_mm"] = max(0.0, float(cmd_mm))
             if from_hi_mm is not None and float(from_hi_mm) > entry["from_mm"]:
                 entry["from_hi_mm"] = float(from_hi_mm)
+            if pulled_home:
+                # RB-36: withdrawn home from the head's sensor (or a failed load's pull-back home)
+                entry["pulled_home"] = True
         if p1_net_back:
             # RB-28 P1: kept only by identification's own writes; any other move rewrites the record.
             entry["p1_net_back"] = max(0.0, float(p1_net_back))

@@ -589,7 +589,7 @@ def test_slot_distances_persist_and_validate(rig):
     fp = "f" * 64
     candidate = store.slot_distance_candidate(A, fp, hub_mm=1200, head_mm=1650)
     doc = to_document(candidate)
-    assert doc["features"] == 13         # ... 10: RB-26, 11: PURGE-02, 12: RB-25C, 13: RB-34
+    assert doc["features"] == 14         # ... 10: RB-26, 11: PURGE-02, 12: RB-25C, 13: RB-34, 14: RB-36
     assert doc["slot_distances"]["h0<-ace0:0"] == {"head": "h0", "unit": "ace0", "slot": 0, "hub_mm": 1200,
                                                    "head_mm": 1650, "fingerprint": fp, "counts": 2}   # RB-34 rev 3d
     store.apply_slot_distances(candidate)
