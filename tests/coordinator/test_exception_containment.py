@@ -52,6 +52,7 @@ def test_workflow_cleanup_uses_one_safety_precedence_policy(rig, monkeypatch, wo
                                                            primary_type, secondary_type, expected):
     coord, printer = rig['coord'], rig['printer']
     assert coord.select_tool(0).ok
+    coord.current_tool = None          # PERF-01: as after a restart, so the re-select takes the full path
     original, secondary = primary_type('initial action failure'), secondary_type('abort failure')
     def action(*args, **kwargs):
         raise original
@@ -76,6 +77,7 @@ def test_workflow_cleanup_uses_one_safety_precedence_policy(rig, monkeypatch, wo
 def test_native_hold_callback_failure_takes_precedence_over_internal_action(rig, monkeypatch, workflow):
     coord, printer = rig['coord'], rig['printer']
     assert coord.select_tool(0).ok
+    coord.current_tool = None          # PERF-01: as after a restart, so the re-select takes the full path
     original = RuntimeError('action implementation error')
     native = FakeCommandError('native error ending failed-cleanup scope')
     def action(*args, **kwargs):

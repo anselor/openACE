@@ -89,6 +89,7 @@ from openace.model.maps import JobMap, resolve                                  
 from openace.model.topology import DEFAULT_UNIT_SLOTS, Destination                                       # noqa: E402
 from openace.coordinator.tip_shaping import default_tip_book                       # noqa: E402
 from openace.coordinator.motion_executor import MotionExecutor                       # noqa: E402
+from openace.coordinator.select import ALREADY_LOADED                              # noqa: E402
 
 STATE_KEY = "openace_state"
 # The option lists live in config_model so the installer can read them without klippy (REL-02).
@@ -4955,10 +4956,28 @@ class OpenACE:
                     evidence["intent"]["selection_heaters"] = {extruder: requested}
         target = resolve(tool, self._job_map, self.store.default_map)
         op_id = self._operation_id(gcmd)
-        self.progress.begin("select", head=getattr(target, "head", None), source=source_key(target),
-                            tool=tool, op_id=op_id, origin=self.__dict__.pop("_next_select_origin", None))
+        # PERF-01: a same-tool T<n> with nothing to do begins no progress record (no UI churn). The coordinator
+        # decides the no-op itself, after its own checks (review M1); this only decides the progress record, afresh
+        # on every attempt (review M2: a hold and Resume can change what the first check saw).
+        progress = {"begun": False}
+        origin = self.__dict__.pop("_next_select_origin", None)
+
+        def begin_progress(target):
+            if progress["begun"]:
+                return
+            noop = False
+            if target is not None and self.routing is not None and self.operation is None:
+                try:
+                    noop = bool(self.routing.same_tool_noop(tool, target))
+                except Exception:
+                    logging.exception("openace: the same-tool check failed; taking the full selection")
+            if not noop:
+                progress["begun"] = True
+                self.progress.begin("select", head=getattr(target, "head", None), source=source_key(target),
+                                    tool=tool, op_id=op_id, origin=origin)
         try:
             while True:
+                begin_progress(resolve(tool, self._job_map, self.store.default_map))
                 try:
                     ok = self._select_impl(gcmd, tool, stream)
                 except self.SelectionInterrupted as exc:
@@ -4982,10 +5001,12 @@ class OpenACE:
         except Exception as exc:
             if self._hold is not None:
                 self._hold_abandon()              # review blocker 1: never leave a stale hold behind
-            self._progress_result(False, exc)
+            if progress["begun"]:
+                self._progress_result(False, exc)
             raise
         else:
-            self._progress_result(bool(ok))
+            if progress["begun"]:
+                self._progress_result(bool(ok))
             return ok
         finally:
             self._selection_pause_evidence = previous
@@ -5042,7 +5063,7 @@ class OpenACE:
         previous_head = self._active_head()
         self.operation = "select T%d" % tool
         try:
-            outcome = self.routing.select(tool, d)
+            outcome = self.routing.select(tool, d)      # PERF-01: the coordinator decides a no-op after validate
         except Exception as exc:
             logging.exception("openace: selecting T%d raised", tool)
             if self.printer.is_shutdown():
@@ -5099,7 +5120,8 @@ class OpenACE:
         # reporting success, because the caller's next statement is the one that heats and purges.
         if self._checkpoint(gcmd):
             return False
-        self.heater.idle_standby(gcmd, previous_head, d.head, in_job)
+        if getattr(outcome, "stage", None) != ALREADY_LOADED:
+            self.heater.idle_standby(gcmd, previous_head, d.head, in_job)   # PERF-01: never cool a head nobody changed
         if not self.job_active:
             self.retire_warnings()             # a load that works settles what failed before it
         if outcome.reason:

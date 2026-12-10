@@ -187,6 +187,10 @@ class Selection:
     purge_from_tool: Optional[int] = None
 
 
+# PERF-01: the stage of a same-tool T<n> that had nothing to do (typed: the binding skips its standby on it).
+ALREADY_LOADED = "already_loaded"
+
+
 @dataclass(frozen=True)
 class Outcome:
     ok: bool
@@ -1085,6 +1089,62 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
                 self._replan_pass = False
         return out
 
+    def same_tool_noop(self, selection: "Selection", paused=None) -> bool:
+        """PERF-01 Part A: whether this selection is a T<n> for the tool already loaded, selected and mounted, with
+        nothing to do (no heat, no tool change, no assist change). Pure: it reads and never writes or yields.
+        `paused`: the pause record as it was before any supersede (review A1)."""
+        try:
+            tool, d = selection.tool, selection.destination
+            if d is None or d.is_direct:
+                return False                      # a hand-fed head keeps `_confirm_direct`
+            if tool != self.current_tool or self._head_tool.get(d.head) != tool:
+                return False                      # (after a restart current_tool is None: the full path, once)
+            if paused and (paused.get("job") is None or paused.get("job") == selection.routing_revision):
+                return False
+            load = self.loaded.get(d.head)
+            if not (load.state == "loaded" and load.verified and load.destination == d):
+                return False
+            snap = self.printer.snapshot()
+            if snap.active_head != d.head or not snap.mounted.get(d.head, False):
+                return False
+            caps = self.printer.capabilities().heads[d.head]
+            if caps.toolhead_sensor and self._presence(d.head, caps) is not True:
+                return False
+            if not validate(tool, selection.expectations, self.identities.get(identity_key(d)), caps.nozzle,
+                            self.config.temp_tolerance).ok:
+                return False                      # (review M1) the full path pauses on the mismatch
+            if self.operation_manager.blocks_submission() or self.operation_manager.recovery_obligations():
+                return False
+            unit = self.units.get(d.unit)
+            if unit is None or unit.stop_obligations():
+                return False
+            active = self.config.print_active
+            if self._print_assist(d):
+                owner = self.buffer_owners.get(d.head)
+                if active is None or active():
+                    if (owner is None or owner.destination != d or owner.state != ASSIST_ENABLED
+                            or owner.direction != "feed" or owner.session != unit.snapshot().session):
+                        return False
+                elif owner is not None:
+                    return False                  # at idle the full path switches it off
+            if self._on_tail(d):
+                return False                      # RB-31 B4: a re-select releases a held tail
+            return True
+        except Exception:
+            logging.exception("openace: the same-tool check failed; taking the full selection")
+            return False
+
+    def select_noop(self, selection: "Selection", op: Optional[str] = None) -> Outcome:
+        """PERF-01 Part A: record a same-tool selection that has nothing to do. No operation, no heater, no motion."""
+        tool, d = selection.tool, selection.destination
+        op = op or self._op("select")
+        self.expectations = selection.expectations
+        self._selection_from_tool = (d.head, self._head_tool.get(d.head), selection.routing_revision)
+        self.job_key = selection.routing_revision
+        self.current_tool = tool
+        self._head_tool[d.head] = tool
+        return Outcome(True, ALREADY_LOADED, "already loaded", op)
+
     def _select_destination_once(self, selection: "Selection") -> Outcome:
         op = self._op("select")
         self.operation_manager.request_abort("", ())
@@ -1095,6 +1155,7 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
         if paused and paused.get("job") is not None and paused.get("job") != selection.routing_revision:
             self.paused = None          # a pause from a previous job is meaningless now
             paused = None
+        paused_record = paused          # PERF-01 (review A1): as it was BEFORE `_supersede_pause` clears it
         if paused:
             # An earlier failure is a record, not a gate: whoever asks for a selection now gets it,
             # and every physical check below still applies. What a paused print needs afterwards is
@@ -1166,6 +1227,8 @@ class Coordinator(PurgeMixin, ObservationMixin, SlotDistanceMixin, PairBoundsMix
         if stopped is not None:
             return stopped
         needs_change = (not d.is_direct) and (recycle or not (load.state == "loaded" and load.destination == d and load.verified))
+        if not needs_change and not recycle and self.same_tool_noop(selection, paused_record):
+            return self.select_noop(selection, op)
         old = load.destination if (needs_change and load.state == "loaded" and load.verified and load.destination and not load.destination.is_direct) else None
         adaptive_sources = self._adaptive_sources(d) if needs_change else []
         if old is None and load.verified_empty:

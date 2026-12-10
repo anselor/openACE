@@ -15,16 +15,16 @@ def test_first_selection_loads_slot_via_sensor(rig):
     assert rig["coord"].operation_manager.reservations.held_by(out.op_id) == []
 
 
-def test_reselecting_same_tool_waits_for_readiness_but_moves_nothing(rig):
+def test_reselecting_same_tool_moves_nothing_and_leaves_the_heater(rig):
     rig["coord"].select_tool(0)
     rig["printer"].set_temp("h0", 230.0, "external")       # someone changed the temperature
     rig["clock"].advance(1.0)
     seq_before = rig["unit"].snapshot().seq
     out = rig["coord"].select_tool(0)
-    assert out.ok and out.stage == "done"
+    assert out.ok and out.stage == "already_loaded"          # PERF-01: a same-tool T has nothing to do
     assert rig["unit"].snapshot().seq == seq_before          # no unit motion
     cur, tgt = rig["printer"].snapshot().temps["h0"]
-    assert tgt == 210 and abs(cur - 210) < 1.0               # back at the tool's temperature before "done"
+    assert tgt == 230                                        # PERF-01: the heater is not touched
 
 
 def test_same_head_swap_unloads_at_old_temp_then_loads(rig):
@@ -137,6 +137,7 @@ def test_heating_overlaps_with_load(rig):
 def test_readiness_recovers_from_heater_drift(rig):
     coord = rig["coord"]
     assert coord.select_tool(0).ok
+    coord.current_tool = None          # PERF-01: as after a restart, so the re-select takes the full path
     rig["printer"]._temps["h0"][0] = 150.0                 # drift: target unchanged, current fell out of band
     rig["printer"]._heat_start.pop("h0", None)
     out = coord.select_tool(0)

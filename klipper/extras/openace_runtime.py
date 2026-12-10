@@ -869,6 +869,11 @@ class RoutingAdapter:
     def select(self, tool, destination):
         return self.coordinator.select_destination(self.selection_for(tool, destination))
 
+    def same_tool_noop(self, tool, destination):
+        """PERF-01: whether T<tool> is for the tool already loaded, selected and mounted, with nothing to do."""
+        return self.coordinator.same_tool_noop(self.selection_for(tool, destination),
+                                               getattr(self.coordinator, "paused", None))
+
     def prepare_direct(self, head, temperature):
         self.refresh()
         return self.coordinator.prepare_direct(head, temperature)
