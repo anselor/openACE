@@ -1,3 +1,5 @@
+> **Replaced 2026-12-15 by the tackdown board** (`tackdown/` in the main checkout, web page http://127.0.0.1:8737/p/openace/). Every task was imported as a card titled with its old id (for example `RB-31 ...`). This file and `status.json` are frozen and no longer updated.
+
 # openACE release tracker
 
 Run `python3 -m http.server 8766 --bind 127.0.0.1 --directory docs/release-tracker` from the repository root. Open <http://localhost:8766/>.
