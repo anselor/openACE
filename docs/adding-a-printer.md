@@ -100,8 +100,7 @@ an operator has to take those with a ruler and no default can be right for them.
 values are verified on hardware and which are guesses.
 
 The installer LINKS this file into the printer's config directory as `openace-target.cfg`, so it is
-openACE's file, updated by every pull, and never the user's. Rules (REL-02,
-`docs/design/2026-12-02-installer-config-upgrade.md`):
+openACE's file, updated by every pull, and never the user's. Rules:
 
 - The `[openace]` section sets only `printer_adapter`. Never restate a core default.
 - It names no screen product's commands or objects (`tests/lint/test_no_screen_product_names.py`). A

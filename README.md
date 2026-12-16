@@ -1,186 +1,233 @@
 # openACE
 
-Klipper support for Anycubic ACE and ACE 2 filament changers on multi-head tool-changing printers.
+Klipper support for Anycubic ACE Pro filament units on multi-head tool-changing printers.
 
-openACE loads filament from an ACE unit into a specific print head, swaps it during a print, and keeps
-track of what is loaded where. It is an **additive** Klipper extension: it symlinks into your existing
-Klipper tree and takes over only the commands it needs, leaving every vendor macro it does not own
-exactly as it found it.
+openACE feeds filament from ACE slots into your print heads, changes it during a print, and keeps track
+of what is loaded where. Hand-fed heads (a spool on top of the head) work alongside ACE-fed ones.
 
-> **Status: pre-release (0.1.0).** One printer is supported and verified on hardware. Read
-> [What openACE does not do](#what-openace-does-not-do) before installing, because the list is short
-> but it matters.
+**Supported printer:** Wondermaker ZR-Ultra.
+**Supported filament unit:** ACE 2 Pro. ACE Pro (the first generation) is experimental and has not been
+tested on hardware.
 
 ## What it does
 
-- **Loads and swaps filament** between ACE slots and print heads, with adaptive feeding, feed assist,
-  rollback and recovery from a stall.
-- **Direct-fed heads** alongside ACE-fed ones: a head with a spool on top is a first-class destination,
-  not a special case, with its own two-step loader for filament you push in by hand.
-- **Topology you control.** Which ACE slots feed which head, and which virtual tool maps to which
-  destination, are yours to declare and change at runtime.
-- **Its own tip shaping.** Before an unload openACE shapes the filament's tip itself, from a recipe it
-  shares with the touchscreen software (`docs/reference/tip-shaping-recipe.md`), per material. You can
-  add your own tip profiles and choose one per material, slot or hand-fed head
-  (`OPENACE_TIP_PROFILE_SET`, `OPENACE_TIP_SELECT`); they are saved with openACE's state. Not yet
-  compared on hardware with the screen's own tip shaping.
-- **Inventory you control.** Material, colour, temperatures, a name and a spool id per ACE slot, or per
-  head for a direct-fed spool.
-- **Per-job tool mapping.** A slicer can remap its sliced tools onto your destinations for one print,
-  frozen at the start so a mid-print configuration change cannot move the job underneath it.
-- **Slicer interop.** OrcaSlicer routing, and AFC-shaped lane data so existing tooling can read your
-  inventory.
-- **A print is not something to lose.** A filament problem pauses and waits for you; it does not end
-  the job. Events on slots the print is not using stay silent.
-- **A failed load is retried.** openACE pulls the filament back and tries again, 5 attempts by
-  default (`load_attempts`). Only then does it pause, and `RESUME` starts the attempts again.
-- **A stall gets a second push.** When the feed stops short of the head, openACE backs the filament
-  off 50 mm and pushes again before it counts the attempt as failed.
-- **Alternate feed positions on the ZR-Ultra.** When a load fails at the head, the next attempt moves
-  the head to another position round the outside of the bed, in case the angle of the feed tube was
-  the problem, and returns it to the purge position before purging.
-- **Runout handling.** When a spool runs out, the print keeps going on the filament left in the tube.
-  When the tail reaches the head, openACE purges it and then does one of three things: loads the new
-  spool if the slot has already been refilled, switches to another slot feeding the same head (on
-  the same ACE or a different one) that holds the same maker, material and colour, or stays paused until you replace the spool and `RESUME`.
-- **Drying by material.** `OPENACE_DRY` starts a unit's dryer. The filament in the unit sets the
-  temperature limit (the lowest-temperature material present wins), and the temperature is lowered
-  while a print is feeding from that unit. Started from the touchscreen and held at temperature on a
-  ZR-Ultra; the lowered temperature during a print has not yet been checked on hardware.
-- **New units are detected.** openACE lists attached USB devices every 10 seconds, so a newly
-  plugged-in ACE appears as a candidate by itself. You still register it with `OPENACE_UNIT_ADD`.
-- **Tool numbers are managed for you.** `OPENACE_ASSIGN_SLOT` says which head a slot feeds and openACE
-  picks the tool number, so a screen only deals in slots and heads. `OPENACE_MAP_TOOL` is there when
-  you want to choose the number yourself.
+- **Tool changes from the ACE.** `T0`, `T1` and so on load the slot you assigned to that tool into its
+  head. If the head holds other filament, openACE shapes its tip, pulls it back and purges after the load.
+- **Several slots per head.** Feed one head from several slots, on one ACE or several, through a hub.
+- **Hand-fed heads.** A head with its own spool is a normal tool. openACE tracks its material too, and
+  the screen guides the load.
+- **Filament records.** Material, colour, temperature and name for every slot and hand-fed head, which
+  the screen and the slicer can read.
+- **Problems pause, never cancel.** A failed load is pulled back and retried (5 attempts by default)
+  before the print pauses. Press Resume to try again.
+- **Runout.** When a spool runs out, the print continues on the filament left in the tube. When the end
+  reaches the head, openACE purges it, then loads a refilled slot, or switches to another slot on that
+  head holding the same filament, or pauses for you to replace the spool.
+- **Drying.** Start an ACE's dryer by material or temperature, or dry to a humidity level and keep the
+  box dry. The filament in the unit limits the temperature, and the dryer turns down while a print is
+  feeding from that unit.
+- **Learns the tube lengths.** No measuring: openACE learns each slot's distance to the hub and to the
+  head during the first loads.
+- **Slicer support.** OrcaSlicer tool routing, and AFC-style lane data for tools that read it.
 
-## What openACE does not do
+openACE has no screen of its own. It is driven by G-code commands, and it publishes status for a
+touchscreen. On the ZR-Ultra, [WonderMaker+](#the-touchscreen) uses that status for its filament screens.
 
-None of this exists yet. See the [roadmap](docs/roadmap.md) for why each one is out, and what would
-have to be decided before it could be in.
+## What it does not do (yet)
 
-- Background swap while another head prints. A swap happens when the printer is not printing with
-  that head.
-- RFID filament identity. Identity is what you tell openACE it is.
-- A panel of its own. openACE is driven by G-code commands. It publishes status objects for a
-  touchscreen client ([the contract](docs/contracts/openace-status-v1/README.md)), but the screen
-  itself is not part of this repository.
-- Unloading hand-fed filament. A person pulls it out and reports it with `OPENACE_UNLOADED_DIRECT`.
-- Snapmaker U1. It is recognised but not drivable; openACE refuses the target at startup.
+- Change filament on one head while another head is printing.
+- Read RFID tags. You enter each spool's material and colour, on the screen or with a command.
+- Unload hand-fed filament for you. You pull it out, and the screen (or `OPENACE_UNLOADED_DIRECT`)
+  records the head as empty.
+- Run on printers other than the ZR-Ultra. See [adding a printer](docs/adding-a-printer.md).
 
-## Supported printers
+The [roadmap](docs/roadmap.md) lists what is planned.
 
-- Wondermaker ZR-Ultra: supported, verified on hardware.
-- Snapmaker U1: **unsupported.** The recognition layer is real and was probed on hardware, but the
-  motion layer does not exist.
+## Hardware
 
-Adding a printer means writing a target: an adapter, a printer class and a config template. Nothing
-printer-specific lives in the core. See [adding a printer](docs/adding-a-printer.md).
+### USB cable
 
-## Requirements
+To connect an ACE to the printer's USB port you need a USB data cable made for the ACE's connector:
 
-- Klipper, running Python 3.8 or newer (3.9 is typical on printer boards).
-- An ACE 2 unit on USB. ACE 1 support is experimental and has emulator coverage only; it has not
-  been validated on hardware.
-- Shell access to the printer.
+- **ACE 2 Pro:** one cable per unit. With two or more units, use a USB hub.
+- **ACE Pro:** units can be chained with the cables that come with them; the first one needs the USB
+  cable.
+
+The [ACE Pro / ACE 2 Pro cable guide](https://postapocalyptic-diy.com/ace-pro-1-2-cable-guide/) covers
+the cable, the parts to build one and where to buy one. The cable carries data only. **Never connect
+the ACE's power pin to USB power:** each ACE has its own power supply.
+
+Fit a clip-on ferrite core at the printer end of each ACE cable. Without them we saw the USB hub drop an
+ACE for a moment while the unit's motors ran.
+
+ACE 2 Pro needs firmware 1.1.31 or later; openACE was tested with 1.1.31.
+
+### Filament tubes
+
+- Run a PTFE tube from each ACE slot you use to the head it feeds.
+- **One slot feeds one head.** A slot cannot be split between heads.
+- **Several slots into one head** need a hub (a Y or multi-way filament merger) near the head. The hub
+  can be shared by slots on different ACE units.
+- Every ACE-fed head needs a working filament sensor. The ZR-Ultra's heads have one.
+- Tube lengths do not need to match; openACE learns each one.
+- Heads you feed by hand need no tube.
+
+Example, two ACE units on a four-head printer:
+
+```
+ACE A slot 1 ───────────────────────── Head 1
+ACE A slot 2 ──┐
+ACE A slot 3 ──┼── hub ─────────────── Head 2
+ACE B slot 1 ──┘
+ACE B slot 2 ───────────────────────── Head 3
+                     spool on the head  Head 4 (hand-fed)
+```
 
 ## Install
 
+openACE installs on the printer itself. You need SSH access to the printer, and the printer must not be
+printing.
+
 ```sh
-git clone <this-repo> ~/openace
-cd ~/openace
-cp .env.example .env        # then edit .env for your printer
+ssh <user>@<printer>
+git clone https://github.com/anselor/openACE.git ~/openACE
+cd ~/openACE
 ./install/install.sh --printer zr_ultra
+sudo systemctl restart klipper
 ```
 
-The installer checks everything it needs before it writes anything, records what it did, and rolls the
-whole run back if a step fails. `--dry-run` shows the plan without touching the machine.
+`./install/install.sh --printer zr_ultra --dry-run` shows what the installer would change without
+changing anything.
 
-### Two config files
+The installer:
 
-The installer sets up two files in the printer's config directory, and `printer.cfg` includes them in
-this order:
+- links openACE into Klipper (one file, `klippy/extras/openace.py`),
+- adds two lines to `printer.cfg` that include `openace-target.cfg` and `openace.cfg`,
+- sets up `[save_variables]` if your printer has none (openACE keeps its state there),
+- adds openACE to Moonraker's update manager, so you can update it from Fluidd or Mainsail.
 
-| File | Whose | What is in it |
-|---|---|---|
-| `openace-target.cfg` | openACE's: a link into this checkout | the printer's openACE settings and macros. A pull updates it. **Do not edit it**, not even from the Fluidd or Mainsail editor: a save there writes into the checkout, the installer then refuses to run, and the screen reports the changed macro. |
-| `openace.cfg` | yours | created once with no settings; the installer never changes it. Put only what you change here, for example a section `[gcode_macro _OPENACE_ZRU_PURGE]` with just `variable_load_mm: 95`. It overrides that one shipped value. |
+It checks everything before writing anything, and if any step fails it puts back what it already
+changed. Running it again on an installed printer changes nothing.
 
-Never copy a whole shipped macro into `openace.cfg`: the installer refuses a `gcode:` for a macro
-openACE ships, because your copy would hide every later fix. A setting this version does not use
-never stops Klipper: openACE ignores it and says so on the screen. Run `--dry-run` to see which
-shipped values your `openace.cfg` overrides.
+### Updating
 
-### Upgrading from an install made before the two-file layout (one time, by hand)
+Update from the update manager in Fluidd or Mainsail, or run `git pull` in `~/openACE`. Then restart
+Klipper. Update only when the printer is idle: a Klipper restart ends a running print.
 
-An older install copied the whole target file into `openace.cfg` and linked every module separately.
-The installer refuses that layout and says what to change. With the printer idle:
-
-1. Back up `printer.cfg`, `openace.cfg` and the variables file.
-2. Compare `openace.cfg` with `config/openace-zr_ultra.cfg` from the commit it was copied from. Keep
-   only lines you really changed, each under its own section header, and delete the rest, including
-   every `gcode:` of an `_OPENACE_ZRU_*` macro.
-3. In `printer.cfg`, replace everything between `# >>> openACE include >>>` and
-   `# <<< openACE include <<<` with the two lines the installer prints.
-4. Remove the old links: `klipper/klippy/openace` and every `klipper/klippy/extras/openace_*.py`
-   link (keep `extras/openace.py`).
-5. Run the installer again, then restart Klipper.
-
-To remove it:
+### Uninstalling
 
 ```sh
+cd ~/openACE
 ./install/uninstall.sh --printer zr_ultra
+sudo systemctl restart klipper
 ```
 
-**Do not install or upgrade while a print is running.** openACE restarts Klipper to take effect.
+The uninstaller removes only what the installer added and has not been changed since.
 
-## First swap
+## Configure
 
-After restarting Klipper, register your ACE, define your tools, say what is in them, and then swap.
-The installed config has no ACE sections: units are registered by command and saved in openACE's own
-state, never in a config file. A tool is a source plus a head: defining one is how openACE learns which head an ACE slot
-reaches.
+ACE units, slots and filament are set up with commands or on the touchscreen. Nothing about your ACE
+units goes in a config file, and nothing needs measuring.
 
-Command arguments are 0-based: `SLOT=0` is the first slot and `h0` is the first head. Messages meant
-for a person count from 1 ("Slot 1", "Head 1").
+### Config files
+
+| File | What it is |
+|---|---|
+| `openace-target.cfg` | openACE's settings for your printer. It is a link into `~/openACE` and updates with it. **Do not edit it**, not even from the Fluidd or Mainsail editor. |
+| `openace.cfg` | Yours, and empty to start with. To change one setting, put its section header and that one line here; it overrides the shipped value. |
+
+Example `openace.cfg` that changes one setting:
+
+```ini
+[openace]
+load_attempts: 3
+```
+
+Do not copy whole sections or macros from `openace-target.cfg` into `openace.cfg`. A copy hides every
+later fix, and the installer refuses a copied macro.
+
+### Set up an ACE
+
+With the ACE plugged in and switched on:
 
 ```gcode
-OPENACE_UNIT_SCAN                                    ; list attached ACE units and their USB serials
-OPENACE_UNIT_ADD UNIT=ace0 GENERATION=ace2 USB_SERIAL=<serial from the scan>
-OPENACE_MAP_TOOL TOOL=0 HEAD=h0 UNIT=ace0 SLOT=0     ; tool 0: ACE slot 0 into head h0
-OPENACE_MAP_TOOL TOOL=1 HEAD=h0 UNIT=ace0 SLOT=1     ; tool 1: slot 1 into the same head, via the hub
-OPENACE_MAP_TOOL TOOL=4 HEAD=h3                      ; tool 4: head h3, loaded by hand
-OPENACE_SET_FILAMENT UNIT=ace0 SLOT=0 MATERIAL=PLA COLOR=00A651 TEMP=220 NAME=Green
-OPENACE_STATUS                                 ; check it reads back as you meant it
-T0                                             ; load it
+OPENACE_UNIT_SCAN
 ```
 
-If you do not care which tool number a slot gets, `OPENACE_ASSIGN_SLOT UNIT=ace0 SLOT=0 HEAD=h0` does
-the same job as the first `OPENACE_MAP_TOOL` line and picks the number for you.
+lists the ACE units attached over USB, with their serial numbers. A newly plugged-in ACE is also found
+by itself within 10 seconds, and the touchscreen offers it.
 
-`OPENACE_STATUS` is the command to reach for whenever something is not behaving: it reports what
-openACE believes about every head, slot and unit, and why.
+Add it, name it, and say which head each of its four slots feeds:
 
-## Documentation
-
-- [Documentation index](docs/README.md): what is here, and who each part is for.
-- [Command reference](docs/commands.md): every command, and the status object a macro can read.
-- [Roadmap and known limitations](docs/roadmap.md): what is not built, and what has been built since.
-- [Screen status contract](docs/contracts/openace-status-v1/README.md): the status objects a touchscreen client reads.
-- [Adding a printer](docs/adding-a-printer.md): how to write a target for another machine.
-- [docs/research/](docs/research/): hardware and protocol investigation notes.
-- [docs/testing/](docs/testing/): acceptance runs on real hardware.
-- [docs/superpowers/](docs/superpowers/): development history. Archive, not instructions.
-
-## Running the tests
-
-```sh
-make gate     # the whole suite on the oldest supported Python
-make test     # the whole suite on every supported Python
+```gcode
+OPENACE_UNIT_ADOPT USB_SERIAL=<serial from the scan> NAME="Shelf" SLOTS=h0,h1,h1,none
 ```
 
-`make gate` is the bar a change has to clear. Running a subset of test directories is not a gate.
+Heads are `h0` to `h3` in commands (Head 1 to Head 4 on the screen and in messages). `none` leaves a
+slot unused. The first ACE becomes ACE A with slots A1 to A4, the next ACE B, and so on. openACE
+numbers the tools for you; `OPENACE_STATUS` shows which tool is which.
+
+To change a slot's head later:
+
+```gcode
+OPENACE_ASSIGN_SLOT SLOT=A3 HEAD=h2
+```
+
+### Say what is loaded
+
+Give each slot its filament. `COLOR` is a hex colour without `#`.
+
+```gcode
+OPENACE_SET_FILAMENT UNIT=ace0 SLOT=0 MATERIAL=PLA COLOR=00A651 TEMP=215 VENDOR=Sunlu COLOR_NAME=Green
+```
+
+`UNIT` is the unit id that `OPENACE_UNIT_ADOPT` reported (`ace0` for ACE A) and `SLOT` counts from 0
+(`SLOT=0` is A1). For a hand-fed head, use `HEAD=h3` instead of `UNIT` and `SLOT`.
+
+### Hand-fed heads
+
+Map a tool to a head with no ACE slot:
+
+```gcode
+OPENACE_MAP_TOOL TOOL=3 HEAD=h3
+```
+
+To load it, run `OPENACE_LOAD_DIRECT HEAD=h3`: openACE picks up and heats the head and waits. Push the
+filament in until the extruder grips it, then run `OPENACE_LOAD_DIRECT HEAD=h3 DONE=1`.
+
+### Load, unload, check
+
+```gcode
+T0                          ; load tool 0
+OPENACE_UNLOAD HEAD=h0      ; send the filament in Head 1 back to its ACE
+OPENACE_STATUS              ; what openACE knows about every head, slot and unit
+```
+
+`OPENACE_STATUS` is the first thing to check when something is not doing what you expect.
+
+### The touchscreen
+
+On the ZR-Ultra, WonderMaker+ provides the filament screens: adding an ACE, assigning slots, setting
+filament, load and unload, drying and the prompts during a pause. WonderMaker+ is optional; everything
+it does is also available as a command.
+
+## Printing
+
+Slice with one tool per filament. Each tool the print uses must belong to a slot or a hand-fed head;
+`OPENACE_STATUS` shows which tool is which.
+
+OrcaSlicer can read openACE's filament list through the AFC-style lane data, so the slicer shows what
+is loaded.
+
+openACE purges next to the nozzle wiper, and the purged filament drops there. Clear it away between
+prints.
+
+## Commands
+
+[docs/commands.md](docs/commands.md) lists every command, its options, and the status objects macros
+and screens can read.
 
 ## Licence
 
-GPL-3.0-or-later. See [LICENSE](LICENSE), and [THIRD_PARTY.md](THIRD_PARTY.md) for vendored code and
-its provenance.
+GPL-3.0-or-later. See [LICENSE](LICENSE). Some protocol code is adapted from
+[multiACE](https://github.com/decay71/multiACE) (GPL-3.0); [THIRD_PARTY.md](THIRD_PARTY.md) lists it.
