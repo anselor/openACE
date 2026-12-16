@@ -544,7 +544,7 @@ def test_overrides_survive_and_are_listed(tmp_path):
     assert r.returncode == 0, r.stderr + r.stdout
     assert "it overrides 2 shipped setting(s)" in r.stdout
     assert "purge macro: load_mm = 95 (shipped 100)" in r.stdout
-    assert "Head 1: capture_mm = 42 (shipped: not set)" in r.stdout
+    assert "Head 1: capture_mm = 42 (shipped 35)" in r.stdout
     r = run([], root)
     assert r.returncode == 0 and user.read_bytes() == edited
     read = klipper_read(cfgdir(root) / "printer.cfg")
